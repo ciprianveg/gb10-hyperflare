@@ -4,6 +4,7 @@
 
 """Kimi K3 attention residuals and latent MoE composed into complete forwards."""
 
+import importlib
 from dataclasses import dataclass, field
 
 import torch
@@ -20,6 +21,7 @@ from ignition.components.recurrent import DeltaMetadata, _commit_convolution
 from ignition.components.vocabulary import PreparedVocabularyProjection
 from ignition.components.kda_speculation import PreparedKDAReplay
 from ignition.preparation.scratch import buffer_rows
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import PreparedMLA
@@ -81,14 +83,57 @@ class DecoderStorage:
 
     @classmethod
     def allocate(cls, config, shard, device, *, scratch=None, allocator=None):
+        scratch = {} if scratch is None else scratch
+        text = config.text
+        n_a = text.get("routed_expert_hidden_size", 0) // shard.world_size
+        n_b = text.get("num_experts", 0) // shard.world_size
+        if n_a > 0 and n_b > 0 and config.hidden > 0 and config.hidden % 64 == 0:
+            # Reserve before any serial stage forks. All remote row variants share
+            # this maximum sixteen-row allocation, independent of provider presence.
+            chunks = config.hidden // 64
+            split_k = next((value for value in (7, 8, 4, 2, 1) if chunks % value == 0), 1)
+            flags_numel = (n_a + 15) // 16 + (n_b + 15) // 16
+            scratch_numel = flags_numel * split_k * ((REMOTE_ROUTE_ROWS + 7) // 8) * 128
+
+            def zeros(numel, dtype):
+                return (torch.zeros((numel,), dtype=dtype, device=device) if allocator is None
+                        else allocator.zeros((numel,), dtype))
+
+            if "dual_tc_flags" not in scratch:
+                scratch["dual_tc_flags"] = zeros(flags_numel, torch.uint32)
+            if "dual_tc_scratch" not in scratch:
+                scratch["dual_tc_scratch"] = zeros(scratch_numel, torch.float32)
         # Rank-specific offsets stay in tensors so every rank replays rank zero's compiled forward.
-        return cls({} if scratch is None else scratch, torch.arange(*shard.partition(config.hidden), device=device),
-            torch.tensor(shard.partition(config.text["routed_expert_hidden_size"])[:1], dtype=torch.int32, device=device),
+        return cls(scratch, torch.arange(*shard.partition(config.hidden), device=device),
+            torch.tensor(shard.partition(text["routed_expert_hidden_size"])[:1], dtype=torch.int32, device=device),
             allocator)
 
     def scratch_tensors(self):
         return tuple(self.scratch.values())
 
+    def dual_tc_buffers(self, flags_numel, scratch_numel, device):
+        """Retain the largest dual-GEMV reduction buffers across serial graph launches."""
+        device = torch.device(device)
+        if flags_numel <= 0 or scratch_numel <= 0:
+            raise ValueError("dual-GEMV flags and scratch require positive capacities")
+
+        def buffer(name, numel, dtype, *, zero):
+            value = self.scratch.get(name)
+            if value is None or value.device != device or value.dtype != dtype or value.numel() < numel:
+                if self.allocator is not None:
+                    # A stage fork may already hand out this cursor's storage. Grow
+                    # only during allocate(), never over a live stage's operands.
+                    raise ValueError(f"pooled dual-GEMV {name} was not reserved at decoder allocation")
+                factory = torch.zeros if zero else torch.empty
+                value = factory((numel,), dtype=dtype, device=device)
+                self.scratch[name] = value
+            return value
+
+        # Only allocation zeroes the arrival flags. Each split-K launch resets the
+        # flags it consumes, so replay needs neither a host reset nor a new owner.
+        flags = buffer("dual_tc_flags", flags_numel, torch.uint32, zero=True)
+        scratch = buffer("dual_tc_scratch", scratch_numel, torch.float32, zero=False)
+        return flags, scratch
 
     def stage_allocator(self, name):
         """Overlay serial stage storage after the decoder's persistent values."""
@@ -116,6 +161,78 @@ class Scratch:
 
     def rows(self, tokens, rows):
         return type(self)(self.activations[:tokens], self.hidden[:rows], self.local_logits[:rows], self.logits[:rows])
+
+
+_DUAL_TC_MEMBERS = (
+    "bf16_dual_gemv_out",
+    "compile_dual_tc_projection",
+    "dual_tc_flags_numel",
+    "dual_tc_scratch_numel",
+    "dual_tc_split_k",
+)
+
+
+def _load_dual_tc_provider():
+    """Return a complete optional provider, or retain the unfused projections."""
+    try:
+        provider = importlib.import_module("b12x.gemm.bf16_gemv._dual_tc")
+    except Exception:
+        # The overlay is optional and its CUDA/CuTe dependencies vary with the
+        # pinned provider. An import or ABI failure must not change model coverage.
+        return None
+    return provider if all(callable(getattr(provider, name, None)) for name in _DUAL_TC_MEMBERS) else None
+
+
+def _dual_tc_device_supported(device):
+    if device.type != "cuda":
+        return False
+    from ignition.components import sm103_projection
+
+    return not sm103_projection.is_sm103(device)
+
+
+def _dual_tc_layout_supported(source, down_weight, router_weight, down_output, local_logits):
+    """Check the pointer, layout, and shape contract without importing the provider."""
+    tensors = (source, down_weight, router_weight, down_output, local_logits)
+    if any(not isinstance(value, torch.Tensor) or value.ndim != 2 for value in tensors):
+        return False
+    rows, columns = source.shape
+    if not 1 <= rows <= REMOTE_ROUTE_ROWS or columns <= 0 or columns % 64:
+        return False
+    if down_weight.shape != (down_output.shape[1], columns) or router_weight.shape != (local_logits.shape[1], columns):
+        return False
+    if down_output.shape != (rows, down_weight.shape[0]) or local_logits.shape != (rows, router_weight.shape[0]):
+        return False
+    if down_output.shape[1] <= 0 or local_logits.shape[1] <= 0:
+        return False
+    if any(value.device != source.device for value in tensors[1:]):
+        return False
+    if any(value.dtype != torch.bfloat16 for value in (source, down_weight, router_weight, down_output)):
+        return False
+    if local_logits.dtype != torch.float32 or any(not value.is_contiguous() for value in tensors):
+        return False
+    # The kernel uses 128-bit source and weight loads, with naturally aligned
+    # BF16 and FP32 destinations. Reject offsets that contiguous views can carry.
+    return (all(value.data_ptr() % 16 == 0 for value in (source, down_weight, router_weight))
+            and down_output.data_ptr() % 2 == 0 and local_logits.data_ptr() % 4 == 0)
+
+
+@dataclass(frozen=True)
+class _DualTCProjection:
+    operation: object
+    down_weight: torch.Tensor
+    router_weight: torch.Tensor
+    down_output: torch.Tensor
+    logits: torch.Tensor
+    scratch: torch.Tensor
+    flags: torch.Tensor
+    max_rows: int
+    split_k: int
+    program: object = field(repr=False)
+
+    def __call__(self, source):
+        self.operation(source, self.down_weight, self.router_weight, self.down_output, self.logits,
+                       self.scratch, self.flags, self.max_rows, self.split_k)
 
 
 class PreparedMLP:
@@ -205,7 +322,8 @@ class PreparedLatentMoE:
         self.expert_reduce = PreparedChunkedAllReduce(self.expert_output, self.latent_sum, runtime=runtime,
                                                      coordinator=coordinator, session=session, name=name + ".expert_reduce")
         local_logits = buffer("local_router", weights["router"].shape[0], torch.float32)
-        self.router_projection = UnquantizedProjection(source, weights["router"], local_logits, session=session, name=name + ".router")
+        self.router_projection = None
+        self.dual_tc = None
         if "routes" not in buffers:
             buffers["routes"] = RouterScratch.allocate(tokens, device, experts=c["num_experts"], top_k=c["num_experts_per_token"])
         routes = buffers["routes"].rows(tokens)
@@ -218,11 +336,38 @@ class PreparedLatentMoE:
             self.down = prepare_projection(source, weights["latent_down_rows"],
                 buffer("local_down", latent // shard.world_size), session=session, name=name + ".latent_down_rows",
                 workspace=workspace)
+            if (route_remote and tokens <= REMOTE_ROUTE_ROWS and _dual_tc_device_supported(device)
+                    and _dual_tc_layout_supported(source, weights["latent_down_rows"], weights["router"],
+                                                  self.down.output, local_logits)):
+                provider = _load_dual_tc_provider()
+                if provider is not None:
+                    try:
+                        n_a, n_b = self.down.output.shape[1], local_logits.shape[1]
+                        split_k = provider.dual_tc_split_k(n_a, n_b, hidden, tokens)
+                        flags, scratch = storage.dual_tc_buffers(
+                            provider.dual_tc_flags_numel(n_a, n_b),
+                            provider.dual_tc_scratch_numel(n_a, n_b, REMOTE_ROUTE_ROWS, split_k), device)
+                        program = provider.compile_dual_tc_projection(
+                            int(device.index or 0), tokens, split_k, n_a, n_b, hidden)
+                    except (AttributeError, TypeError, ValueError):
+                        # An overlay whose sizing or compile signature does not match
+                        # this provider is not a reason to reject the existing model.
+                        pass
+                    else:
+                        record_numeric_tensor(weights["router"])
+                        self.dual_tc = _DualTCProjection(provider.bf16_dual_gemv_out,
+                            weights["latent_down_rows"], weights["router"], self.down.output, local_logits,
+                            scratch, flags, tokens, split_k, program)
+            if self.dual_tc is None:
+                self.router_projection = UnquantizedProjection(
+                    source, weights["router"], local_logits, session=session, name=name + ".router")
             self.route_gather = PreparedRouteGather(self.down.output, local_logits, weights["correction"],
                 self.latent, routes.weights, routes.ids, runtime=route_runtime, session=session,
                 coordinator=coordinator, name=name + ".route_gather", remote=route_remote,
                 transport=buffers.setdefault("route_transport", {}))
         else:
+            self.router_projection = UnquantizedProjection(
+                source, weights["router"], local_logits, session=session, name=name + ".router")
             logits = buffer("router", c["num_experts"], torch.float32)
             self.router_logits = logits
             if prefill_route_runtime is not None:
@@ -267,10 +412,14 @@ class PreparedLatentMoE:
             and workspace is not None and workspace.overlap else None)
 
     def __call__(self, source):
-        if self.concurrent_down is not None:
-            self.concurrent_down.start(source)
-        logits = self.router_projection(source)
-        if self.route_gather is not None:
+        if self.dual_tc is not None:
+            self.dual_tc(source)
+            logits = self.dual_tc.logits
+        else:
+            if self.concurrent_down is not None:
+                self.concurrent_down.start(source)
+            logits = self.router_projection(source)
+        if self.route_gather is not None and self.dual_tc is None:
             if self.concurrent_down is not None:
                 self.concurrent_down.finish(source, logits)
             else:
