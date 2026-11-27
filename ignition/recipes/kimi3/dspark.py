@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
+import triton
+import triton.language as tl
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RMSNorm
 
 from ignition.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
@@ -23,6 +25,7 @@ from ignition.components.mlp import MLPScratch, PreparedMLP
 from ignition.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from ignition.components.speculation import SpeculativeRngState
 from ignition.components.vocabulary import PreparedVocabularyProjection
+from ignition.preparation.triton import prepare_triton
 
 from .pointwise import rms_norm_columns
 from .config import draft_geometry
@@ -81,6 +84,110 @@ def local_heads(config, shard):
 # b12x decodes 128-wide heads; the draft's 64-wide heads attend zero-padded, with queries scaled so the kernel's
 # 1/sqrt(128) softmax scale applies the canonical 1/sqrt(64).
 PADDED_HEAD = 128
+POS_BLOCK = 16
+
+
+@triton.jit
+def _draft_stage_kv_windows(
+    KeyHist,
+    ValHist,
+    CurKey,
+    CurValue,
+    Starts,
+    Lengths,
+    StateRows,
+    QStartLoc,
+    StagedK,
+    StagedV,
+    LengthsOut,
+    kh_row_stride,
+    kh_pos_stride,
+    kh_head_stride,
+    kh_dim_stride,
+    vh_row_stride,
+    vh_pos_stride,
+    vh_head_stride,
+    vh_dim_stride,
+    cur_k_row_stride,
+    cur_k_head_stride,
+    cur_k_dim_stride,
+    cur_v_row_stride,
+    cur_v_head_stride,
+    cur_v_dim_stride,
+    sk_page_stride,
+    sk_pos_stride,
+    sk_head_stride,
+    sk_dim_stride,
+    sv_page_stride,
+    sv_pos_stride,
+    sv_head_stride,
+    sv_dim_stride,
+    TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PADDED_HEAD_DIM: tl.constexpr,
+    POS_BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    pblock = tl.program_id(1).to(tl.int64)
+    start = tl.load(Starts + r).to(tl.int64)
+    length = tl.load(Lengths + r).to(tl.int64)
+    prefix = tl.minimum(start, WINDOW)
+    if pblock == 0:
+        tl.store(LengthsOut + r, (prefix + length).to(tl.int32))
+    state_row = tl.load(StateRows + r).to(tl.int64)
+    q_start = tl.load(QStartLoc + r).to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)
+    zero = tl.zeros((HEAD_DIM,), dtype=tl.bfloat16)
+    base_off = pblock * POS_BLOCK
+    for i in tl.static_range(POS_BLOCK):
+        off = base_off + i
+        if off < CAPACITY:
+            valid = (length > 0) & (off < prefix + length)
+            from_hist = off < prefix
+            raw_pos = start - prefix + off
+            hist_pos = ((raw_pos % WINDOW) + WINDOW) % WINDOW
+            cur_idx = tl.minimum(tl.maximum(q_start + off - prefix, 0), TOKENS - 1)
+            slot = r * CAPACITY + off
+            page = slot // 128
+            pos = slot % 128
+            for kh in tl.static_range(KV_HEADS):
+                k_dst = StagedK + page * sk_page_stride + pos * sk_pos_stride + kh * sk_head_stride
+                v_dst = StagedV + page * sv_page_stride + pos * sv_pos_stride + kh * sv_head_stride
+                if valid:
+                    if from_hist:
+                        k_val = tl.load(KeyHist + state_row * kh_row_stride + hist_pos * kh_pos_stride
+                                        + kh * kh_head_stride + d * kh_dim_stride)
+                        v_val = tl.load(ValHist + state_row * vh_row_stride + hist_pos * vh_pos_stride
+                                        + kh * vh_head_stride + d * vh_dim_stride)
+                    else:
+                        k_val = tl.load(CurKey + cur_idx * cur_k_row_stride + kh * cur_k_head_stride
+                                        + d * cur_k_dim_stride)
+                        v_val = tl.load(CurValue + cur_idx * cur_v_row_stride + kh * cur_v_head_stride
+                                        + d * cur_v_dim_stride)
+                    tl.store(k_dst + d * sk_dim_stride, k_val)
+                    tl.store(v_dst + d * sv_dim_stride, v_val)
+                else:
+                    tl.store(k_dst + d * sk_dim_stride, zero)
+                    tl.store(v_dst + d * sv_dim_stride, zero)
+                if PADDED_HEAD_DIM > HEAD_DIM:
+                    tl.store(k_dst + (HEAD_DIM + d) * sk_dim_stride, zero)
+                    tl.store(v_dst + (HEAD_DIM + d) * sv_dim_stride, zero)
+
+
+def _prepare_draft_stage_kv_windows(key_cache, value_cache, key, value, staged_key, staged_value, lengths,
+                                    metadata, window):
+    rows = metadata.lengths.numel()
+    capacity = staged_key.shape[0] * staged_key.shape[1] // rows
+    args = (key_cache, value_cache, key, value, metadata.starts, metadata.lengths, metadata.state_rows,
+            metadata.query_start_loc, staged_key, staged_value, lengths,
+            *key_cache.stride(), *value_cache.stride(), *key.stride(), *value.stride(),
+            *staged_key.stride(), *staged_value.stride())
+    return prepare_triton(_draft_stage_kv_windows, args, (rows, triton.cdiv(capacity, POS_BLOCK)),
+        TOKENS=key.shape[0], WINDOW=window, CAPACITY=capacity, KV_HEADS=key.shape[1], HEAD_DIM=key.shape[2],
+        PADDED_HEAD_DIM=staged_key.shape[3], POS_BLOCK=POS_BLOCK, num_warps=2)
 
 
 class PreparedContext:
@@ -209,6 +316,8 @@ class DraftAttention(torch.nn.Module):
         self.pages = torch.arange(rows * count, device=scratch.embedding.device, dtype=torch.int32).view(rows, count)
         self.lengths = torch.zeros_like(metadata.lengths)
         self.window = d.window
+        self.stage_kv = _prepare_draft_stage_kv_windows(self.key_cache, self.value_cache, scratch.key, scratch.value,
+                                                        self.key, self.value, self.lengths, metadata, d.window)
         # Each block position attends causally to the committed window and the block's earlier positions.
         self.attention = PreparedPagedAttention(scratch.query, self.key, self.value, self.pages, self.lengths,
             metadata.query_start_loc, scratch.attended, mode="verify", width=block, window=d.window - 1,
@@ -227,10 +336,7 @@ class DraftAttention(torch.nn.Module):
         s.query[..., :width].copy_(rotate(query, m.positions, self.inverse) * self.query_scale)
         s.key.copy_(rotate(self.k_norm(k.view_as(s.key)), m.positions, self.inverse))
         s.value.copy_(v.view_as(s.value))
-        # Padding columns of the staged windows stay zero.
-        stage_windows(self.key_cache, s.key, self.key[..., :width], m)
-        stage_windows(self.value_cache, s.value, self.value[..., :width], m)
-        self.lengths.copy_(m.starts.clamp(max=self.window).int() + m.lengths)
+        self.stage_kv()
         self.attention()
         s.heads_output.view(-1, s.query.shape[1], width).copy_(s.attended[..., :width])
         return self.reduce(self.output(s.heads_output)), None
