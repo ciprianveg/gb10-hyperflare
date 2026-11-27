@@ -87,7 +87,7 @@ def assembled_meta_weights(draft, world, device="meta"):
 
     def tensor(name):
         shape = tuple(len(range(*part.indices(size))) for size, part in zip(shapes[name], extents[name]))
-        return torch.empty(shape, dtype=torch.bfloat16, device=device)
+        return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 
     layers, context = [], []
     for i in range(draft.layers):
@@ -133,13 +133,13 @@ def metadata_loader(monkeypatch):
             return False
 
         def linear(self, prefix, *, rows=None, columns=None):
-            return torch.empty((64, 64), device="cpu", dtype=torch.bfloat16)
+            return torch.zeros((64, 64), device="cpu", dtype=torch.bfloat16)
 
         def load_tensors(self, names):
-            return tuple(torch.empty(64, device="cpu", dtype=torch.bfloat16) for _ in names)
+            return tuple(torch.zeros(64, device="cpu", dtype=torch.bfloat16) for _ in names)
 
         def load_tensor(self, name, *, extent=None):
-            value = torch.empty((64, 64), device="cpu", dtype=torch.bfloat16)
+            value = torch.zeros((64, 64), device="cpu", dtype=torch.bfloat16)
             return value if extent is None else value[extent]
 
         def load_layer(self, index):

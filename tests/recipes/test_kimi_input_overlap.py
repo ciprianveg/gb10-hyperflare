@@ -60,6 +60,7 @@ def test_projection_and_shared_forks_preserve_outputs_and_balance_joins(
     source = torch.empty(rows, 4)
     logits = torch.empty(rows, 4)
     prepared = decoder.PreparedLatentMoE.__new__(decoder.PreparedLatentMoE)
+    prepared.dual_tc = None
     prepared.source = torch.empty_like(source)
     prepared.hidden_columns = torch.arange(4)
     prepared.latent = torch.empty_like(source)
