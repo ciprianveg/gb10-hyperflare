@@ -20,9 +20,9 @@ def test_pack_latent_records_guards_trace_without_tensor_methods():
     shards = type("S", (), {"world": 2, "index": 0})()
 
     # The exact guard expressions the export full-graph-traces must not evaluate
-    # tensor methods: Dynamo rejects non-Tensor ops, and the failed export failed
+    # tensor methods: Dynamo rejects non-Tensor ops, and the failed exports failed
     # on storage_offset inside these guards. Mirror the guards verbatim and trace
-    # them; the kernel itself needs an active driver and is covered on GPU.
+    # them; the kernels themselves need an active driver and are covered on GPU.
     def guard_only(pool, table, end, stage, shards, first):
         if (stage.shape[0] != shards.world or stage.shape[1] % (4 * RECORD_WORDS)
                 or table.dtype != torch.int32 or end.shape != (1,)):
@@ -31,6 +31,25 @@ def test_pack_latent_records_guards_trace_without_tensor_methods():
 
     traced = torch.compile(guard_only, fullgraph=True)
     assert traced(pool, table, end, stage, shards, 0) is stage
+
+
+def test_traced_pack_scatter_guards_are_storage_offset_free():
+    """Every guard reached from traced forwards must avoid tensor-method ops."""
+    import ast
+    from pathlib import Path
+
+    source = Path("ignition/recipes/kimi31/dcp.py").read_text()
+    tree = ast.parse(source)
+    # Traced paths: the module-level pack/scatter helpers called from Prepared*
+    # __call__ methods. __init__ validations may keep tensor-method checks.
+    traced = {name for name in ("pack_selected", "scatter_selected", "pack_index_records",
+                                "scatter_index_records", "pack_latent_records",
+                                "scatter_latent_records")}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in traced:
+            for call in ast.walk(node):
+                if isinstance(call, ast.Attribute) and call.attr in ("storage_offset", "data_ptr"):
+                    raise AssertionError(f"{node.name} evaluates {call.attr}() in a traced guard")
 
 
 def test_init_rejects_misaligned_pool_and_pack_rejects_bad_stage():

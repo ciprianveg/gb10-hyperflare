@@ -249,7 +249,7 @@ def pack_selected(pool, owners, slots, offsets, stage, shards):
     ``pool`` is this rank's latent cache as [records, 144] int32 words; ``stage`` is
     the [world, row_words] int32 varlen staging whose row ``shards.index`` owns.
     """
-    if (pool.shape[1] != RECORD_WORDS or pool.stride(1) != 1 or pool.storage_offset() % 4
+    if (pool.shape[1] != RECORD_WORDS or pool.stride(1) != 1
             or stage.shape[0] != shards.world or stage.shape[1] % RECORD_BYTES
             or owners.shape != slots.shape or slots.shape != offsets.shape):
         raise ValueError("selected-record packing requires word-aligned pool and staging rows")
@@ -263,7 +263,7 @@ def pack_selected(pool, owners, slots, offsets, stage, shards):
 def scatter_selected(stage, owners, offsets, output, shards):
     """Place every rank's packed records into the selected [rows, selections, 576] FP8 slab."""
     if (output.shape[0] != owners.shape[0] or output.shape[1] != owners.shape[1]
-            or output.shape[2] != RECORD_BYTES or output.storage_offset() % 4
+            or output.shape[2] != RECORD_BYTES
             or stage.shape[0] != shards.world or stage.shape[1] % RECORD_WORDS):
         raise ValueError("selected-record scattering requires a [rows, selections, 576] slab")
     rows, topk = owners.shape
@@ -344,7 +344,7 @@ def pack_index_records(pool, table, end, stage, shards, first):
     whole 132-byte records in local order, whatever pages back them.
     """
     if (stage.shape[0] != shards.world or stage.shape[1] % INDEX_WORDS
-            or pool.storage_offset() % 4 or table.dtype != torch.int32 or end.shape != (1,)):
+            or table.dtype != torch.int32 or end.shape != (1,)):
         raise ValueError("index packing requires a planar int32 pool and one int64 end")
     window = stage.shape[1] // (4 * INDEX_WORDS)
     words = pool.view(torch.int32).view(-1) if pool.dtype == torch.uint8 else pool.view(-1)
@@ -355,8 +355,12 @@ def pack_index_records(pool, table, end, stage, shards, first):
 
 
 def scatter_index_records(stage, end, history, shards, first):
-    """Place every rank's gathered index records at their global positions of ``history``."""
-    if (history.storage_offset() % 4 or history.shape[1] * history.element_size() != 2112 * 4
+    """Place every rank's gathered index records at their global positions of ``history``.
+
+    ``__init__`` validated the history's word alignment; tracing cannot evaluate
+    tensor methods.
+    """
+    if (history.shape[1] * history.element_size() != 2112 * 4
             or stage.shape[0] != shards.world or stage.shape[1] % INDEX_WORDS):
         raise ValueError("index scattering requires planar [pages, 2112] int32 history")
     window = stage.shape[1] // (4 * INDEX_WORDS)
@@ -449,8 +453,12 @@ def pack_latent_records(pool, table, end, stage, shards, first):
 
 
 def scatter_latent_records(stage, end, slab, shards, first):
-    """Place every rank's gathered latent records at their global positions of ``slab``."""
-    if (slab.shape[1] != RECORD_BYTES or slab.storage_offset() % 4
+    """Place every rank's gathered latent records at their global positions of ``slab``.
+
+    ``__init__`` validated the slab's word alignment; tracing cannot evaluate
+    tensor methods.
+    """
+    if (slab.shape[1] != RECORD_BYTES
             or stage.shape[0] != shards.world or stage.shape[1] % (4 * RECORD_WORDS)):
         raise ValueError("latent scattering requires a planar [positions, 576] slab")
     window = stage.shape[1] // (4 * RECORD_WORDS)
