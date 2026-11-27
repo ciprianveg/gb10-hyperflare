@@ -12,6 +12,24 @@ from ignition.recipes.kimi3 import bootstrap, recipe
 from ignition.recipes.declaration import Speculation
 
 
+def test_multi_host_c4_24_row_ladder_covers_fixed_nst3_through_nst5():
+    config = bootstrap.PreparationConfig(devices=(0,) * 16, hosts=tuple(f"h{i}" for i in range(16)),
+        draft_checkpoint="draft", max_active=4, speculative_widths=tuple(range(1, 9)),
+        speculative_token_capacity=24, speculative_graph_budget=28)
+    shapes = config.speculative_round_shapes
+
+    assert len(shapes) == 22
+    assert config.speculative_fixed_width is None
+    assert (4, 4, 16) in shapes  # fixed NST3 at C4
+    assert (4, 5, 20) in shapes  # fixed NST4 at C4
+    assert (4, 6, 24) in shapes  # fixed NST5 at C4
+    assert not any(batch == 4 and width in (7, 8) for batch, width, _ in shapes)
+    with pytest.raises(ValueError, match="graph budget of at least 22"):
+        bootstrap.PreparationConfig(devices=(0,) * 16, hosts=tuple(f"h{i}" for i in range(16)),
+            draft_checkpoint="draft", max_active=4, speculative_widths=tuple(range(1, 9)),
+            speculative_token_capacity=24, speculative_graph_budget=21)
+
+
 def test_eight_hosts_may_each_use_their_own_gpu_zero():
     config = bootstrap.PreparationConfig(devices=(0,) * 8, hosts=tuple(f"h{i}" for i in range(8)),
                                          roce_ring=True)
@@ -198,6 +216,23 @@ def test_create_roce_runtime_reads_the_pipe_chunk_environment(monkeypatch, env, 
     with pytest.raises(ValueError, match="multiple of 16"):
         create_roce_runtime(object(), "cuda:0", max_tokens=32, pipe_tokens=4096,
                             hidden_size=4096, gather_bytes=4096, pipe_chunk_bytes=1000)
+
+
+def test_varlen_chunk_override_does_not_shrink_reserved_capacity(monkeypatch):
+    import sys
+    from ignition.preparation.collectives import create_roce_runtime
+
+    class Runtime:
+        def __init__(self, **options):
+            self.options = options
+
+    monkeypatch.setitem(sys.modules, "b12x.comm", SimpleNamespace(roce=SimpleNamespace(AllReduce=Runtime)))
+    monkeypatch.setenv("FLARE_ROCE_VARLEN_CHUNK_BYTES", str(64 << 20))
+    runtime = create_roce_runtime(object(), "cuda:0", max_tokens=32, pipe_tokens=4096,
+        hidden_size=4096, gather_bytes=4096, varlen_bytes=128 * 2048 * 576)
+
+    assert runtime.options["max_varlen_bytes"] == 150_994_944
+    assert runtime.options["varlen_chunk_bytes"] == 64 << 20
 
 
 def test_row_sharded_wrappers_bind_the_shard_geometry(monkeypatch):
