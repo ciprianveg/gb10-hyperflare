@@ -13,7 +13,8 @@ from .gqa_dspark_config import DSPARK_DIRECTORY, DSPARK_REPOSITORY, DSPARK_REVIS
 # Aggregate retained BF16 tensor bytes at TP16, including replicated Markov/norm/
 # confidence weights and the additional packed context-KV projection. The shared
 # checkpoint estimator divides by world size, so this also upper-bounds TP8.
-# Arena alignment, compiler scratch and capture memory remain separate headroom.
+# Keep this BF16 upper bound for selective MXFP8 too: planning does not credit
+# unmeasured savings or omit conversion scratch while loading.
 DSPARK_DEVICE_BYTES = 7_626_166_304
 
 
@@ -25,7 +26,8 @@ def final_draft_checkpoint(snapshot, plan):
         raise ValueError(f"stage the already downloaded final DSpark under {path}; preview dspark/ is not a substitute")
     draft = DSparkGQAConfig.load(path, ModelConfig.load(snapshot))
     draft.validate_storage_precision(online_mxfp8=plan.online_mxfp8,
-                                     online_mxfp8_scope=plan.online_mxfp8_scope)
+                                     online_mxfp8_scope=plan.online_mxfp8_scope,
+                                     draft_body_quantization=plan.speculation.draft_body_quantization)
     return path
 
 
@@ -38,9 +40,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         return prepare_kimi(snapshot, plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache,
             progress=progress, retain_graphs=retain_graphs, core_storage=core_storage, ranks=ranks,
             recipe=RECIPE, draft_source=(REPOSITORY, REVISION), draft_directory="dflash2")
-    if plan.speculation is not None and (plan.speculation.draft_head_quantization is not None
-                                         or plan.speculation.draft_body_quantization is not None):
-        raise ValueError("Kimi draft conversion requires --speculative-method dflash2")
+    if plan.speculation is not None and plan.speculation.draft_head_quantization is not None:
+        raise ValueError("Kimi draft vocabulary head conversion requires --speculative-method dflash2")
     if plan.speculation is not None:
         final_draft_checkpoint(snapshot, plan)
     return prepare_kimi(snapshot, plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache,

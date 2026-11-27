@@ -98,7 +98,7 @@ def target_vocabulary_weights(config, shard, device, target_embedding, target_he
 @dataclass(frozen=True)
 class DraftLayerWeights:
     qkv: torch.Tensor
-    output: torch.Tensor
+    output: object
     query_norm: torch.Tensor
     key_norm: torch.Tensor
     input_norm: torch.Tensor
@@ -115,11 +115,11 @@ class DraftWeights:
     caches through one projection. The embedding is column-sharded like the target's. The output head
     is the target's when the checkpoint's head is identical, and the Markov transition keeps its
     embedding replicated while its projection is vocabulary-sharded like the head. A plan storing
-    online MXFP8 holds the combination, attention outputs and MLPs as MXFP8; queries, keys, values,
-    the embedding and the Markov transition keep the checkpoint's BF16.
+    selective MXFP8 holds the combination, attention outputs and MLPs as MXFP8;
+    queries, keys, values, norms, confidence features and embeddings remain BF16.
     """
 
-    projection: torch.Tensor
+    projection: object
     hidden_norm: torch.Tensor
     context_kv: torch.Tensor
     norm: torch.Tensor
@@ -133,13 +133,18 @@ class DraftWeights:
 
     @classmethod
     def load(cls, snapshot, config, device, shard, *, target_head, target_embedding=None,
-             progress=None, online_mxfp8=False):
+             progress=None, online_mxfp8=False, draft_body_quantization=None):
         from ignition.components.weights import quantize_bf16_linear_as_mxfp8 as mxfp8_rows
+        from ignition.recipes.kimi31.gqa_dspark_config import DSparkGQAConfig
 
-        stored = mxfp8_rows if online_mxfp8 else lambda weight: weight
         d = config.draft
+        if draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError("selective GQA storage accepts only body mxfp8")
+        if draft_body_quantization is not None and not isinstance(d, DSparkGQAConfig):
+            raise ValueError("selective confidence-bearing storage requires validated K3.1 GQA geometry")
         if d.raw.get("enable_confidence_head") is True and online_mxfp8:
             raise ValueError("confidence-bearing DSpark qualification requires checkpoint BF16 weights")
+        stored = mxfp8_rows if online_mxfp8 or draft_body_quantization == "mxfp8" else lambda weight: weight
         d.validate_shard(shard)
         c, hidden = d.text, config.hidden
         manifest = inspect_indexed_checkpoint(snapshot)
@@ -187,5 +192,31 @@ class DraftWeights:
             if d.raw.get("enable_confidence_head") is True:
                 confidence = matrix("confidence_head.proj")
                 bias = loader.load_tensor("confidence_head.proj.bias")
-        return cls(projection, hidden_norm, torch.cat(context), norm, embedding, head, markov_embedding,
-                   markov_head, tuple(layers), confidence, bias)
+        result = cls(projection, hidden_norm, torch.cat(context), norm, embedding, head, markov_embedding,
+                     markov_head, tuple(layers), confidence, bias)
+        if isinstance(d, DSparkGQAConfig):
+            result.validate_selective_storage(draft_body_quantization, target_head)
+        return result
+
+    def validate_selective_storage(self, body_format, target_head):
+        """Reject conversion of protected checkpoint tensors, including the confidence features."""
+        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+        protected = [self.hidden_norm, self.context_kv, self.norm, self.embedding,
+                     target_head, self.markov_embedding, self.confidence_head, self.confidence_bias]
+        if self.head is not None:
+            protected.append(self.head)
+        for layer in self.layers:
+            protected.extend((layer.qkv, layer.query_norm, layer.key_norm, layer.input_norm,
+                              layer.post_attention_norm))
+        if any(not isinstance(value, torch.Tensor) or value.dtype != torch.bfloat16
+               or not bool(torch.isfinite(value).all()) for value in protected):
+            raise ValueError("GQA protected weights and confidence features must remain finite BF16")
+        selected = [self.projection]
+        for layer in self.layers:
+            selected.extend((layer.output, layer.mlp.gate_up, layer.mlp.down))
+        for value in selected:
+            if body_format == "mxfp8":
+                if not isinstance(value, MXFP8LinearWeight):
+                    raise ValueError("selective GQA body projections must use MXFP8 storage")
+            elif not isinstance(value, torch.Tensor) or value.dtype != torch.bfloat16:
+                raise ValueError("unconverted GQA body projections must remain BF16")

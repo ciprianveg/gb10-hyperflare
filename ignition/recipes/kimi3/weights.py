@@ -84,17 +84,17 @@ class ModelWeights:
                 from ignition.recipes.kimi31.dflash_weights import DraftWeights
                 draft_online_mxfp8 = draft_online_mxfp8 or draft_body_quantization == "mxfp8"
                 draft_args = dict(draft_head_quantization=draft_head_quantization)
-            elif draft_body_quantization is not None:
-                raise ValueError("DFlash2 body conversion requires DFlash2 draft weights")
-            elif draft_head_quantization is not None:
-                raise ValueError("Kimi draft head conversion requires the MLA DFlash2 draft")
             elif geometry == "gqa":
                 from .dspark_weights import DraftWeights
-
-                draft_args = dict(target_embedding=embedding)
+                if draft_head_quantization is not None:
+                    raise ValueError("GQA DSpark keeps the verifier vocabulary head in BF16")
                 if raw_draft.get("enable_confidence_head") is True and draft_online_mxfp8:
                     raise ValueError("confidence-bearing DSpark requires BF16 draft storage, not online MXFP8")
+                draft_args = dict(target_embedding=embedding,
+                    draft_body_quantization=draft_body_quantization)
             else:
+                if any(value is not None for value in (draft_body_quantization, draft_head_quantization)):
+                    raise ValueError("selective draft conversion requires GQA DSpark or the declared DFlash2 body path")
                 from ignition.recipes.kimi31.dspark_weights import DraftWeights
 
                 draft_args = dict(target_embedding=embedding)

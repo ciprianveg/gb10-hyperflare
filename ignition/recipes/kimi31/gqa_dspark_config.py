@@ -8,9 +8,11 @@ DSPARK_DIRECTORY = "dspark-final"
 
 
 class DSparkGQAConfig(DSparkConfig):
-    def validate_storage_precision(self, *, online_mxfp8, online_mxfp8_scope):
+    def validate_storage_precision(self, *, online_mxfp8, online_mxfp8_scope, draft_body_quantization=None):
+        if draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError("Kimi GQA selective storage requires body mxfp8")
         if online_mxfp8 and online_mxfp8_scope == "all":
-            raise ValueError("Kimi K3.1 GQA DSpark requires BF16 draft storage; use target-only kda-input scope")
+            raise ValueError("Kimi GQA requires BF16 draft storage; use target-only kda-input scope")
 
     @classmethod
     def from_dict(cls, raw, target):
