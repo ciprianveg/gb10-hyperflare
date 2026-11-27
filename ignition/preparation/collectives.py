@@ -180,6 +180,65 @@ def create_head_exchange(group, device, *, max_rows, heads, head_dim, query_head
         total_heads=heads, head_dim=head_dim, query_head_dim=query_head_dim, stream_affine=False, ipc=ipc)
 
 
+def _blocked_operation(state, default_ranks):
+    for index in (5, 3, 4, 1):
+        value = state[index]
+        if value:
+            ranks = (getattr(value, "ranks", default_ranks) if index in (5, 3) else
+                     getattr(value[0], "ranks", default_ranks) if index == 4 else value[0][1])
+            return index, tuple(ranks)
+    return None, None
+
+
+def _rank_can_advance(states, all_ranks, rank, state):
+    operation, local_ranks = _blocked_operation(state, all_ranks)
+    if operation is None:
+        return not state[0]
+    if not local_ranks or rank not in local_ranks or any(peer not in all_ranks for peer in local_ranks):
+        return True
+    members = [peer_state for peer_state, peer_rank in zip(states, all_ranks, strict=True)
+               if peer_rank in local_ranks]
+    if any(peer[0] for peer in members):
+        return True
+    if not all(peer[operation] for peer in members):
+        return False
+    if operation == 5:
+        return not any(peer[5] is None or getattr(peer[5], "key", None) != getattr(state[5], "key", None)
+                       or tuple(peer[5].ranks) != local_ranks for peer in members)
+    if operation == 3:
+        return not any(peer[3] is None or tuple(getattr(peer[3], "ranks", all_ranks)) != local_ranks
+                       for peer in members)
+    if operation == 4:
+        return not any({tuple(getattr(contribution, "ranks", all_ranks)) for contribution in peer[4]}
+                       != {local_ranks} for peer in members)
+    if any(tuple(ranks) != local_ranks for _, ranks in state[1]):
+        return True
+    return not any(peer[1] != state[1] for peer in members)
+
+
+def _describe_rank_state(state):
+    if state[0]:
+        return "done"
+    if state[5] is not None:
+        return (f"collective_tuning(key={getattr(state[5], 'key', None)!r}, "
+                f"step={getattr(state[5], 'step', None)!r}, ranks={getattr(state[5], 'ranks', None)!r})")
+    if state[3] is not None:
+        return f"cache(ranks={getattr(state[3], 'ranks', None)!r})"
+    if state[4]:
+        keys = [getattr(item, "key", None) for item in state[4][:3]]
+        return f"tuning(keys={keys!r}, count={len(state[4])}, ranks={getattr(state[4][0], 'ranks', None)!r})"
+    if state[1]:
+        return f"collective(pending={state[1]!r})"
+    return "running"
+
+
+def _format_deadlock(all_ranks, states):
+    grouped = {}
+    for rank, state in zip(all_ranks, states, strict=True):
+        grouped.setdefault(_describe_rank_state(state), []).append(rank)
+    return "; ".join(f"ranks {tuple(ranks)}: {label}" for label, ranks in grouped.items())
+
+
 def _tuning_results(contributions):
     """Forward finalist shards in rank order and select ordinary race winners."""
     races = {}
@@ -323,6 +382,10 @@ class CollectivePreparation:
                 if any(item[0] for item in states) and any(item[1] or item[3] is not None or item[4] or item[5] is not None
                                                         for item in states):
                     raise RuntimeError("a rank finished before its peer's collective declaration")
+                if not any(_rank_can_advance(states, self.ranks, rank, item)
+                           for rank, item in zip(self.ranks, states, strict=True)):
+                    raise RuntimeError(
+                        f"collective preparation deadlocked across ranks: {_format_deadlock(self.ranks, states)}")
                 authorization = {"collective_key": None}
                 if all(item[5] is not None for item in states):
                     if any(item[5].ranks != self.ranks for item in states):

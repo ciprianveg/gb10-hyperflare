@@ -125,6 +125,21 @@ def test_collective_race_contributions_are_exchanged_without_sharding(monkeypatc
     assert advances == [{"collective_key": None}, {"collective_tuning": (mine, theirs)}]
 
 
+def test_collective_tuning_key_disagreement_fails_instead_of_deadlocking(monkeypatch):
+    owner = coordinator(monkeypatch)
+    mine = SimpleNamespace(ranks=(4, 7), key="alpha", step="samples/1/0/0")
+    theirs = SimpleNamespace(ranks=(4, 7), key="beta", step="samples/1/0/0")
+    state = SimpleNamespace(done=False, ready_collectives=(), ready_cache=None,
+        ready_tuning=(), ready_collective_tuning=mine)
+    job = SimpleNamespace(advance=lambda **kwargs: state, close=lambda: None)
+    monkeypatch.setattr(dist, "all_gather_object",
+        lambda states, local, **kwargs: states.__setitem__(slice(None),
+            [local, (False, (), None, None, (), theirs)]))
+
+    with pytest.raises(RuntimeError, match="deadlocked.*alpha.*beta"):
+        owner.prepare(SimpleNamespace(begin=lambda *args, **kwargs: job), ())
+
+
 def test_entry_barrier_rejects_incomplete_group(monkeypatch):
     owner = coordinator(monkeypatch)
     with pytest.raises(ValueError, match="does not span its control group"):
