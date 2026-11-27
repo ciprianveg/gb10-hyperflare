@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact verification parity with overlapping caller scratch and poisoned tails."""
+"""Exact verification parity with overlapping caller scratch and poisoned tails.
+
+Component execution uses direct CUDA graph replay. Native raw-worker transport
+is a separate integration qualification gate.
+"""
 import os
 
 import pytest
@@ -10,7 +14,6 @@ import torch
 from ignition.components.sampling import DeviceRequestState, RequestAdmission
 from ignition.components.speculation import PreparedStochasticVerification, SpeculativeRngState
 from ignition.preparation.compilation import compile_forward
-from ignition.preparation.graphs import PreparedGraphBundle
 
 from tests.components.probability_mask_reference import FunctionalVerificationReference
 
@@ -55,16 +58,14 @@ def fixture(cls,alias,limited):
     call=compile_forward(forward);restore();call();torch.cuda.synchronize();restore()
     graph=torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):call()
-    bundle=PreparedGraphBundle(device=0,graphs={'verify':graph},buffers={},resources=(op,call,state,rng,workspace,rawq,rawp))
-    worker=bundle.start_worker();results=[]
+    results=[]
     try:
         for _ in range(3):
             restore();torch.cuda.synchronize();allocated=torch.cuda.memory_stats()['allocation.all.allocated']
-            ticket=worker.submit(0);completion=worker.poll(timeout_ms=30000)
-            assert completion is not None and completion.ticket==ticket and completion.error is None
+            graph.replay();torch.cuda.synchronize()
             assert torch.cuda.memory_stats()['allocation.all.allocated']==allocated
             results.append(snapshot())
-    finally:worker.close();graph.reset()
+    finally:graph.reset()
     if cls is PreparedStochasticVerification and alias=='disjoint':assert all(m.snapshot is None for m in op.probability_masks)
     return eager,results
 

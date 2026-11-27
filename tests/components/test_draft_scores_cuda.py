@@ -39,7 +39,7 @@ def _state(generator):
 @pytest.mark.parametrize("layout", ["duplicate", "stopped"])
 def test_fused_draft_scores_match_reference(prefix, live, layout):
     from ignition.components.draft_sampling import PreparedDraftDistribution
-    from ignition.components.speculation import PreparedSpeculativeDistributions
+    from .target_score_reference import UnfusedSpeculativeDistributions
 
     generator = torch.Generator().manual_seed(prefix * 10 + live)
     state = _state(generator)
@@ -52,7 +52,7 @@ def test_fused_draft_scores_match_reference(prefix, live, layout):
     logits = (torch.randn((batch, 1, VOCAB), generator=generator) * 4).to(torch.bfloat16).cuda()
     candidates = torch.randint(0, VOCAB, (batch, 4), generator=generator).cuda()
     candidates[1, 0] = -1
-    reference = PreparedSpeculativeDistributions(logits, state, slots, generations, live_rows, candidates,
+    reference = UnfusedSpeculativeDistributions(logits, state, slots, generations, live_rows, candidates,
                                                  prefix_offset=prefix)
     reference.prepare_scores()
     seed, offset = torch.zeros(batch, dtype=torch.int64, device="cuda"), torch.zeros(batch, dtype=torch.int64,

@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared conditional scores match compiled unfused scores and native replay."""
+"""Prepared conditional scores match eager and compiled reference execution.
+
+Native raw-worker transport is qualified separately from these component checks.
+"""
 
 import os
 
@@ -56,6 +59,47 @@ def _exact(actual, expected):
         assert torch.equal(actual, expected)
 
 
+# Only the legacy cross-compiled floating-point comparisons use these bounds.
+# Direct eager parity, discrete policy, and repeated compiled/replay outputs
+# remain bitwise exact.
+LEGACY_COMPILED_SCORE_ATOL = 1e-6
+LEGACY_COMPILED_SCORE_RTOL = 1e-5
+LEGACY_COMPILED_PROBABILITY_ATOL = 1e-7
+LEGACY_COMPILED_PROBABILITY_RTOL = 1e-6
+
+
+def _float_bits(value):
+    return value.view(torch.int16 if value.dtype == torch.bfloat16 else torch.int32)
+
+
+def _legacy_compiled_close(actual, expected, *, atol, rtol):
+    """Bound arithmetic drift without accepting changed distribution semantics."""
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    _exact(torch.isnan(actual), torch.isnan(expected))
+    _exact(torch.isinf(actual), torch.isinf(expected))
+    infinite = torch.isinf(actual) | torch.isinf(expected)
+    _exact(torch.signbit(actual)[infinite], torch.signbit(expected)[infinite])
+    zero = (actual == 0) | (expected == 0)
+    _exact(_float_bits(actual)[zero], _float_bits(expected)[zero])
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol, equal_nan=True)
+
+
+def _output_snapshot(operation, names):
+    return {name: getattr(operation, name).clone() for name in names}
+
+
+def _assert_repeated_replay_bitwise_stable(graph, operation, names, expected=None):
+    if expected is None:
+        expected = _output_snapshot(operation, names)
+    for _ in range(2):
+        allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+        for name in names:
+            _exact(getattr(operation, name), expected[name])
+
+
 def _request_snapshot(state):
     return {name: getattr(state, name).view(torch.int64).clone()
             if getattr(state, name).dtype == torch.uint64 else getattr(state, name).clone()
@@ -76,6 +120,9 @@ def _check_scores(reference, candidate, *, mutations=True):
     candidate_call = compile_forward(candidate.prepare_scores)
     baseline_call()
     candidate_call()
+    candidate_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(candidate_graph):
+        candidate_call()
     before = _request_snapshot(candidate.state)
     for phase in range(4 if mutations else 1):
         if phase == 1:
@@ -99,15 +146,75 @@ def _check_scores(reference, candidate, *, mutations=True):
         for name in ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"):
             _exact(getattr(candidate, name), getattr(reference, name))
         _assert_request_unchanged(candidate.state, before)
+        # Preserve the unfused eager oracle before either compiled implementation
+        # overwrites its output storage.
+        eager = _output_snapshot(reference, ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"))
         baseline_safe, baseline_params = baseline_call()
         safe, params = candidate_call()
         torch.cuda.synchronize()
         _exact(safe, baseline_safe)
         _exact(params, baseline_params)
         assert params.shape == (candidate.slots.numel(), 6)
-        for name in ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"):
-            _exact(getattr(candidate, name), getattr(reference, name))
+        _legacy_compiled_close(candidate.scores, eager["scores"],
+            atol=LEGACY_COMPILED_SCORE_ATOL, rtol=LEGACY_COMPILED_SCORE_RTOL)
+        for name in ("maximum", "valid", "packed_top_k", "packed_top_p"):
+            _exact(getattr(candidate, name), eager[name])
         _assert_request_unchanged(candidate.state, before)
+        _assert_repeated_replay_bitwise_stable(candidate_graph, candidate,
+            ("scores", "maximum", "valid", "packed_top_k", "packed_top_p"))
+        _assert_request_unchanged(candidate.state, before)
+    candidate_graph.reset()
+
+
+def test_legacy_compiled_near_tie_filter_boundaries():
+    reference, candidate = _fixture(1, 2, torch.float32, vocab=128)
+    state = candidate.state
+    state.histogram.zero_()
+    state.parameters[0] = torch.tensor([1., 1., 0., 1.2, .1, .05], device="cuda:0")
+    state.top_k[0] = 1
+    state.grammar_enabled[0] = 0
+    candidate.logits.fill_(-float("inf"))
+    two = torch.tensor(2.)
+    lower = torch.nextafter(two, torch.tensor(1.))
+    higher = torch.nextafter(two, torch.tensor(3.))
+    candidate.logits[0, 0, 2] = 0.
+    candidate.logits[0, 0, 3] = two
+    candidate.logits[0, 0, 4] = lower
+    candidate.logits[0, 0, 5] = higher
+    candidate.logits[0, 0, 6] = two
+    reference.prepare()
+    candidate.prepare()
+    expected = reference()
+    actual = candidate()
+    _exact(actual, expected)
+    _exact(candidate.valid, reference.valid)
+
+    before = _request_snapshot(state)
+    reference_full = compile_forward(reference)
+    candidate_full = compile_forward(candidate)
+    expected = reference_full()
+    actual = candidate_full()
+    _legacy_compiled_close(actual, expected, atol=LEGACY_COMPILED_PROBABILITY_ATOL,
+        rtol=LEGACY_COMPILED_PROBABILITY_RTOL)
+    _exact(candidate.valid, reference.valid)
+    # The unique one-ULP maximum survives top-k one. Both tied runners-up and
+    # the lower one-ULP neighbor retain exact zero probability.
+    _exact(actual[0, 0, 5], actual.new_tensor(1.))
+    _exact(actual[0, 0, [2, 3, 4, 6]], actual.new_zeros(4))
+
+    compiled = _output_snapshot(candidate, ("probabilities", "valid"))
+    candidate_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(candidate_graph):
+        candidate_full()
+    expected_probability = expected.clone()
+    expected_valid = reference.valid.clone()
+    _assert_repeated_replay_bitwise_stable(candidate_graph, candidate,
+        ("probabilities", "valid"), expected=compiled)
+    _legacy_compiled_close(candidate.probabilities, expected_probability,
+        atol=LEGACY_COMPILED_PROBABILITY_ATOL, rtol=LEGACY_COMPILED_PROBABILITY_RTOL)
+    _exact(candidate.valid, expected_valid)
+    _assert_request_unchanged(state, before)
+    candidate_graph.reset()
 
 
 @pytest.mark.parametrize("batch", [1, 2, 4, 8])
@@ -347,11 +454,16 @@ def test_target_score_aot_storage_binding_and_serialization(tmp_path):
     reference()
     candidate()
     _exact(candidate.probabilities, reference.probabilities)
+    _exact(candidate.valid, reference.valid)
+    eager_probability = reference.probabilities.clone()
+    eager_valid = reference.valid.clone()
     reference_compiled = aot_forward(reference)
     reference_compiled(reference)
     compiled = aot_forward(candidate)
     compiled(candidate)
-    _exact(candidate.probabilities, reference.probabilities)
+    _legacy_compiled_close(candidate.probabilities, eager_probability,
+        atol=LEGACY_COMPILED_PROBABILITY_ATOL, rtol=LEGACY_COMPILED_PROBABILITY_RTOL)
+    _exact(candidate.valid, eager_valid)
     saved = tmp_path / "target-filter.bin"
     compiled.save_compiled_function(str(saved))
     with saved.open("rb") as source:
@@ -359,7 +471,9 @@ def test_target_score_aot_storage_binding_and_serialization(tmp_path):
     assert restored.guard_check(candidate)
     candidate.probabilities.fill_(float("nan"))
     restored(candidate)
-    _exact(candidate.probabilities, reference.probabilities)
+    _legacy_compiled_close(candidate.probabilities, eager_probability,
+        atol=LEGACY_COMPILED_PROBABILITY_ATOL, rtol=LEGACY_COMPILED_PROBABILITY_RTOL)
+    _exact(candidate.valid, eager_valid)
 
 
 @pytest.mark.parametrize("batch", [16, 32, 64])
