@@ -64,7 +64,8 @@ def with_autotune_effort(prepare):
     """Apply the preparation config's effort throughout bootstrap declarations."""
     @wraps(prepare)
     def scoped(snapshot, config, *args, **kwargs):
-        with b12x_autotune_effort(config.autotune_effort):
+        from .compile_pool import early_compile_pool
+        with b12x_autotune_effort(config.autotune_effort), early_compile_pool(config, kwargs.get("rank")):
             return prepare(snapshot, config, *args, **kwargs)
 
     return scoped

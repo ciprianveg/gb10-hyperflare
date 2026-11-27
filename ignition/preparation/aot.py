@@ -811,7 +811,7 @@ class ForwardCache:
     def _prepare_many(self, functions, signatures, *, progress, coordinator, materialize, warmup,
                       before_run):
         from ignition.progress import phase
-        from .compile_pool import CompilePool
+        from .compile_pool import admitted_compile_pool
         from .inductor_tuning import InductorSelections
 
         if coordinator is not None:
@@ -820,7 +820,7 @@ class ForwardCache:
         selections = InductorSelections(self.device, lock_gpu_clocks=self.lock_gpu_clocks,
                                         source_identity=self.root.name)
         compiled, paths, pending = {}, {}, []
-        with phase(progress, "Compile model forwards", total=len(functions)) as stage, CompilePool(self.device,
+        with phase(progress, "Compile model forwards", total=len(functions)) as stage, admitted_compile_pool(self.device,
                 headroom_bytes=self.headroom_bytes, options=self.options, compile_workers=self.compile_workers) as compiler:
             def finish():
                 name, bound, path = _completed(pending)
@@ -890,7 +890,7 @@ class ForwardCache:
         """
         import torch.distributed as dist
         from ignition.progress import phase
-        from .compile_pool import CompilePool, allocate_workers, compiler_resources
+        from .compile_pool import admitted_compile_pool, allocate_workers, compiler_resources, close_unused_early_pool
         from .inductor_tuning import InductorSelections
 
         group, ranks = coordinator.group, coordinator.ranks
@@ -944,6 +944,16 @@ class ForwardCache:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                 counts = [count for count, _, _ in demand]
                 workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
+                for rank, host, (missing_jobs, resource, _), assigned_workers in zip(
+                        ranks, coordinator.hosts, demand, workers):
+                    detail = (f"compiler resources rank={rank} host={host} available={resource.available} "
+                              f"capacity={resource.capacity} headroom={resource.headroom} limit={resource.limit} "
+                              f"worker_bytes={resource.worker_bytes} missing_jobs={missing_jobs} "
+                              f"assigned_workers={assigned_workers}")
+                    if stage.console is not None:
+                        stage.console.print(detail, markup=False)
+                    else:
+                        stage.update(detail)
                 stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
                 assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):
@@ -955,8 +965,10 @@ class ForwardCache:
                     for borrower, forwards in zip(members, local):
                         assigned[borrower] = [(members[owner], index) for owner, index in forwards]
                 if workers[share]:
-                    compiler = compiler_scope.enter_context(CompilePool(
+                    compiler = compiler_scope.enter_context(admitted_compile_pool(
                         self.device, options=self.options, workers=workers[share]))
+                else:
+                    close_unused_early_pool(self.device)
                 loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
                          for owner, index in forwards if owner == share and borrower != share]
                 lent = {work[index][:2] for _, index in loans}

@@ -446,16 +446,31 @@ def test_draft_body_quantization_option(command):
     assert args.draft_body_quantization == "mxfp8"
 
 
-def test_draft_body_quantization_requires_dflash2_and_positive_depth():
-    from ignition.recipes.kimi31.recipe import RECIPE
-
-    with pytest.raises(UsageError, match="requires --speculative-method dflash2"):
-        devices = tuple(replace(gpu(i, 95), total_bytes=256 * GIB, free_bytes=255 * GIB) for i in range(16))
-        planning.fit(RECIPE, RECIPE.checkpoints[0], devices, concurrency=1,
-                     reserve_bytes=0, speculation=replace(RECIPE.speculation,
-                                                          draft_body_quantization="mxfp8"))
+def test_draft_body_quantization_requires_dflash2_for_non_kimi_and_positive_depth():
+    model = replace(SOLO, draft_body_quantizations=("mxfp8",))
+    with pytest.raises(UsageError, match="requires DFlash2"):
+        planning.fit(model, model.checkpoints[0], (gpu(0, 95),), concurrency=1,
+                     reserve_bytes=0, speculation=replace(DRAFTING, draft_body_quantization="mxfp8"))
     with pytest.raises(ValueError, match="positive learned draft depth"):
         Speculation(0, draft_body_quantization="mxfp8")
+
+
+def test_kimi_gqa_dspark_allows_selective_draft_body_mxfp8():
+    from ignition.recipes.kimi31.recipe import RECIPE
+
+    devices = tuple(replace(gpu(i, 95), total_bytes=256 * GIB, free_bytes=255 * GIB) for i in range(16))
+    fitted = planning.fit(RECIPE, RECIPE.checkpoints[0], devices, concurrency=1,
+        reserve_bytes=0, online_mxfp8=True, online_mxfp8_scope="kda-input",
+        speculation=replace(RECIPE.speculation, draft_body_quantization="mxfp8"))
+    assert fitted.speculation.draft_body_quantization == "mxfp8"
+    with pytest.raises(UsageError, match="retains the verifier's BF16 vocabulary head"):
+        planning.fit(RECIPE, RECIPE.checkpoints[0], devices, concurrency=1, reserve_bytes=0,
+            speculation=replace(RECIPE.speculation, draft_body_quantization="mxfp8",
+                                draft_head_quantization="nvfp4"))
+    with pytest.raises(UsageError, match="requires target-only kda-input scope"):
+        planning.fit(RECIPE, RECIPE.checkpoints[0], devices, concurrency=1, reserve_bytes=0,
+            online_mxfp8=True, online_mxfp8_scope="all",
+            speculation=replace(RECIPE.speculation, draft_body_quantization="mxfp8"))
 
 
 @pytest.mark.parametrize("alias,default", [("kimi-k3", "all"), ("kimi-k3.1-pro", "kda-input")])

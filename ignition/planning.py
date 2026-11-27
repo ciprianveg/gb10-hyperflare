@@ -485,8 +485,16 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
         if body is not None and body not in recipe.draft_body_quantizations:
             raise UsageError(f"--draft-body-quantization {body}: {checkpoint.alias}"
                              " does not prepare this draft body format")
-        if body is not None and speculation.method != "dflash2":
-            raise UsageError("--draft-body-quantization requires --speculative-method dflash2")
+        selective_gqa = recipe.name == "kimi31" and speculation.method in (None, "mtp")
+        if body is not None and speculation.method != "dflash2" and not selective_gqa:
+            raise UsageError("--draft-body-quantization requires DFlash2 or Kimi K3.1 GQA DSpark")
+        if recipe.name == "kimi31":
+            if selective_gqa and speculation.draft_head_quantization is not None:
+                raise UsageError("Kimi GQA DSpark retains the verifier's BF16 vocabulary head")
+            if not selective_gqa and speculation.markov_head_quantization is not None:
+                raise UsageError("Kimi Markov FP8 requires the GQA DSpark draft")
+            if selective_gqa and online_mxfp8 and online_mxfp8_scope == "all":
+                raise UsageError("Kimi GQA selective conversion requires target-only kda-input scope")
     if expert_scale_compression is not None and expert_scale_compression not in checkpoint.scale_compressed_device_bytes:
         raise UsageError(f"--expert-scale-compression {expert_scale_compression}: {checkpoint.alias}"
                          " does not prepare this scale encoding")
