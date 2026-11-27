@@ -246,7 +246,7 @@ def test_remote_dual_tc_uses_existing_outputs_and_maximum_persistent_scratch(mon
     dual = operation.dual_tc
     assert dual is not None and operation.router_projection is None
     assert compiles == [(0, 9, 8, 32, 32, 512)]
-    assert dual.operation is provider.bf16_dual_gemv_out and dual.program is program
+    assert dual.program is program
     assert dual.down_output is operation.down.output
     assert dual.logits is context.gathers[0].logits
     assert dual.down_output is context.gathers[0].down

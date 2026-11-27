@@ -219,7 +219,13 @@ def _dual_tc_layout_supported(source, down_weight, router_weight, down_output, l
 
 @dataclass(frozen=True)
 class _DualTCProjection:
-    operation: object
+    """Call the dual-GEMV operator by qualified name, never by stored callable.
+
+    ``torch.library.custom_op`` wrappers and their dispatch handles are not
+    picklable, and a compile worker rebuilds this dataclass from its metadata;
+    storing the callable breaks that rebuild. The module identity was verified
+    when the projection was prepared.
+    """
     down_weight: torch.Tensor
     router_weight: torch.Tensor
     down_output: torch.Tensor
@@ -231,9 +237,11 @@ class _DualTCProjection:
     program: object = field(repr=False)
 
     def __call__(self, source):
-        self.operation(source, self.down_weight, self.router_weight, self.down_output, self.logits,
-                       self.scratch, self.flags, self.max_rows, self.split_k)
+        module = _load_dual_tc_provider()
 
+        module.bf16_dual_gemv_out(source, self.down_weight, self.router_weight,
+                                  self.down_output, self.logits, self.scratch, self.flags,
+                                  self.max_rows, self.split_k)
 
 class PreparedMLP:
     """A SiTU MLP; with an overlapping workspace, ``start`` and ``finish`` run it on the auxiliary stream."""
@@ -355,9 +363,8 @@ class PreparedLatentMoE:
                         pass
                     else:
                         record_numeric_tensor(weights["router"])
-                        self.dual_tc = _DualTCProjection(provider.bf16_dual_gemv_out,
-                            weights["latent_down_rows"], weights["router"], self.down.output, local_logits,
-                            scratch, flags, tokens, split_k, program)
+                        self.dual_tc = _DualTCProjection(weights["latent_down_rows"], weights["router"],
+                            self.down.output, local_logits, scratch, flags, tokens, split_k, program)
             if self.dual_tc is None:
                 self.router_projection = UnquantizedProjection(
                     source, weights["router"], local_logits, session=session, name=name + ".router")
