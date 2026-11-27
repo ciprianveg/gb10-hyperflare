@@ -140,6 +140,25 @@ def test_collective_tuning_key_disagreement_fails_instead_of_deadlocking(monkeyp
         owner.prepare(SimpleNamespace(begin=lambda *args, **kwargs: job), ())
 
 
+def test_independent_subgroup_progress_is_not_a_full_group_deadlock(monkeypatch):
+    owner = coordinator(monkeypatch)
+    owner.ranks = (4, 5, 6, 7)
+    local = SimpleNamespace(done=False, ready_cache=None, ready_tuning=(), ready_collective_tuning=None,
+        ready_collectives=(SimpleNamespace(key="reduce", ranks=(4, 5)),))
+    matching = (False, (("reduce", (4, 5)),), None, None, (), None)
+    incompatible = [(False, ((key, (6, 7)),), None, None, (), None) for key in ("alpha", "beta")]
+    closed = []
+    job = SimpleNamespace(advance=lambda **kwargs: local, close=lambda: closed.append(True))
+    monkeypatch.setattr(dist, "all_gather_object",
+        lambda states, value, **kwargs: states.__setitem__(slice(None), [value, matching, *incompatible]))
+
+    # Ranks 4/5 can enter their independent collective. Ranks 6/7 disagree and cannot,
+    # but that subgroup blockage must not be diagnosed as a full-group deadlock.
+    with pytest.raises(RuntimeError, match="declarations differ across ranks"):
+        owner.prepare(SimpleNamespace(begin=lambda *args, **kwargs: job), ())
+    assert closed == [True]
+
+
 def test_entry_barrier_rejects_incomplete_group(monkeypatch):
     owner = coordinator(monkeypatch)
     with pytest.raises(ValueError, match="does not span its control group"):

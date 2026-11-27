@@ -218,7 +218,7 @@ def test_create_roce_runtime_reads_the_pipe_chunk_environment(monkeypatch, env, 
                             hidden_size=4096, gather_bytes=4096, pipe_chunk_bytes=1000)
 
 
-def test_varlen_chunk_override_does_not_shrink_reserved_capacity(monkeypatch):
+def test_windowed_varlen_chunks_preserve_36_mib_capacity(monkeypatch):
     import sys
     from ignition.preparation.collectives import create_roce_runtime
 
@@ -226,13 +226,28 @@ def test_varlen_chunk_override_does_not_shrink_reserved_capacity(monkeypatch):
         def __init__(self, **options):
             self.options = options
 
+    capacity = bootstrap.prefill_record_exchange("windowed").varlen_bytes
+    assert capacity == 37_748_736
     monkeypatch.setitem(sys.modules, "b12x.comm", SimpleNamespace(roce=SimpleNamespace(AllReduce=Runtime)))
-    monkeypatch.setenv("FLARE_ROCE_VARLEN_CHUNK_BYTES", str(64 << 20))
-    runtime = create_roce_runtime(object(), "cuda:0", max_tokens=32, pipe_tokens=4096,
-        hidden_size=4096, gather_bytes=4096, varlen_bytes=128 * 2048 * 576)
 
-    assert runtime.options["max_varlen_bytes"] == 150_994_944
-    assert runtime.options["varlen_chunk_bytes"] == 64 << 20
+    def runtime():
+        return create_roce_runtime(object(), "cuda:0", max_tokens=32, pipe_tokens=4096,
+            hidden_size=4096, gather_bytes=4096, varlen_bytes=capacity)
+
+    monkeypatch.delenv("FLARE_ROCE_VARLEN_CHUNK_BYTES", raising=False)
+    default = runtime()
+    assert default.options["max_varlen_bytes"] == capacity
+    assert "varlen_chunk_bytes" not in default.options
+
+    for chunk in (16 << 20, 32 << 20):
+        monkeypatch.setenv("FLARE_ROCE_VARLEN_CHUNK_BYTES", str(chunk))
+        overridden = runtime()
+        assert overridden.options["max_varlen_bytes"] == capacity
+        assert overridden.options["varlen_chunk_bytes"] == chunk
+
+    monkeypatch.setenv("FLARE_ROCE_VARLEN_CHUNK_BYTES", str(64 << 20))
+    with pytest.raises(ValueError, match="within the capacity"):
+        runtime()
 
 
 def test_row_sharded_wrappers_bind_the_shard_geometry(monkeypatch):
