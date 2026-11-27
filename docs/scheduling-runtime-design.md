@@ -272,15 +272,18 @@ Graph estimates use these GPU observations for both isolated and queued executio
 Host dispatch, completion delivery, and polling time do not enter a graph's cost.
 Missing or zero device intervals neither change an estimate nor make it fresh.
 
-Prefill exploration excludes a larger unmeasured graph when a smaller prepared
-capacity consumes the same tokens up to the next message or prompt endpoint.
-Measured graphs remain eligible according to their observed costs.
+Cold pure-prefill discovery uses only the natural-fit capacity: the smallest
+prepared capacity that consumes the most tokens in one step up to the next message
+or prompt endpoint. Candidate generation and prerequisite lookahead apply the same
+restriction, so an unmeasured smaller graph cannot displace a measured full-size
+graph after its first chunk. Measured graphs of every capacity remain eligible
+according to their observed costs, and mixed-prefill discovery is unchanged.
 
 An indeterminate candidate wins over a determinate candidate, then competes by
 expected useful value. Equal values prefer shorter known time, less recently
 used requests, and smaller physical padding. Unknown graphs require an empty
 submission queue and completion feedback. A lone cold request consequently tries
-its largest useful prefill or speculation extent without a solo-request rule.
+its natural-fit prefill or largest useful speculation extent without a solo-request rule.
 
 Stale physical dispatches also require an empty queue and completion feedback,
 while retaining their measured costs for ranking. Commit rechecks freshness

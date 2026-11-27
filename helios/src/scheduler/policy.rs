@@ -339,6 +339,28 @@ impl RequestScheduler {
         end.saturating_sub(start)
     }
 
+    /// Smallest registered capacity that performs the most prefill work in one step.
+    /// Restricting cold discovery to this natural fit prevents unmeasured smaller
+    /// graphs from displacing a measured full-capacity graph after its first chunk.
+    fn natural_fit_prefill_capacity(
+        &self,
+        request: &LiveRequest,
+        kind: GraphKind,
+        catalog: &[usize],
+    ) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None;
+        for &capacity in catalog {
+            let work = self.prefill_work(request, capacity);
+            if work == 0 || self.costs.duration(kind, 1, capacity).is_none() {
+                continue;
+            }
+            if best.is_none_or(|(_, best_work)| work > best_work) {
+                best = Some((capacity, work));
+            }
+        }
+        best.map(|(capacity, _)| capacity)
+    }
+
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
         self.submissions.len() < 2
             && !self.submissions.values().any(|s| s.requires_feedback)
@@ -456,12 +478,21 @@ impl RequestScheduler {
         };
         if r.consumed_tokens < r.prompt_tokens as u64 {
             let kind = r.prefill_kind();
-            for &capacity in self.prefill_catalog(kind) {
+            let catalog = self.prefill_catalog(kind);
+            let mut natural_fit = None;
+            for &capacity in catalog {
                 let work = self.prefill_work(r, capacity);
                 if work == 0 {
                     continue;
                 }
                 if let Some(ns) = self.costs.duration(kind, 1, capacity) {
+                    if ns == 0
+                        && *natural_fit
+                            .get_or_insert_with(|| self.natural_fit_prefill_capacity(r, kind, catalog))
+                            != Some(capacity)
+                    {
+                        continue;
+                    }
                     consider(
                         ns,
                         value.prefill(
@@ -702,8 +733,19 @@ impl RequestScheduler {
                 } else {
                     width
                 };
-                if role == GraphKind::Prefill && self.prefill_work(request, extent) == 0 {
-                    continue;
+                if role.is_prefill() {
+                    let work = self.prefill_work(request, extent);
+                    if work == 0
+                        || (!mixed
+                            && ns == 0
+                            && self.natural_fit_prefill_capacity(
+                                request,
+                                role,
+                                self.prefill_catalog(role),
+                            ) != Some(extent))
+                    {
+                        continue;
+                    }
                 }
                 let offer = (
                     slot,
@@ -851,11 +893,10 @@ impl RequestScheduler {
             if kind.is_prefill() {
                 let catalog = self.prefill_catalog(kind);
                 let work = self.prefill_work(r, capacity);
-                // Explore larger graphs only when they can consume additional tokens.
+                // Cold discovery uses the smallest capacity with maximum single-step work.
                 if work == 0
-                    || (duration_ns == 0 && catalog.iter()
-                        .take_while(|&&smaller| smaller < capacity)
-                        .any(|&smaller| self.prefill_work(r, smaller) == work))
+                    || (duration_ns == 0
+                        && self.natural_fit_prefill_capacity(r, kind, catalog) != Some(capacity))
                 {
                     continue;
                 }

@@ -1207,6 +1207,41 @@ fn measured_step(s: &mut RequestScheduler, duration_ns: u64, accepted: usize) ->
     plan
 }
 
+#[test]
+fn cold_prefill_discovery_reuses_natural_fit_instead_of_stepping_down() {
+    let mut s = cold_engine(1, false);
+    let handle = add(&mut s, 1, 1024, 1);
+    assert_eq!(measured_step(&mut s, MS / 10, 0).kind, GraphKind::Init);
+
+    let first = measured_step(&mut s, 9 * MS, 0);
+    assert_eq!((first.kind, first.token_capacity, first.origin),
+        (GraphKind::Prefill, 512, PlanOrigin::Discovery));
+    assert_eq!(s.request(handle).unwrap().consumed_tokens, 512);
+
+    let second = measured_step(&mut s, 9 * MS, 0);
+    assert_eq!((second.kind, second.token_capacity, second.origin),
+        (GraphKind::Prefill, 512, PlanOrigin::Ordinary));
+    assert_eq!(s.request(handle).unwrap().consumed_tokens, 1024);
+}
+
+#[test]
+fn measured_smaller_prefill_remains_eligible_after_natural_fit_discovery() {
+    let mut s = cold_engine(1, false);
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, MS);
+    let handle = add(&mut s, 1, 1024, 1);
+    assert_eq!(measured_step(&mut s, MS / 10, 0).kind, GraphKind::Init);
+
+    let first = measured_step(&mut s, 9 * MS, 0);
+    assert_eq!((first.kind, first.token_capacity, first.origin),
+        (GraphKind::Prefill, 512, PlanOrigin::Discovery));
+    for expected_consumed in [768, 1024] {
+        let plan = measured_step(&mut s, MS, 0);
+        assert_eq!((plan.kind, plan.token_capacity, plan.origin),
+            (GraphKind::Prefill, 256, PlanOrigin::Ordinary));
+        assert_eq!(s.request(handle).unwrap().consumed_tokens, expected_consumed);
+    }
+}
+
 fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
     let mut s = RequestScheduler::new(
         [17; 32],
