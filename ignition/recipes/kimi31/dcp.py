@@ -433,10 +433,11 @@ def pack_latent_records(pool, table, end, stage, shards, first):
     """Pack this rank's latent records of local positions from ``first`` into its row.
 
     ``pool`` is this rank's paged latent cache as a flat int32 word view; rows hold
-    whole 576-byte records in local order, whatever pages back them.
+    whole 576-byte records in local order, whatever pages back them. ``__init__``
+    validated the pool's word alignment; tracing cannot evaluate tensor methods.
     """
     if (stage.shape[0] != shards.world or stage.shape[1] % (4 * RECORD_WORDS)
-            or pool.storage_offset() % 4 or table.dtype != torch.int32 or end.shape != (1,)):
+            or table.dtype != torch.int32 or end.shape != (1,)):
         raise ValueError("latent packing requires a paged int32 pool and one int64 end")
     window = stage.shape[1] // (4 * RECORD_WORDS)
     words = pool.view(torch.int32).view(-1) if pool.dtype == torch.uint8 else pool.view(-1)
@@ -592,7 +593,11 @@ class PreparedRemoteLatentHistory:
             raise ValueError("remote latent history requires paged records, a planar slab, "
                              "and one int64 end")
         self.shards, self.table, self.end, self.slab = shards, table, end, slab
+        # Whole-record int32 words need the underlying page storage word-aligned; the
+        # traced packing path cannot call tensor methods, so this is checked once here.
         self.pool = cache.view(torch.int32).view(-1, RECORD_WORDS)
+        if self.pool.storage_offset() % 4 or self.pool.stride(1) != 1:
+            raise ValueError("latent packing requires a word-aligned paged pool")
         self.window, self.windows = window, -(-slab.shape[0] // (window * world))
         self.stage = storage.buffer("remote_latent_stage", (world, window * RECORD_BYTES), torch.uint8)
         self.counts = storage.buffer("remote_latent_counts", (world,), torch.int64)
