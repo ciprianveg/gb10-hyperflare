@@ -70,6 +70,8 @@ def _assert_request_unchanged(state, before):
 
 
 def _check_scores(reference, candidate, *, mutations=True):
+    if not candidate._prepared:
+        candidate.prepare()
     baseline_call = compile_forward(reference.prepare_scores)
     candidate_call = compile_forward(candidate.prepare_scores)
     baseline_call()
