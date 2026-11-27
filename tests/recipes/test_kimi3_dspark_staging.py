@@ -73,7 +73,7 @@ def test_fused_window_launch_binds_separate_current_values_and_real_strides(monk
     assert len(calls) == 1
     kernel, args, grid, options = calls[0]
     assert kernel is dspark._draft_stage_kv_windows
-    assert grid == (rows, 128 // dspark.POS_BLOCK)
+    assert grid == (rows, 128 // dspark.POS_BLOCK, 1)
     expected_tensors = (key_cache, value_cache, key, value, metadata.starts, metadata.lengths,
                         metadata.state_rows, metadata.query_start_loc, staged_key, staged_value, lengths)
     assert all(actual is expected for actual, expected in

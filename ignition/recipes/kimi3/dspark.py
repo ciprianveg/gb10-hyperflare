@@ -185,7 +185,7 @@ def _prepare_draft_stage_kv_windows(key_cache, value_cache, key, value, staged_k
             metadata.query_start_loc, staged_key, staged_value, lengths,
             *key_cache.stride(), *value_cache.stride(), *key.stride(), *value.stride(),
             *staged_key.stride(), *staged_value.stride())
-    return prepare_triton(_draft_stage_kv_windows, args, (rows, triton.cdiv(capacity, POS_BLOCK)),
+    return prepare_triton(_draft_stage_kv_windows, args, (rows, triton.cdiv(capacity, POS_BLOCK), 1),
         TOKENS=key.shape[0], WINDOW=window, CAPACITY=capacity, KV_HEADS=key.shape[1], HEAD_DIM=key.shape[2],
         PADDED_HEAD_DIM=staged_key.shape[3], POS_BLOCK=POS_BLOCK, num_warps=2)
 
