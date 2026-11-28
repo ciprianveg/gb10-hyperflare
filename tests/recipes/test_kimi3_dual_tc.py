@@ -114,6 +114,9 @@ def _make_moe(monkeypatch, *, provider=None, provider_loader=None, remote=True, 
     projections, gathers, recorded = [], [], []
     loader = (lambda: provider) if provider_loader is None else provider_loader
     monkeypatch.setattr(decoder, "_load_dual_tc_provider", loader)
+    # The traced call resolves the provider through the module slot, which the
+    # real loader populates; keep it in sync with the fixture loader here.
+    monkeypatch.setattr(decoder, "_DUAL_TC_PROVIDER", provider, raising=False)
     monkeypatch.setattr(decoder, "_dual_tc_device_supported", lambda device: device_supported)
     monkeypatch.setattr(decoder, "record_numeric_tensor", recorded.append)
 

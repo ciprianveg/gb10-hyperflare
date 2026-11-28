@@ -172,15 +172,38 @@ _DUAL_TC_MEMBERS = (
 )
 
 
+_DUAL_TC_PROVIDER = None
+
+
 def _load_dual_tc_provider():
-    """Return a complete optional provider, or retain the unfused projections."""
+    """Return a complete optional provider, or retain the unfused projections.
+
+    A successful load is remembered in the module-level ``_DUAL_TC_PROVIDER``
+    slot; the traced forward reads that plain global, which Dynamo traces as a
+    constant, instead of calling importlib inside the graph, which Dynamo
+    rejects.
+    """
+    global _DUAL_TC_PROVIDER
     try:
         provider = importlib.import_module("b12x.gemm.bf16_gemv._dual_tc")
     except Exception:
         # The overlay is optional and its CUDA/CuTe dependencies vary with the
         # pinned provider. An import or ABI failure must not change model coverage.
+        _DUAL_TC_PROVIDER = None
         return None
-    return provider if all(callable(getattr(provider, name, None)) for name in _DUAL_TC_MEMBERS) else None
+    if all(callable(getattr(provider, name, None)) for name in _DUAL_TC_MEMBERS):
+        _DUAL_TC_PROVIDER = provider
+        return provider
+    _DUAL_TC_PROVIDER = None
+    return None
+
+
+# Populate the slot at import time so every process that traces the forwards —
+# including compile workers that rebuild prepared metadata without running
+# preparation — sees the same provider the preparing process saw. Optional by
+# construction: a failed import leaves the slot None and no dual-GEMV
+# projection is prepared, so no traced forward references it.
+_DUAL_TC_PROVIDER = _load_dual_tc_provider()
 
 
 def _dual_tc_device_supported(device):
@@ -237,11 +260,15 @@ class _DualTCProjection:
     program: object = field(repr=False)
 
     def __call__(self, source):
-        module = _load_dual_tc_provider()
+        # A plain module-global read, which Dynamo traces as a constant: the
+        # provider was loaded and slotted when this projection was prepared,
+        # and importlib.import_module is rejected inside a traced graph.
+        provider = _DUAL_TC_PROVIDER
 
-        module.bf16_dual_gemv_out(source, self.down_weight, self.router_weight,
-                                  self.down_output, self.logits, self.scratch, self.flags,
-                                  self.max_rows, self.split_k)
+        provider.bf16_dual_gemv_out(source, self.down_weight, self.router_weight,
+                                    self.down_output, self.logits, self.scratch,
+                                    self.flags, self.max_rows, self.split_k)
+
 
 class PreparedMLP:
     """A SiTU MLP; with an overlapping workspace, ``start`` and ``finish`` run it on the auxiliary stream."""
