@@ -29,6 +29,17 @@ def _owned_queries(Query, Weights, Positions, Rank, LocalQuery, LocalWeights, Le
     tl.store(Lengths + row, tl.where(active, position + 1, 0).to(tl.int32))
 
 
+def query_sharding_eligible(rows, metadata, context):
+    """Keep legacy large-prefill validation; smaller graphs require declared history."""
+    if rows >= 4096:
+        return True
+    return (rows >= 1024 and context is not None and metadata.starts.numel() == 1
+            and (getattr(context, "remote", False) or getattr(context, "index_staging", None) is not None)
+            and getattr(context, "index_records", None) is not None
+            and getattr(context, "index_columns", None) is not None
+            and getattr(context, "selections", None) is not None)
+
+
 class PreparedQuerySelection:
     """Score interleaved query rows over replicated owner-encoded index history.
 
@@ -44,7 +55,7 @@ class PreparedQuerySelection:
         from .indexer import SharedBuffers
 
         rows = query.shape[0]
-        if (rows < 4096 or query.shape != (rows, 4096) or query.dtype != torch.bfloat16
+        if (rows < 1024 or query.shape != (rows, 4096) or query.dtype != torch.bfloat16
                 or weights.shape != (rows, 32) or weights.dtype != torch.bfloat16
                 or query.stride(1) != 1 or weights.stride(1) != 1
                 or metadata.starts.numel() != 1 or context is None

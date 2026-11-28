@@ -130,9 +130,9 @@ class PreparedDSAIndexer:
         selection_buffers = buffers.setdefault("selection", {})
         cache_pages = cache.view(-1, 64 * 132)
         self.cache, self.sharded = cache_pages, None
-        if mode == "prefill" and rows >= 4096:
-            from .query_selection import PreparedQuerySelection
+        from .query_selection import PreparedQuerySelection, query_sharding_eligible
 
+        if mode == "prefill" and query_sharding_eligible(rows, metadata, context):
             self.sharded = PreparedQuerySelection(self.query, self.head_weights, cache_pages,
                 metadata, shards, context, buffers.setdefault("query_selection", {}),
                 session=session, name=name + ".queries", workspace=workspace, allocator=allocator,

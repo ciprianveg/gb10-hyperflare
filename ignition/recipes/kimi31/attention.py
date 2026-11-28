@@ -45,7 +45,8 @@ class PreparedDSA(PreparedMLAProjection):
 
     Decode and verification gather absorbed query heads and combine local selected-record
     partials by their LSE. Prefill keeps local heads and gathers only each
-    128-query slice's selected records into a reusable one-record-page slab.
+    128-query slice's selected records into a reusable one-record-page slab,
+    except windowed remote prefill, which addresses its published slab directly.
     """
 
     def __init__(self, weights, source, metadata, cache, *, index_cache, eps, mode, session, name, workspace,
@@ -60,6 +61,9 @@ class PreparedDSA(PreparedMLAProjection):
         self.shards = ContextShards() if context is None else context.shards
         context_session = getattr(context, "session", None) or session
         self.remote = getattr(context, "remote", False)
+        direct_prefill = (mode == "prefill" and self.remote and replica_latent is None
+                          and getattr(context, "window_records", 0) > 0
+                          and context.staged_records is not None)
         # A11: this layer's replica slabs; the first DSA layer publishes the chunk's
         # records once per chunk (the selection barrier), every layer reads locally.
         self.replica_latent, self.replica_index = replica_latent, replica_index
@@ -122,21 +126,17 @@ class PreparedDSA(PreparedMLAProjection):
             starts, pages = constants.starts[:rows + 1], constants.pages[:rows]
             part = dict(selector=selector, owners=owners, slots=slots, counts=counts)
             if mode == "prefill":
-                selected = storage.buffer("records", (rows, TOPK, RECORD_BYTES), FP8)
+                selected = None if direct_prefill else storage.buffer("records", (rows, TOPK, RECORD_BYTES), FP8)
                 if self.remote and self.replica_latent is not None:
                     # A11: selections read this rank's replica by global position —
                     # owners are all zero and slots carry global tokens.
                     part["gather"] = PreparedPeerRecordGather(self.replica_peers, owners, slots,
                         counts, selected, peer_records=self.replica_latent.shape[0],
                         session=session, name=f"{name}.records{start}")
-                elif (self.remote and getattr(context, "window_records", 0) > 0
-                        and context.staged_records is not None):
-                    # Option W: selections read the shared staged slab by global
-                    # position (owners all zero); the layer's windowed latent publish
-                    # precedes the parts on the same stream.
-                    part["gather"] = PreparedPeerRecordGather(context.staged_address, owners,
-                        slots, counts, selected, peer_records=context.staged_records.shape[0],
-                        session=session, name=f"{name}.records{start}")
+                elif direct_prefill:
+                    # Global selection slots address the per-layer published slab;
+                    # publication and attention remain ordered on the same stream.
+                    pages = slots
                 elif not self.remote:
                     if peers is None or peers.shape != (self.shards.world,):
                         raise ValueError("Kimi sparse prefill requires every rank's latent-cache address")
@@ -146,10 +146,11 @@ class PreparedDSA(PreparedMLAProjection):
                         peer_records=self.history_records.shape[0] if local_history else cache.shape[0] * cache.shape[1],
                         session=session, name=f"{name}.records{start}",
                         dependencies=(self.history_records, self.history.completed) if local_history else ())
+                records = context.staged_records if direct_prefill else selected
                 caps = dense_mla.Caps(mode="decode", q_dtype=torch.bfloat16, num_q_heads=heads,
                     max_total_q=rows, max_batch=rows, max_cache_tokens=TOPK, max_page_table_width=TOPK,
-                    num_cache_pages=rows * TOPK, **common)
-                part["attention"] = PreparedDenseMLA(self.absorbed[start:end], selected.view(-1, 1, RECORD_BYTES),
+                    num_cache_pages=records.numel() // RECORD_BYTES, **common)
+                part["attention"] = PreparedDenseMLA(self.absorbed[start:end], records.view(-1, 1, RECORD_BYTES),
                     self.attended[start:end], pages, counts, starts, caps=caps, scale=192 ** -.5,
                     session=session, name=f"{name}.attention{start}", workspace=workspace,
                     kv_scale=constants.scale, q_scale=constants.scale)
@@ -295,9 +296,8 @@ class PreparedDSA(PreparedMLAProjection):
                     # windowed publish ran before the parts); the selection addresses
                     # the slab by global position and reads it locally.
                     selection_slots(selected, positions, tables, part["owners"], part["slots"],
-                        part["counts"], self.shards, self.cache.shape[0], local=False,
-                        global_records=True)
-                    part["gather"]()
+                         part["counts"], self.shards, self.cache.shape[0], local=False,
+                         global_records=True)
                 elif self.remote:
                     # Stage 5: the bit-identical selection drives the varlen exchange;
                     # records arrive in selection order directly into the slab. This
