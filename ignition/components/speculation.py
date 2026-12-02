@@ -615,6 +615,9 @@ def _speculative_commit_kernel(
         shape_valid &= increment >= 0
     else:
         shape_valid &= increment == 0
+    if HAS_LIMITS:
+        token_limit = tl.load(TokenLimits + source)
+        shape_valid &= (token_limit >= 1) & (token_limit <= WIDTH)
 
     eos_position = WIDTH
     has_eos = False
@@ -639,8 +642,8 @@ def _speculative_commit_kernel(
     valid = (tl.load(AcceptanceValid + source) != 0) & shape_valid
     emitted = tl.minimum(tl.minimum(proposed, remaining), eos_position)
     if HAS_LIMITS:
-        emitted = tl.minimum(emitted, tl.load(TokenLimits + source))
-    emitted = tl.where(enabled & valid, emitted, 0)
+        emitted = tl.minimum(emitted, token_limit)
+    emitted = tl.where(enabled & valid, tl.maximum(emitted, 0), 0)
     emitted_drafts = tl.minimum(tl.maximum(accepted, 0), emitted)
     live = enabled & valid
     pending_column = tl.minimum(tl.maximum(emitted - 1, 0), WIDTH - 1)
@@ -687,7 +690,7 @@ def _speculative_commit_kernel(
         for part in tl.static_range(2):
             index = emitted + part
             from_history = index < 2
-            history_value = tl.load(History + slot * history_stride + tl.minimum(index, 1),
+            history_value = tl.load(History + slot * history_stride + tl.minimum(tl.maximum(index, 0), 1),
                                     mask=owned & from_history, other=0)
             input_column = tl.minimum(tl.maximum(index - 2, 0), WIDTH - 1)
             input_value = tl.load(Inputs + source * WIDTH + input_column,
@@ -962,6 +965,9 @@ class PreparedSpeculativeStateCommit:
             shape_valid &= increment == 0
         else:
             shape_valid &= increment >= 0
+        if self.token_limits is not None:
+            limits = self.token_limits[row]
+            shape_valid &= (limits >= 1) & (limits <= width)
         valid = valid & shape_valid
         eos = ((ids[:, :, None] == state.eos_token_ids[safe][:, None, :])
             & (self.eos_columns[None, None, :] < state.eos_count[safe][:, None, None])).any(-1)
@@ -969,7 +975,7 @@ class PreparedSpeculativeStateCommit:
         emitted = torch.minimum(torch.minimum(proposed, remaining), eos_position)
         if self.token_limits is not None:
             emitted = torch.minimum(emitted, self.token_limits[row])
-        emitted = torch.where(enabled & valid, emitted, 0)
+        emitted = torch.where(enabled & valid, emitted.clamp_min(0), 0)
         emitted_drafts = torch.minimum(accepted.clamp_min(0), emitted)
         take = columns[None, :] < emitted[:, None]
         pending = ids.gather(1, (emitted - 1).clamp(0, width - 1)[:, None])[:, 0]

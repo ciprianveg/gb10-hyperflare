@@ -133,6 +133,10 @@ def validate_completion_buffers(buffers, capacity, token_capacity=None):
         shape = (COMPLETION_FRAMES, capacity, tokens - 1)
         if tuple(survival.shape) != shape or str(survival.dtype) != "torch.float32":
             raise ValueError(f"completion_speculative_survival: expected shape {shape}, dtype torch.float32")
+        if survival.device != buffers["completion_records"].device:
+            raise ValueError("completion_speculative_survival must share the completion_records device")
+        if not survival.is_contiguous():
+            raise ValueError("completion_speculative_survival requires contiguous storage for prepared publication")
     names = ("completion_logprobs", "logprob_requested", "logprob_token_ids", "logprob_token_id_counts")
     present = [name in buffers for name in names]
     if not any(present):

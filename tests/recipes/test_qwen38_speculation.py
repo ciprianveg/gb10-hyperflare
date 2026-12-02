@@ -83,6 +83,19 @@ def test_commit_rejects_inconsistent_acceptance_contract(field, value):
     assert records[1, 2, 6] == INVALID_SPECULATION
 
 
+def test_commit_rejects_negative_token_limits_without_history_indexing():
+    state, acceptance, commit, records = example(width=4)
+    commit.token_limits = torch.tensor([-1], dtype=torch.int32)
+    history = state.ple_history.clone()
+    commit()
+    assert commit.emitted_count.item() == 0
+    assert commit.emitted_ids.eq(-1).all()
+    assert state.status[2] == ERROR
+    assert state.error_code[2] == INVALID_SPECULATION
+    assert torch.equal(state.ple_history, history)
+    assert records[1, 2, 6] == INVALID_SPECULATION
+
+
 def test_commit_advances_input_and_output_histories_once():
     state, acceptance, commit, records = example()
     commit()

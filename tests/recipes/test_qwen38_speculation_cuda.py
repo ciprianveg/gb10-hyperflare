@@ -14,14 +14,16 @@ import torch
 from tests.components.completion_support import completion_outputs
 
 from ignition.components.completion import VECTOR_TOKENS_FIELD
-from ignition.components.sampling import FINISHED
+from ignition.components.sampling import DUPLICATE_SLOT, ERROR, FINISHED, RUNNING
 from ignition.preparation.graphs import PreparedGraphBundle
 from ignition.recipes.qwen38.sampling import DeviceRequestState, RequestAdmission
 from ignition.components.speculation import (
+    INVALID_SPECULATION,
     TARGET_RNG_DOMAIN,
     PreparedSpeculativeCommit,
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
+    SpeculativeAcceptance,
     SpeculativeRngState,
 )
 
@@ -191,6 +193,63 @@ def test_native_flashinfer_one_hot_all_prefix_lengths_and_clipping(width):
         assert torch.equal(state.histogram.cpu(), before)
 
 
+def _reset_public_outputs(outputs):
+    outputs.records.fill_(-99)
+    outputs.logprobs.fill_(-777)
+    outputs.speculative_survival.fill_(-1.)
+
+
+def _public_semantics(commit, state, rng, outputs):
+    """Capture public state and outputs, excluding private commit staging bytes."""
+    return dict(
+        emitted_ids=commit.emitted_ids.clone(), committed_input_ids=commit.committed_input_ids.clone(),
+        emitted_count=commit.emitted_count.clone(), accepted_count=commit.accepted_count.clone(),
+        accepted_drafts=commit.accepted_drafts.clone(), commit_column=commit.commit_column.clone(),
+        generation=state.generation.clone(), consumed=state.consumed_tokens.clone(),
+        generated=state.generated_tokens.clone(), pending=state.pending_token.clone(),
+        status=state.status.clone(), error=state.error_code.clone(), rng_counter=state.rng_counter.clone(),
+        histogram=state.histogram.clone(), history=state.ple_history.clone(),
+        rng_generation=rng.generation.clone(), rng_offset=rng.target_offset.clone(),
+        records=outputs.records.clone(), survival=outputs.speculative_survival.clone(),
+        logprobs=outputs.logprobs.clone(),
+    )
+
+
+def _assert_fused_matches_eager(commit, state, rng, outputs):
+    """Run one compiled graph and compare all public semantics with eager commit."""
+    restore_state, restore_rng = snapshot(state), snapshot(rng)
+
+    def restore():
+        restore_state()
+        restore_rng()
+        _reset_public_outputs(outputs)
+
+    from ignition.preparation.compilation import compile_forward
+
+    def run_commit():
+        commit()
+
+    compiled = compile_forward(run_commit)
+    compiled()
+    restore()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+    restore()
+    allocated = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == allocated
+    fused = _public_semantics(commit, state, rng, outputs)
+    restore()
+    commit._eager_call()
+    reference = _public_semantics(commit, state, rng, outputs)
+    graph.reset()
+    for name in fused:
+        assert torch.equal(fused[name], reference[name]), name
+    return reference
+
+
 @pytest.mark.parametrize("reject", range(4))
 @torch.no_grad()
 def test_nst3_fused_finalizer_preserves_chain_decisions_and_commit_semantics(reject):
@@ -212,8 +271,14 @@ def test_nst3_fused_finalizer_preserves_chain_decisions_and_commit_semantics(rej
     verify = PreparedStochasticVerification(draft_probs, drafts, target_probs,
         state, slots, epochs, live, rng=rng)
     verify.prepare()
-    logits = torch.zeros((*inputs.shape, state.vocab_size), device="cuda")
+    generator = torch.Generator(device="cuda").manual_seed(1803 + reject)
+    logits = torch.randn((*inputs.shape, state.vocab_size), generator=generator,
+        dtype=torch.float32, device="cuda").bfloat16()
     outputs = completion_outputs(records)
+    outputs.requested.fill_(1)
+    outputs.token_id_counts.fill_(4)
+    for slot in range(4):
+        outputs.token_ids[slot, :4] = torch.tensor([163839, 0, 100 + slot, 4 + slot], device="cuda")
     commit = PreparedSpeculativeCommit(state, verify.output, inputs, slots, epochs, live,
         outputs, frame, sequence, rng=rng, logits=logits)
     commit.prepare()
@@ -223,39 +288,7 @@ def test_nst3_fused_finalizer_preserves_chain_decisions_and_commit_semantics(rej
     assert verify.output.proposed_count.tolist() == [accepted + 1] * 4
     assert verify.output.token_ids[:, accepted].tolist() == [bonus] * 4
 
-    restore_state = snapshot(state)
-    restore_rng = snapshot(rng)
-    from ignition.preparation.compilation import compile_forward
-
-    def run_commit():
-        commit()
-
-    compiled = compile_forward(run_commit)
-    compiled()
-    restore_state(); restore_rng(); records.fill_(-99)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled()
-
-    def semantics():
-        return dict(emitted_ids=commit.emitted_ids.clone(), emitted_count=commit.emitted_count.clone(),
-            accepted_drafts=commit.accepted_drafts.clone(), pending=state.pending_token.clone(),
-            consumed=state.consumed_tokens.clone(), generated=state.generated_tokens.clone(),
-            tokens=records[0, :, VECTOR_TOKENS_FIELD:].clone())
-
-    restore_state(); restore_rng(); records.fill_(-99)
-    allocated = torch.cuda.memory_allocated()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() == allocated
-    fused = semantics()
-    # Compare decisions and public commit semantics, not private bookkeeping bytes.
-    restore_state(); restore_rng(); records.fill_(-99)
-    commit._eager_call()
-    reference = semantics()
-    graph.reset()
-    for name in fused:
-        assert torch.equal(fused[name], reference[name]), name
+    _assert_fused_matches_eager(commit, state, rng, outputs)
     assert commit.emitted_count.tolist() == [accepted + 1] * 4
     assert commit.accepted_drafts.tolist() == [accepted] * 4
     for row in range(4):
@@ -264,6 +297,134 @@ def test_nst3_fused_finalizer_preserves_chain_decisions_and_commit_semantics(rej
         assert commit.emitted_ids[row, accepted + 1:].eq(-1).all()
         slot = slots[row].item()
         assert records[0, slot, VECTOR_TOKENS_FIELD:VECTOR_TOKENS_FIELD + accepted + 1].tolist() == expected
+
+
+@pytest.mark.parametrize("scenario", ["bounds", "duplicate_partial"])
+@torch.no_grad()
+def test_fused_finalizer_out_of_range_slots_match_eager_public_semantics(scenario):
+    args = tensors(4, 4, vocab=163840)
+    state, slots, epochs, live, inputs, records, frame, sequence = args
+    if scenario == "bounds":
+        slots.copy_(torch.tensor([-1, 1, 4, 2], dtype=torch.int32, device="cuda"))
+        epochs[3] = 6
+        expected_valid = [False, True, False, False]
+    else:
+        slots.copy_(torch.tensor([0, 0, 1, 2], dtype=torch.int32, device="cuda"))
+        live.fill_(3)
+        expected_valid = [False, False, True, False]
+    drafts = inputs[:, 1:].contiguous()
+    draft_probs = torch.zeros((4, 3, 163840), device="cuda")
+    target_probs = torch.zeros((4, 4, 163840), device="cuda")
+    draft_probs.scatter_(2, drafts[:, :, None], 1.)
+    for column in range(3):
+        target_probs[:, column].scatter_(1, drafts[:, column, None], 1.)
+    target_probs[:, 3, 100] = 1.
+    rng = SpeculativeRngState.allocate("cuda")
+    verify = PreparedStochasticVerification(draft_probs, drafts, target_probs,
+        state, slots, epochs, live, rng=rng)
+    verify.prepare()
+    outputs = completion_outputs(records)
+    logits = torch.zeros((*inputs.shape, state.vocab_size), device="cuda")
+    commit = PreparedSpeculativeCommit(state, verify.output, inputs, slots, epochs, live,
+        outputs, frame, sequence, rng=rng, logits=logits)
+    commit.prepare()
+    verify()
+    assert verify.output.valid.tolist() == expected_valid
+    initial_histogram = state.histogram.clone()
+    _assert_fused_matches_eager(commit, state, rng, outputs)
+    expected = [0, 4, 0, 0] if scenario == "bounds" else [0, 0, 4, 0]
+    assert commit.emitted_count.tolist() == expected
+    for row, count in enumerate(expected):
+        if count == 0:
+            assert commit.emitted_ids[row].eq(-1).all()
+            assert commit.committed_input_ids[row].eq(-1).all()
+            assert commit.commit_column[row] == -1
+    if scenario == "bounds":
+        assert state.status.eq(RUNNING).all()
+        assert state.error_code.eq(0).all()
+        assert torch.equal(state.histogram[[0, 2, 3]], initial_histogram[[0, 2, 3]])
+    else:
+        assert state.status[0] == ERROR
+        assert state.error_code[0] == DUPLICATE_SLOT
+        assert state.status[1:].eq(RUNNING).all()
+        assert state.error_code[1:].eq(0).all()
+
+
+@torch.no_grad()
+def test_negative_limits_are_safe_and_match_eager_and_verifier():
+    args = tensors(4, 4, vocab=163840)
+    state, slots, epochs, live, inputs, records, frame, sequence = args
+    limits = torch.tensor([-7, 0, 1, 4], dtype=torch.int32, device="cuda")
+    drafts = inputs[:, 1:].contiguous()
+    draft_probs = torch.zeros((4, 3, 163840), device="cuda")
+    target_probs = torch.zeros((4, 4, 163840), device="cuda")
+    draft_probs.scatter_(2, drafts[:, :, None], 1.)
+    for column in range(3):
+        target_probs[:, column].scatter_(1, drafts[:, column, None], 1.)
+    target_probs[:, 3, 100] = 1.
+    rng = SpeculativeRngState.allocate("cuda")
+    verify = PreparedStochasticVerification(draft_probs, drafts, target_probs,
+        state, slots, epochs, live, rng=rng, token_limits=limits)
+    verify.prepare()
+    outputs = completion_outputs(records)
+    logits = torch.zeros((*inputs.shape, state.vocab_size), device="cuda")
+    commit = PreparedSpeculativeCommit(state, verify.output, inputs, slots, epochs, live,
+        outputs, frame, sequence, rng=rng, token_limits=limits, logits=logits)
+    commit.prepare()
+    initial_state, initial_rng = snapshot(state), snapshot(rng)
+
+    def check_invalid_rows():
+        assert commit.emitted_count.tolist() == [0, 0, 1, 4]
+        assert state.status[slots.long()].tolist() == [ERROR, ERROR, RUNNING, RUNNING]
+        assert state.error_code[slots.long()].tolist() == [INVALID_SPECULATION, INVALID_SPECULATION, 0, 0]
+        assert commit.emitted_ids[:2].eq(-1).all()
+        assert commit.commit_column[:2].eq(-1).all()
+
+    # A direct caller cannot use a negative limit to address history before slot zero.
+    out = verify.output
+    out.token_ids.copy_(inputs + 1)
+    out.proposed_count.fill_(4)
+    out.accepted_drafts.fill_(3)
+    out.offered_drafts.fill_(3)
+    out.valid.fill_(True)
+    out.rng_increment.fill_(verify.draw_reservation)
+    out.survival.fill_(.5)
+    _assert_fused_matches_eager(commit, state, rng, outputs)
+    check_invalid_rows()
+
+    # Both the verifier and commit reject the same invalid limits without advancing state.
+    initial_state(); initial_rng()
+    verify()
+    assert verify.output.valid.tolist() == [False, False, True, True]
+    assert verify.output.proposed_count.tolist() == [0, 0, 1, 4]
+    _assert_fused_matches_eager(commit, state, rng, outputs)
+    check_invalid_rows()
+
+
+@torch.no_grad()
+def test_noncontiguous_survival_is_rejected_before_canary_writes():
+    args = tensors(4, 4, vocab=163840)
+    state, slots, epochs, live, inputs, records, frame, sequence = args
+    acceptance = SpeculativeAcceptance.allocate(4, 4, "cuda")
+    acceptance.token_ids.copy_(inputs + 1)
+    acceptance.proposed_count.fill_(4)
+    acceptance.accepted_drafts.fill_(3)
+    acceptance.offered_drafts.fill_(3)
+    acceptance.valid.fill_(True)
+    logits = torch.zeros((*inputs.shape, state.vocab_size), device="cuda")
+    for layout in ("strided", "expanded"):
+        canary = (torch.full((2, 4, 30), 12345., device="cuda") if layout == "strided"
+                  else torch.full((2, 1, 15), 23456., device="cuda"))
+        survival = canary[:, :, ::2] if layout == "strided" else canary.expand(2, 4, 15)
+        assert not survival.is_contiguous()
+        outputs = replace(completion_outputs(records), speculative_survival=survival)
+        before = {name: getattr(state, name).clone() for name in state.__dataclass_fields__}
+        with pytest.raises(ValueError, match="contiguous"):
+            PreparedSpeculativeCommit(state, acceptance, inputs, slots, epochs, live,
+                outputs, frame, sequence, logits=logits)
+        assert canary.eq(12345. if layout == "strided" else 23456.).all()
+        for name, expected in before.items():
+            assert torch.equal(getattr(state, name), expected), name
 
 
 def penalized_scores(state, slots, logits, candidates, prefix_offset):

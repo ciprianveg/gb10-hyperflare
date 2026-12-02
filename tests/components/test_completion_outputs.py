@@ -97,6 +97,27 @@ def test_optional_survival_requires_two_float32_frames(shape, dtype):
         CompletionOutputs.allocate((2, 4, 8), device='meta')
 
 
+@pytest.mark.parametrize("layout", ["strided", "expanded"])
+def test_optional_survival_requires_contiguous_storage(layout):
+    outputs = CompletionOutputs.allocate((2, 4, 32), device="meta")
+    if layout == "strided":
+        survival = torch.empty((2, 4, 30), dtype=torch.float32, device="meta")[:, :, ::2]
+    else:
+        survival = torch.empty((2, 1, 15), dtype=torch.float32, device="meta").expand(2, 4, 15)
+    assert survival.shape == (2, 4, 15) and not survival.is_contiguous()
+    buffers = dict(outputs.buffers(), completion_speculative_survival=survival)
+    with pytest.raises(ValueError, match="contiguous"):
+        validate_completion_buffers(buffers, 4)
+
+
+def test_optional_survival_must_share_completion_device():
+    outputs = CompletionOutputs.allocate((2, 4, 32), device="meta")
+    survival = torch.empty((2, 4, 15), dtype=torch.float32)
+    buffers = dict(outputs.buffers(), completion_speculative_survival=survival)
+    with pytest.raises(ValueError, match="share the completion_records device"):
+        validate_completion_buffers(buffers, 4)
+
+
 def test_completion_storage_covers_sixteen_tokens_and_fifteen_survival_values():
     outputs = CompletionOutputs.allocate((2, 4, 32), device="meta")
     assert outputs.records.shape == (2, 4, 32)
