@@ -537,6 +537,252 @@ class PreparedStochasticVerification:
         return out
 
 
+@triton.jit
+def _speculative_commit_kernel(
+    AcceptanceTokens, AcceptanceProposed, AcceptanceAccepted, AcceptanceOffered,
+    AcceptanceValid, AcceptanceIncrement, AcceptanceSurvival,
+    Inputs, Slots, Generations, LiveRows,
+    Generation, Consumed, Generated, Pending, Status, Error, Counter, Histogram,
+    MaxNewTokens, EosTokenIds, EosCount, History, RngGeneration, RngOffset,
+    CopyOfferedMask, TokenLimits,
+    EmittedIds, CommittedInputIds, EmittedCount, AcceptedCount, AcceptedDrafts, CommitColumn,
+    ConsumedBefore, GeneratedBefore, HistoryBefore, ConsumedAfter, HistoryAfter, Owners,
+    RecordStaging, Records, SurvivalStaging, Survival, Frame, Sequence,
+    consumed_stride, history_stride, draft_context_lag,
+    CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr, VOCAB: tl.constexpr,
+    TOKEN_CAPACITY: tl.constexpr, RECORD_FIELDS: tl.constexpr, EOS_CAPACITY: tl.constexpr,
+    RUNNING_STATE: tl.constexpr, FINISHED_STATE: tl.constexpr, ERROR_STATE: tl.constexpr,
+    DUPLICATE_SLOT_ERROR: tl.constexpr, INVALID_DISTRIBUTION_ERROR: tl.constexpr,
+    INVALID_SPECULATION_ERROR: tl.constexpr, HAS_HISTORY: tl.constexpr, HAS_RNG: tl.constexpr,
+    HAS_LIMITS: tl.constexpr, HAS_RECORDS: tl.constexpr, HAS_SURVIVAL: tl.constexpr,
+    HAS_DRAFT_CONTEXT: tl.constexpr,
+):
+    """Finalize each physical slot once, including every row mapped to that slot."""
+    program = tl.program_id(0)
+    live_rows = tl.load(LiveRows)
+    if program == CAPACITY:
+        # Out-of-range rows have no physical owner. Their public outputs are still cleared.
+        tl.store(Owners + CAPACITY, -1)
+        for row in tl.static_range(BATCH):
+            row_slot = tl.load(Slots + row)
+            if (row_slot < 0) | (row_slot >= CAPACITY):
+                safe = tl.minimum(tl.maximum(row_slot, 0), CAPACITY - 1).to(tl.int64)
+                tl.store(ConsumedBefore + row, tl.load(Consumed + safe * consumed_stride))
+                tl.store(GeneratedBefore + row, tl.load(Generated + safe))
+                if HAS_HISTORY:
+                    tl.store(HistoryBefore + row * 2, tl.load(History + safe * history_stride))
+                    tl.store(HistoryBefore + row * 2 + 1, tl.load(History + safe * history_stride + 1))
+                tl.store(EmittedCount + row, 0)
+                tl.store(AcceptedCount + row, 0)
+                tl.store(AcceptedDrafts + row, 0)
+                tl.store(CommitColumn + row, -1)
+                for column in tl.static_range(WIDTH):
+                    tl.store(EmittedIds + row * WIDTH + column, -1)
+                    tl.store(CommittedInputIds + row * WIDTH + column, -1)
+        return
+
+    slot = program
+    owner = -1
+    count = 0
+    for row in tl.static_range(BATCH):
+        row_slot = tl.load(Slots + row)
+        selected = ((row_slot == slot) & (row < live_rows) & (live_rows >= 0) & (live_rows <= BATCH)
+                    & (tl.load(Generation + slot) == tl.load(Generations + row)))
+        owner = tl.where(selected, row, owner)
+        count += selected.to(tl.int32)
+    tl.store(Owners + slot, owner)
+    owned = owner >= 0
+    source = tl.maximum(owner, 0)
+
+    generation = tl.load(Generation + slot)
+    consumed_before = tl.load(Consumed + slot * consumed_stride)
+    generated_before = tl.load(Generated + slot)
+    pending_before = tl.load(Pending + slot)
+    status_before = tl.load(Status + slot)
+    error_before = tl.load(Error + slot)
+    maximum_new = tl.load(MaxNewTokens + slot)
+    remaining = tl.maximum(maximum_new - generated_before, 0)
+    enabled = (count == 1) & (status_before == RUNNING_STATE) & (remaining > 0)
+
+    proposed = tl.load(AcceptanceProposed + source).to(tl.int64)
+    accepted = tl.load(AcceptanceAccepted + source).to(tl.int64)
+    offered = tl.load(AcceptanceOffered + source).to(tl.int64)
+    increment = tl.load(AcceptanceIncrement + source)
+    shape_valid = ((proposed >= 1) & (proposed <= WIDTH) & (accepted == proposed - 1)
+                   & (offered >= accepted) & (offered <= WIDTH - 1))
+    shape_valid &= (pending_before >= 0) & (tl.load(Inputs + source * WIDTH) == pending_before)
+    if HAS_RNG:
+        shape_valid &= increment >= 0
+    else:
+        shape_valid &= increment == 0
+
+    eos_position = WIDTH
+    has_eos = False
+    eos_count = tl.load(EosCount + slot)
+    for column in tl.static_range(WIDTH):
+        token = tl.load(AcceptanceTokens + source * WIDTH + column)
+        input_token = tl.load(Inputs + source * WIDTH + column)
+        proposed_column = column < proposed
+        shape_valid &= ((token >= 0) & (token < VOCAB)) | ~proposed_column
+        shape_valid &= ((input_token >= 0) & (input_token < VOCAB)) | ~proposed_column
+        if column + 1 < WIDTH:
+            shape_valid &= ((column >= accepted)
+                            | (token == tl.load(Inputs + source * WIDTH + column + 1)))
+        token_is_eos = False
+        for eos in tl.static_range(EOS_CAPACITY):
+            token_is_eos |= ((eos < eos_count)
+                             & (token == tl.load(EosTokenIds + slot * EOS_CAPACITY + eos)))
+        eos_here = token_is_eos & proposed_column
+        has_eos |= eos_here
+        eos_position = tl.where(eos_here & (column + 1 < eos_position), column + 1, eos_position)
+
+    valid = (tl.load(AcceptanceValid + source) != 0) & shape_valid
+    emitted = tl.minimum(tl.minimum(proposed, remaining), eos_position)
+    if HAS_LIMITS:
+        emitted = tl.minimum(emitted, tl.load(TokenLimits + source))
+    emitted = tl.where(enabled & valid, emitted, 0)
+    emitted_drafts = tl.minimum(tl.maximum(accepted, 0), emitted)
+    live = enabled & valid
+    pending_column = tl.minimum(tl.maximum(emitted - 1, 0), WIDTH - 1)
+    pending = tl.load(AcceptanceTokens + source * WIDTH + pending_column)
+    consumed = consumed_before + emitted
+    generated = generated_before + emitted
+    terminal = (generated >= maximum_new) | (has_eos & (eos_position <= emitted))
+    failed = enabled & ~valid
+    duplicate = count > 1
+    status = tl.where(duplicate | failed, ERROR_STATE,
+        tl.where((count == 1) & (status_before == RUNNING_STATE) & (terminal | (remaining == 0)),
+                 FINISHED_STATE, status_before))
+    error = tl.where(duplicate, DUPLICATE_SLOT_ERROR,
+        tl.where(failed, tl.where(shape_valid, INVALID_DISTRIBUTION_ERROR, INVALID_SPECULATION_ERROR),
+                 error_before))
+
+    # Rows sharing a slot read the same pre-commit state. The slot program publishes their
+    # outputs before mutating that state, so duplicate and stale rows cannot observe a partial commit.
+    for row in tl.static_range(BATCH):
+        row_slot = tl.load(Slots + row)
+        if row_slot == slot:
+            selected = ((row < live_rows) & (live_rows >= 0) & (live_rows <= BATCH)
+                        & (generation == tl.load(Generations + row)))
+            tl.store(ConsumedBefore + row, consumed_before)
+            tl.store(GeneratedBefore + row, generated_before)
+            if HAS_HISTORY:
+                tl.store(HistoryBefore + row * 2, tl.load(History + slot * history_stride))
+                tl.store(HistoryBefore + row * 2 + 1, tl.load(History + slot * history_stride + 1))
+            tl.store(EmittedCount + row, tl.where(selected, emitted, 0))
+            tl.store(AcceptedCount + row, tl.where(selected, emitted, 0))
+            tl.store(AcceptedDrafts + row, tl.where(selected, emitted_drafts, 0))
+            tl.store(CommitColumn + row, tl.where(selected, emitted - 1, -1))
+            for column in tl.static_range(WIDTH):
+                take = selected & (column < emitted)
+                token = tl.load(AcceptanceTokens + source * WIDTH + column)
+                input_token = tl.load(Inputs + source * WIDTH + column)
+                tl.store(EmittedIds + row * WIDTH + column, tl.where(take, token, -1))
+                tl.store(CommittedInputIds + row * WIDTH + column, tl.where(take, input_token, -1))
+
+    tl.store(ConsumedAfter + slot, tl.where(owned, consumed, consumed_before))
+    if HAS_HISTORY:
+        old_zero = tl.load(History + slot * history_stride)
+        old_one = tl.load(History + slot * history_stride + 1)
+        for part in tl.static_range(2):
+            index = emitted + part
+            from_history = index < 2
+            history_value = tl.load(History + slot * history_stride + tl.minimum(index, 1),
+                                    mask=owned & from_history, other=0)
+            input_column = tl.minimum(tl.maximum(index - 2, 0), WIDTH - 1)
+            input_value = tl.load(Inputs + source * WIDTH + input_column,
+                                  mask=owned & ~from_history, other=0)
+            previous = old_zero if part == 0 else old_one
+            value = tl.where((emitted > 0) & owned,
+                             tl.where(from_history, history_value, input_value), previous)
+            tl.store(HistoryAfter + slot * 2 + part, value)
+
+    # Completion records retain their native field layout. Idle slots are explicitly reset in
+    # the active frame while the other frame remains untouched.
+    frame = tl.load(Frame) if HAS_RECORDS else 0
+    sequence = tl.load(Sequence) if HAS_RECORDS else 0
+    copy_mask = tl.load(CopyOfferedMask + source)
+    for field in tl.static_range(RECORD_FIELDS):
+        value = tl.full((), 0, tl.int64)
+        if field == 0:
+            value = tl.where(owned, generation, 0)
+        elif field == 1:
+            value = tl.where(owned, sequence, 0)
+        elif field == 2:
+            value = tl.where(owned, consumed, 0)
+        elif field == 3:
+            value = tl.where(owned, generated, 0)
+        elif field == 4:
+            value = tl.where(owned & (emitted > 0), pending, -1)
+        elif field == 5:
+            value = tl.where(owned, status, 0).to(tl.int64)
+        elif field == 6:
+            value = tl.where(owned, error, 0).to(tl.int64)
+        elif field == 8:
+            value = tl.where(owned, emitted, 0)
+        elif field == 9:
+            value = tl.where(owned & live, offered, 0)
+        elif field == 10:
+            value = tl.where(owned, emitted_drafts, 0)
+        elif field == 11:
+            value = tl.where(owned & live, copy_mask, 0)
+        elif field == 12:
+            value = tl.full((), -1, tl.int64)
+        elif field == 13:
+            if HAS_DRAFT_CONTEXT:
+                value = tl.where(owned, tl.maximum(consumed - draft_context_lag, 0), 0)
+            else:
+                value = tl.full((), -1, tl.int64)
+        elif field == 15:
+            value = tl.where(owned, WIDTH, 0).to(tl.int64)
+        elif field >= 16:
+            record_column = field - 16
+            value = tl.full((), -1, tl.int64)
+            if record_column < WIDTH:
+                token = tl.load(AcceptanceTokens + source * WIDTH + record_column)
+                value = tl.where(owned & (record_column < emitted), token, -1)
+        tl.store(RecordStaging + slot * RECORD_FIELDS + field, value)
+        if HAS_RECORDS:
+            tl.store(Records + (frame * CAPACITY + slot) * RECORD_FIELDS + field, value)
+
+    if HAS_SURVIVAL:
+        logical = tl.minimum(offered, tl.maximum(remaining - 1, 0))
+        if HAS_LIMITS:
+            logical = tl.minimum(logical, tl.maximum(tl.load(TokenLimits + source) - 1, 0))
+        extent = tl.minimum(logical, tl.where(emitted > emitted_drafts, logical, emitted_drafts))
+        for column in tl.static_range(TOKEN_CAPACITY - 1):
+            value = -1.
+            if column < WIDTH - 1:
+                survival = tl.load(AcceptanceSurvival + source * (WIDTH - 1) + column)
+                value = tl.where(owned & live & (column < extent), survival, -1.)
+            tl.store(SurvivalStaging + slot * (TOKEN_CAPACITY - 1) + column, value)
+            tl.store(Survival + (frame * CAPACITY + slot) * (TOKEN_CAPACITY - 1) + column, value)
+
+    if owned:
+        for column in tl.static_range(WIDTH):
+            token = tl.load(AcceptanceTokens + source * WIDTH + column)
+            safe_token = tl.minimum(tl.maximum(token, 0), VOCAB - 1)
+            address = Histogram + slot * VOCAB + safe_token
+            histogram_previous = tl.load(address)
+            tl.store(address, histogram_previous + (column < emitted).to(tl.int32))
+        tl.store(Consumed + slot * consumed_stride, consumed)
+        tl.store(Generated + slot, generated)
+        tl.store(Pending + slot, tl.where(emitted > 0, pending, pending_before))
+        tl.store(Counter + slot, tl.load(Counter + slot) + emitted)
+        tl.store(Status + slot, status)
+        tl.store(Error + slot, error)
+        if HAS_HISTORY:
+            tl.store(History + slot * history_stride, tl.load(HistoryAfter + slot * 2))
+            tl.store(History + slot * history_stride + 1, tl.load(HistoryAfter + slot * 2 + 1))
+        if HAS_RNG:
+            old_generation = tl.load(RngGeneration + slot)
+            old_offset = tl.load(RngOffset + slot)
+            base = tl.where(old_generation == generation, old_offset, 0)
+            advance = (emitted > 0) & (increment > 0)
+            tl.store(RngOffset + slot, tl.where(advance, base + increment, old_offset))
+            tl.store(RngGeneration + slot, tl.where(advance, generation, old_generation))
+
+
 class PreparedSpeculativeStateCommit:
     """Commit a verified chain prefix, optionally publishing native completion vectors.
 
@@ -620,12 +866,62 @@ class PreparedSpeculativeStateCommit:
         self.idle_record[[4, 12, *range(VECTOR_TOKENS_FIELD, record_fields)]] = -1
         if draft_context_lag is None:
             self.idle_record[13] = -1
+        self._kernel = None
 
     def prepare(self):
         if self.logprobs is not None:
             self.logprobs.prepare()
+        if self.inputs.device.type != "cuda":
+            return
+        state, acceptance = self.state, self.acceptance
+        batch, width = self.inputs.shape
+        history = self.history if self.history is not None else self.history_after
+        rng_generation = self.rng.generation if self.rng is not None else state.generation
+        rng_offset = self.rng.target_offset if self.rng is not None else state.consumed_tokens
+        records = self.records if self.records is not None else self._records
+        survival = self.survival if self.survival is not None else acceptance.survival
+        survival_staging = self._survival if self._survival is not None else acceptance.survival
+        frame = self.frame if self.frame is not None else self.live
+        sequence = self.sequence if self.sequence is not None else state.generation
+        token_limits = self.token_limits if self.token_limits is not None else self.live
+        self._kernel = prepare_triton(
+            _speculative_commit_kernel,
+            (acceptance.token_ids, acceptance.proposed_count, acceptance.accepted_drafts,
+             acceptance.offered_drafts, acceptance.valid, acceptance.rng_increment, acceptance.survival,
+             self.inputs, self.slots, self.generations, self.live,
+             state.generation, state.consumed_tokens, state.generated_tokens, state.pending_token,
+             state.status, state.error_code, state.rng_counter.view(torch.int64), state.histogram,
+             state.max_new_tokens, state.eos_token_ids, state.eos_count, history,
+             rng_generation, rng_offset, self.copy_offered_mask, token_limits,
+             self.emitted_ids, self.committed_input_ids, self.emitted_count, self.accepted_count,
+             self.accepted_drafts, self.commit_column, self.consumed_before, self.generated_before,
+             self.history_before, self.consumed_after, self.history_after, self.owners,
+             self._records, records, survival_staging, survival, frame, sequence,
+             state.consumed_tokens.stride(0), history.stride(0),
+             0 if self.draft_context_lag is None else self.draft_context_lag),
+            (state.capacity + 1, 1, 1),
+            CAPACITY=state.capacity, BATCH=batch, WIDTH=width, VOCAB=state.vocab_size,
+            TOKEN_CAPACITY=self.token_capacity, RECORD_FIELDS=VECTOR_TOKENS_FIELD + self.token_capacity,
+            EOS_CAPACITY=state.eos_token_ids.shape[1], RUNNING_STATE=RUNNING, FINISHED_STATE=FINISHED,
+            ERROR_STATE=ERROR, DUPLICATE_SLOT_ERROR=DUPLICATE_SLOT,
+            INVALID_DISTRIBUTION_ERROR=INVALID_DISTRIBUTION, INVALID_SPECULATION_ERROR=INVALID_SPECULATION,
+            HAS_HISTORY=self.history is not None, HAS_RNG=self.rng is not None,
+            HAS_LIMITS=self.token_limits is not None, HAS_RECORDS=self.records is not None,
+            HAS_SURVIVAL=self.survival is not None, HAS_DRAFT_CONTEXT=self.draft_context_lag is not None,
+            num_warps=1, enable_fp_fusion=False,
+        )
 
     def __call__(self):
+        if self.inputs.device.type == "cuda":
+            if self._kernel is None:
+                raise RuntimeError("speculative commit requires prepare() before CUDA execution")
+            self._kernel()
+            if self.records is not None:
+                self.logprobs()
+            return self
+        return self._eager_call()
+
+    def _eager_call(self):
         state, acceptance, columns = self.state, self.acceptance, self.columns
         width = columns.numel()
         safe = self.slots.long().clamp(0, state.capacity - 1)

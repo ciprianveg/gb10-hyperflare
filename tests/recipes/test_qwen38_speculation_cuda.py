@@ -13,6 +13,7 @@ import torch
 
 from tests.components.completion_support import completion_outputs
 
+from ignition.components.completion import VECTOR_TOKENS_FIELD
 from ignition.components.sampling import FINISHED
 from ignition.preparation.graphs import PreparedGraphBundle
 from ignition.recipes.qwen38.sampling import DeviceRequestState, RequestAdmission
@@ -72,9 +73,9 @@ def test_compiled_commit_preserves_pooled_state_without_pool_copies():
         assert records[0, :, 2].tolist() == [4, 2, 4, 4]
 
 
-def tensors(batch, width):
+def tensors(batch, width, vocab=VOCAB):
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
-    state = DeviceRequestState.allocate("cuda", vocab_size=VOCAB)
+    state = DeviceRequestState.allocate("cuda", vocab_size=vocab)
     slots = torch.tensor([3, 1, 0, 2][:batch], device="cuda", dtype=torch.int32)
     epochs = torch.full((batch,), 7, device="cuda", dtype=torch.int64)
     live = torch.tensor([batch], device="cuda", dtype=torch.int32)
@@ -188,6 +189,81 @@ def test_native_flashinfer_one_hot_all_prefix_lengths_and_clipping(width):
         replay()
         assert commit.emitted_count.eq(0).all()
         assert torch.equal(state.histogram.cpu(), before)
+
+
+@pytest.mark.parametrize("reject", range(4))
+@torch.no_grad()
+def test_nst3_fused_finalizer_preserves_chain_decisions_and_commit_semantics(reject):
+    """Kimi's four target rows use the production vocabulary at batch capacity four."""
+    args = tensors(4, 4, vocab=163840)
+    state, slots, epochs, live, inputs, records, frame, sequence = args
+    drafts = inputs[:, 1:].contiguous()
+    draft_probs = torch.zeros((4, 3, 163840), device="cuda")
+    target_probs = torch.zeros((4, 4, 163840), device="cuda")
+    draft_probs.scatter_(2, drafts[:, :, None], 1.)
+    for column in range(3):
+        target_probs[:, column].scatter_(1, drafts[:, column, None], 1.)
+    target_probs[:, 3, 100] = 1.
+    bonus = 100 if reject == 3 else 100 + reject
+    if reject < 3:
+        target_probs[:, reject].zero_()
+        target_probs[:, reject, bonus] = 1.
+    rng = SpeculativeRngState.allocate("cuda")
+    verify = PreparedStochasticVerification(draft_probs, drafts, target_probs,
+        state, slots, epochs, live, rng=rng)
+    verify.prepare()
+    logits = torch.zeros((*inputs.shape, state.vocab_size), device="cuda")
+    outputs = completion_outputs(records)
+    commit = PreparedSpeculativeCommit(state, verify.output, inputs, slots, epochs, live,
+        outputs, frame, sequence, rng=rng, logits=logits)
+    commit.prepare()
+    verify()
+    accepted = reject
+    assert verify.output.accepted_drafts.tolist() == [accepted] * 4
+    assert verify.output.proposed_count.tolist() == [accepted + 1] * 4
+    assert verify.output.token_ids[:, accepted].tolist() == [bonus] * 4
+
+    restore_state = snapshot(state)
+    restore_rng = snapshot(rng)
+    from ignition.preparation.compilation import compile_forward
+
+    def run_commit():
+        commit()
+
+    compiled = compile_forward(run_commit)
+    compiled()
+    restore_state(); restore_rng(); records.fill_(-99)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        compiled()
+
+    def semantics():
+        return dict(emitted_ids=commit.emitted_ids.clone(), emitted_count=commit.emitted_count.clone(),
+            accepted_drafts=commit.accepted_drafts.clone(), pending=state.pending_token.clone(),
+            consumed=state.consumed_tokens.clone(), generated=state.generated_tokens.clone(),
+            tokens=records[0, :, VECTOR_TOKENS_FIELD:].clone())
+
+    restore_state(); restore_rng(); records.fill_(-99)
+    allocated = torch.cuda.memory_allocated()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == allocated
+    fused = semantics()
+    # Compare decisions and public commit semantics, not private bookkeeping bytes.
+    restore_state(); restore_rng(); records.fill_(-99)
+    commit._eager_call()
+    reference = semantics()
+    graph.reset()
+    for name in fused:
+        assert torch.equal(fused[name], reference[name]), name
+    assert commit.emitted_count.tolist() == [accepted + 1] * 4
+    assert commit.accepted_drafts.tolist() == [accepted] * 4
+    for row in range(4):
+        expected = inputs[row, 1:accepted + 1].tolist() + [bonus]
+        assert commit.emitted_ids[row, :accepted + 1].tolist() == expected
+        assert commit.emitted_ids[row, accepted + 1:].eq(-1).all()
+        slot = slots[row].item()
+        assert records[0, slot, VECTOR_TOKENS_FIELD:VECTOR_TOKENS_FIELD + accepted + 1].tolist() == expected
 
 
 def penalized_scores(state, slots, logits, candidates, prefix_offset):

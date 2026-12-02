@@ -103,6 +103,7 @@ def test_private_sampling_capture_all_prefixes_and_clipping(width):
     verify.prepare()
     commit = PreparedSpeculativeStateCommit(state, verify.output, inputs, slots, epochs, live,
                                             None, None, None, rng=rng)
+    commit.prepare()
     saved = {field.name: getattr(state, field.name).clone() for field in fields(state)}
 
     def restore():
