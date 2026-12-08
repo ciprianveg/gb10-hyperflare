@@ -15,7 +15,6 @@ fn main() {
         let mut runtime = prost_build::Config::new();
         runtime
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
-            .field_attribute(".flare.runtime.BundleIndex.roce_communicators", "#[serde(default)]")
             .file_descriptor_set_path(out.join("runtime_core_descriptor.bin"))
             .field_attribute(".flare.runtime.RebuildSpeculation.vocabulary_parallel_sampling", "#[serde(default)]")
             .field_attribute(".flare.runtime.RebuildSpeculation.mtp_only", "#[serde(default)]")
@@ -31,7 +30,6 @@ fn main() {
         let mut core = prost_build::Config::new();
         core
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
-            .field_attribute(".flare.core.RankBody.roce_communicators", "#[serde(default)]")
             .extern_path(".flare.runtime", "crate::runtime_core::wire")
             .compile_protos(&["proto/core.proto"], &["proto"])
             .expect("compile payload core protobuf schema");
@@ -40,6 +38,7 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=native/roce_proxy.c");
         println!("cargo:rerun-if-changed=native/roce_peer_order.h");
+        println!("cargo:rerun-if-changed=native/roce_peer_wave.h");
         cc::Build::new()
             .file("native/roce_proxy.c")
             .std("gnu11")
