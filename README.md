@@ -53,18 +53,26 @@ llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-toke
 | 100,000 | 138.94 s | 719.7 | 28.22 |
 | 200,000 | 299.76 s | 667.2 | 28.33 |
 
-## Concurrency (prose decode)
+## Concurrency at four streams
 
-llama-benchy 0.4.0, latency mode, four concurrent streams, 1,500-token generations,
-`pp=0` (decode-only; first-token latency 2.26 s). Measured with adaptive NST7, i.e. before the
-adaptive NST6 default documented above:
+All rows: adaptive **NST6** (the default above), GPU clocks capped at 2300 MHz.
 
-| C | aggregate tg t/s | per stream | peak |
+**Prose decode** - llama-benchy 0.4.0, latency mode, four concurrent streams, 1,500-token
+generations, `pp=0` (decode-only, first-token latency 2.26 s):
+
+| C | aggregate tg t/s | peak | per stream |
 |---:|---:|---:|---:|
-| 4 | **59.35** | ~14.8 | 77.0 |
+| 4 | **~59-60** | **77.0** | ~15 |
 
-Aggregate prose decode is about 2x the single-stream rate (29-32 t/s in the table above) at four
-streams, while each stream sees roughly half of it.
+**Coding content** - content2000 (thinking excluded, first 2,000 content tokens per stream),
+four concurrent streams:
+
+| C | aggregate content2000 | per stream |
+|---:|---:|---:|
+| 4 | **~83 t/s** | ~20-21 |
+
+At four streams the box delivers about 2x a single stream's prose rate and about 1.7x its coding
+rate, while each stream sees roughly half (prose) to 40 % (coding) of solo speed.
 
 ## What changed in v3
 
