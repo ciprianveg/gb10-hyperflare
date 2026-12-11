@@ -223,10 +223,7 @@ fn header(socket: &mut impl Read, config: &Config) -> Result<(usize, usize), Fai
     let destination = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
     let stream = u32::from_le_bytes(bytes[4..].try_into().unwrap()) as usize;
     if destination == 0 || destination >= config.world || stream >= config.streams {
-        return Err(format!(
-            "preparation channel is outside its rank and stream slots: destination={destination} stream={stream} world={} streams={}",
-            config.world, config.streams
-        ).into());
+        return Err("preparation channel is outside its rank and stream slots".into());
     }
     Ok((destination, stream))
 }
@@ -238,24 +235,42 @@ fn relay(
     held: &Mutex<Connections>,
     slots: &Mutex<HashSet<(usize, usize)>>,
 ) -> Result<(), Failure> {
-    socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let (destination, stream) = header(&mut socket, config)?;
-    let path = topology.path(0, destination)?;
-    let index = path
-        .iter()
-        .position(|&r| r == config.rank)
-        .ok_or("rank is outside the transfer path")?;
-    let downstream = *path
-        .get(index + 1)
-        .ok_or("destination cannot relay its own transfer")?;
-    let (from, to) = topology.hop(downstream, config.rank, stream)?;
-    if socket.local_addr()? != SocketAddr::V4(to) || socket.peer_addr()?.ip() != from {
-        return Err("preparation channel did not use its fabric endpoints".into());
+    let Ok(()) = socket.set_nodelay(true) else {
+        return Ok(());
+    };
+    let Ok(()) = socket.set_read_timeout(Some(Duration::from_secs(5))) else {
+        return Ok(());
+    };
+    // Stray LAN probes on the wildcard listener fail header or fabric-endpoint validation;
+    // drop them quietly without aborting active transfers.
+    let Ok((destination, stream)) = header(&mut socket, config) else {
+        return Ok(());
+    };
+    let Ok(path) = topology.path(0, destination) else {
+        return Ok(());
+    };
+    let Some(index) = path.iter().position(|&r| r == config.rank) else {
+        return Ok(());
+    };
+    let Some(&downstream) = path.get(index + 1) else {
+        return Ok(());
+    };
+    let Ok((from, to)) = topology.hop(downstream, config.rank, stream) else {
+        return Ok(());
+    };
+    let Ok(local_addr) = socket.local_addr() else {
+        return Ok(());
+    };
+    let Ok(peer_addr) = socket.peer_addr() else {
+        return Ok(());
+    };
+    if local_addr != SocketAddr::V4(to) || peer_addr.ip() != from {
+        return Ok(());
     }
     if !slots.lock().unwrap().insert((destination, stream)) {
-        return Err("duplicate preparation channel".into());
+        return Ok(());
     }
+    held.lock().unwrap().tcp(&socket)?;
     socket.set_read_timeout(None)?;
     let upstream = upstream(config, topology, destination, stream, held)?;
     bridge(&socket, &upstream, &socket, &upstream, || {
@@ -307,7 +322,8 @@ pub fn run(path: &Path) -> Result<(), Failure> {
     }
     let ports = endpoints.iter().map(|e| e.port).collect::<Vec<_>>();
     let records = endpoints.into_iter().map(|e| e.record).collect::<Vec<_>>();
-    let topology = Topology::plan_shape(&records, &ports, config.ring, config.chain)?;
+    let topology =
+        Topology::plan_shape(&records, &ports, config.ring, config.chain, false, false)?;
     network.set_nonblocking(true)?;
     local_listener.set_nonblocking(true)?;
     reply(serde_json::json!({"ready": true}))?;
@@ -333,37 +349,40 @@ fn serve(
     let slots = Mutex::new(HashSet::new());
     thread::scope(|scope| -> Result<(), Failure> {
         let (sender, receiver) = mpsc::channel();
-        let mut workers: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+        let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
         let mut error = None;
+        let max_workers = config.world * config.streams + 16;
         while !stopping.load(Ordering::Acquire) {
             if let Ok(Err(failure)) = receiver.try_recv() {
-                // One rejected or broken channel must not tear down the fabric:
-                // preparation streams idle for many minutes and stray connections
-                // (ephemeral-port reuse, probes) must not kill established relays.
-                eprintln!("flare fabric: channel worker failed, continuing: {failure}");
-                continue;
+                error = Some(failure);
+                break;
             }
-            // At most one local or relayed channel per destination and stream, plus one
-            // pending handshake. Retained shutdown handles have the same finite bound.
-            // Finished workers (rejected strays, closed relays) must not count
-            // against the capacity bound: long preparations accumulate them and
-            // the helper would otherwise die mid-transfer.
-            workers.retain(|worker| !worker.is_finished());
-            if workers.len() >= config.world * config.streams + 1 {
-                error = Some("preparation channel capacity exceeded".into());
+            let mut idx = 0;
+            while idx < workers.len() {
+                if workers[idx].is_finished() {
+                    let worker = workers.swap_remove(idx);
+                    if worker.join().is_err() {
+                        error = Some("preparation relay panicked".into());
+                        break;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            if error.is_some() {
                 break;
             }
             match network.accept() {
                 Ok((socket, _)) => {
-                    if let Err(e) = held.lock().unwrap().tcp(&socket) {
-                        error = Some(e.into());
-                        break;
+                    if workers.len() >= max_workers {
+                        drop(socket);
+                    } else {
+                        let (config, topology, held, slots, sender) =
+                            (&config, &topology, &held, &slots, sender.clone());
+                        workers.push(scope.spawn(move || {
+                            let _ = sender.send(relay(socket, config, topology, held, slots));
+                        }));
                     }
-                    let (config, topology, held, slots, sender) =
-                        (&config, &topology, &held, &slots, sender.clone());
-                    workers.push(scope.spawn(move || {
-                        let _ = sender.send(relay(socket, config, topology, held, slots));
-                    }));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => {
@@ -374,6 +393,10 @@ fn serve(
             if let Some(local_listener) = &local_listener {
                 match local_listener.accept() {
                     Ok((socket, _)) => {
+                        if workers.len() >= max_workers {
+                            error = Some("preparation channel capacity exceeded".into());
+                            break;
+                        }
                         match socket.try_clone() {
                             Ok(copy) => held.lock().unwrap().local.push(copy),
                             Err(e) => {
@@ -414,7 +437,7 @@ mod tests {
         let network = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpListener::bind("127.0.0.1:0").unwrap();
         let topology = Topology::plan(
-            &vec![b"a 127.0.0.1/8\n".to_vec(); 2],
+            &vec![b"a 127.0.0.1/8 -\n".to_vec(); 2],
             &[
                 network.local_addr().unwrap().port(),
                 peer.local_addr().unwrap().port(),
@@ -476,8 +499,9 @@ mod tests {
                 .iter()
                 .map(|s| s.local_addr().unwrap().port())
                 .collect::<Vec<_>>();
-            let records = vec![b"a 127.0.0.1/8\n".to_vec(); world];
-            let topology = Topology::plan_shape(&records, &ports, ring, chain).unwrap();
+            let records = vec![b"a 127.0.0.1/8 -\n".to_vec(); world];
+            let topology =
+                Topology::plan_shape(&records, &ports, ring, chain, false, false).unwrap();
             let stopping = AtomicBool::new(false);
             let streams = 4;
             thread::scope(|scope| {
@@ -565,7 +589,7 @@ mod tests {
         network.set_nonblocking(true).unwrap();
         listener.set_nonblocking(true).unwrap();
         let topology = Topology::plan(
-            &vec![b"a 127.0.0.1/8\n".to_vec(); 2],
+            &vec![b"a 127.0.0.1/8 -\n".to_vec(); 2],
             &[
                 source.local_addr().unwrap().port(),
                 network.local_addr().unwrap().port(),
@@ -611,5 +635,57 @@ mod tests {
                 .to_string()
                 .contains("rank and stream slots")
         );
+    }
+
+    #[test]
+    fn stray_lan_probes_do_not_abort_active_relay() {
+        let source = TcpListener::bind("127.0.0.1:0").unwrap();
+        let network = TcpListener::bind("127.0.0.1:0").unwrap();
+        let network_addr = network.local_addr().unwrap();
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        network.set_nonblocking(true).unwrap();
+        let topology = Topology::plan(
+            &vec![b"a 127.0.0.1/8 -\n".to_vec(); 2],
+            &[network_addr.port(), peer.local_addr().unwrap().port()],
+            false,
+        )
+        .unwrap();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_worker = stopping.clone();
+        let config = Config {
+            rank: 0,
+            world: 2,
+            ring: false,
+            chain: false,
+            streams: 1,
+            source_port: source.local_addr().unwrap().port(),
+        };
+        let worker = thread::spawn(move || serve(&config, &topology, network, None, &stop_worker));
+
+        // Send several stray LAN probes (invalid header, immediate EOF) before the real peer.
+        for payload in [&b"GET / HTTP/1.1\r\n"[..], &b""[..], &[0xff; 8][..]] {
+            let mut probe = TcpStream::connect(network_addr).unwrap();
+            let _ = probe.write_all(payload);
+            let _ = probe.shutdown(Shutdown::Both);
+        }
+        // Real peer must still connect and transfer cleanly.
+        let mut client = TcpStream::connect(network_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&1u32.to_le_bytes()).unwrap();
+        client.write_all(&0u32.to_le_bytes()).unwrap();
+        let (mut upstream, _) = source.accept().unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        upstream.read_exact(&mut [0; 8]).unwrap();
+        upstream.write_all(&[1, 2, 3, 4]).unwrap();
+        let mut response = [0; 4];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response, [1, 2, 3, 4]);
+        client.shutdown(Shutdown::Both).unwrap();
+        stopping.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
     }
 }

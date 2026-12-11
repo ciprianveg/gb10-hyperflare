@@ -10,9 +10,11 @@ use crate::{
     application::{
         AuthorizedModel, ModelStore, Source, TrustAcceptance, TrustOptions, TrustReview,
     },
+    hub::{HubOrigin, HubRevision, HubRevisionKey, InstalledHubCore, RevisionClient, update_notice},
     settings::{Settings, RuntimeIdentity},
 };
 pub use crate::settings::RuntimeSettings;
+pub use crate::hub::ModelUpdateNotice;
 use flare_helios::{
     core::{cache::Entry, progress::{AcquisitionPhase, AcquisitionProgress}},
     runtime_core::NativeModel,
@@ -30,7 +32,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[repr(u32)]
@@ -50,18 +52,27 @@ pub enum SessionState {
 #[derive(Clone, Debug)]
 pub enum Command {
     InspectModel(String),
+    DeleteModel { id: String, directory: PathBuf, clear_default: bool },
     RemoveReference(String),
     LocateReference { id: String, path: PathBuf },
     Refresh,
     Discover(String),
     OpenModel(PathBuf),
     Download(String),
+    CheckModelUpdate(String),
+    UpdateModel { id: String, commit: String },
     ClearFailedDownloads,
     Activate(String),
     Stop,
     Resume(u64),
     AcceptTrust { decision: u64, publisher: String },
     RejectTrust(u64),
+    ImportPublisherKey {
+        decision: u64,
+        fingerprint: String,
+        namespace: String,
+    },
+    RejectPublisherKey(u64),
     SetModelDirectory(PathBuf),
     SetAppearance { theme: u32, compact: bool },
     SetRuntimeSettings(RuntimeSettings),
@@ -73,8 +84,10 @@ pub struct ModelMetadata {
     pub license: String,
     pub quantization: String,
     pub hardware: String,
+    pub build_target_match: Option<bool>,
     pub revision: String,
     pub revision_commit: String,
+    pub revision_updated_at: String,
     pub base_model: String,
     pub context_tokens: Option<u64>,
     pub parameter_count: Option<u64>,
@@ -93,6 +106,18 @@ pub struct ModelView {
     pub logical_bytes: Option<u64>,
     pub flags: u32,
     pub metadata: ModelMetadata,
+    pub update: Option<ModelUpdateNotice>,
+    pub installed_updated_at: String,
+}
+
+const MODEL_SELECTED: u32 = 64;
+const MODEL_PREVIOUS: u32 = 128;
+const MODEL_HOME: u32 = 256;
+
+#[derive(Clone, Debug)]
+pub struct ModelUpdateCheck {
+    pub operation_id: u64,
+    pub update: Option<ModelUpdateNotice>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct DownloadView {
@@ -123,10 +148,46 @@ pub struct TrustView {
     pub license: String,
     pub identity_status: String,
 }
+impl TrustView {
+    fn disclosure(decision_id: u64, disclosure: &crate::trust::Disclosure) -> Self {
+        Self {
+            decision_id,
+            publisher: disclosure.namespace.clone(),
+            fingerprint: disclosure.fingerprint.clone(),
+            official_source: disclosure.official_source.clone(),
+            license: match (&disclosure.license_name, &disclosure.license_url) {
+                (Some(name), Some(url)) => format!("{name} ({url})"),
+                (Some(name), None) => name.clone(),
+                (None, Some(url)) => url.clone(),
+                _ => "No license declared in the core".into(),
+            },
+            identity_status: match &disclosure.identity {
+                crate::trust::Identity::Verified => {
+                    "Publisher repository confirmed this signing key".into()
+                }
+                crate::trust::Identity::Unverified(reason) => {
+                    format!("Signing profile; publisher identity unconfirmed: {reason}")
+                }
+                crate::trust::Identity::Development => {
+                    "Development signing key; publisher identity is unverified".into()
+                }
+            },
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct PublisherKeyView {
+    pub operation_id: u64,
+    pub review: TrustView,
+    pub publisher_name: String,
+    pub profile_url: String,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub model_update_check: Option<ModelUpdateCheck>,
     pub runtime_settings: RuntimeSettings,
     pub runtime_settings_pending_reload: bool,
+    pub active_gpu: Option<i32>,
     pub has_api_key: bool,
     pub last_settings_operation: u64,
     pub settings_error: String,
@@ -169,6 +230,7 @@ pub struct Snapshot {
     pub models: Vec<ModelView>,
     pub downloads: Vec<DownloadView>,
     pub trust: Option<TrustView>,
+    pub publisher_key: Option<PublisherKeyView>,
 }
 const QUEUED: u32 = 0;
 const RUNNING: u32 = 1;
@@ -203,16 +265,28 @@ struct Persistent {
     model_directory: Option<PathBuf>,
     external: Vec<PathBuf>,
     downloads: Vec<SavedDownload>,
+    publisher_profiles: Vec<flare_helios::runtime_core::Publisher>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedDownload {
     #[serde(default)]
     installed_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update: Option<SavedUpdate>,
     id: u64,
     source: String,
     directory: PathBuf,
     state: u32,
     error: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedUpdate {
+    model: String,
+    revision: String,
+    filename: Option<String>,
+    sizes: Vec<u32>,
+    commit: String,
 }
 impl Persistent {
     fn load(path: &Path) -> Result<Self, String> {
@@ -232,13 +306,23 @@ impl Persistent {
         }
         let mut value: Self = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Invalid application state: {e}"))?;
-        if value.external.len() > 256 || value.downloads.len() > 128 {
+        if value.external.len() > 256
+            || value.downloads.len() > 128
+            || value.publisher_profiles.len() > 256
+        {
             return Err("Application state exceeds its entry limit".into());
         }
         if value.appearance.theme > 2 {
             return Err("Application appearance is invalid".into());
         }
         if let Some(runtime) = &value.runtime { runtime.validate()?; }
+        let mut keys = std::collections::HashSet::new();
+        for profile in &value.publisher_profiles {
+            profile.validate().map_err(|error| error.to_string())?;
+            if !keys.insert((profile.fingerprint(), profile.namespace.clone())) {
+                return Err("Application state contains duplicate publisher profiles".into());
+            }
+        }
         for download in &mut value.downloads {
             if matches!(download.state, QUEUED | RUNNING) {
                 download.state = PAUSED;
@@ -359,6 +443,216 @@ impl DownloadRate {
 }
 
 #[cfg(test)]
+mod publisher_key_tests {
+    use super::*;
+
+    fn awaiting_key(
+        parent: &Path,
+    ) -> (
+        Worker,
+        mpsc::Receiver<Result<flare_helios::runtime_core::Publisher, String>>,
+        AcquisitionProgress,
+        PathBuf,
+    ) {
+        let (core, _, profile, _) = crate::hub::tests::signed_payload_fixture(parent);
+        let config = parent.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let mut settings = Settings::load(Some(&config)).unwrap();
+        settings.trust_store = Some(parent.join("trust.toml"));
+        let review = crate::trust::review(
+            &core,
+            &TrustOptions {
+                profiles: vec![profile.clone()],
+                hub: crate::options::HubOptions {
+                    offline: true,
+                    ..Default::default()
+                },
+                trust_store: settings.trust_store.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let progress = AcquisitionProgress::new();
+        let mut operation = Operation::new();
+        operation.acquisition = Some(progress.clone());
+        let shared = Arc::new(Shared {
+            hardware: crate::hardware::HardwareMonitor::start().unwrap(),
+            preview: crate::preview::Preview::new(None).unwrap(),
+            inner: Mutex::new(Inner {
+                view: Snapshot::default(),
+                active: None,
+                startup: None,
+                operations: HashMap::from([(5, operation)]),
+                downloads: Vec::new(),
+                runtime_operation: None,
+                publisher_profiles: Vec::new(),
+            }),
+            closing: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            next: AtomicU64::new(8),
+            dashboard: Mutex::new(dashboard::DashboardHistory::default()),
+            restart_required: AtomicBool::new(false),
+        });
+        let mut worker = Worker::new(shared, settings, Persistent::default());
+        let (events, receiver) = mpsc::channel();
+        worker.download_done = receiver;
+        let (reply, response) = mpsc::sync_channel(1);
+        events.send(DownloadEvent::PublisherKey(PublisherKeyRequest {
+            decision: 7, operation: 5,
+            review: crate::hub::PublisherKeyReview {
+                profile, disclosure: review.disclosure,
+                profile_url: "https://huggingface.co/publisher/core/resolve/commit/publisher.json".into(),
+            },
+            reply,
+        })).unwrap();
+        worker.collect_downloads();
+        assert!(
+            worker
+                .shared
+                .inner
+                .lock()
+                .unwrap()
+                .view
+                .publisher_key
+                .is_some()
+        );
+        (worker, response, progress, core)
+    }
+
+    #[test]
+    fn publisher_key_import_binds_the_decision_and_persists_without_execution_acceptance() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut worker, response, progress, core) = awaiting_key(temp.path());
+        let disclosure = worker
+            .pending_key
+            .as_ref()
+            .unwrap()
+            .review
+            .disclosure
+            .clone();
+        for (decision, fingerprint, namespace) in [
+            (
+                8,
+                disclosure.fingerprint.as_str(),
+                disclosure.namespace.as_str(),
+            ),
+            (7, "wrong", disclosure.namespace.as_str()),
+            (7, disclosure.fingerprint.as_str(), "wrong"),
+        ] {
+            assert!(
+                worker
+                    .import_publisher_key(decision, fingerprint, namespace)
+                    .is_err()
+            );
+            assert!(!worker.settings.state_file.exists());
+            assert!(worker.persistent.publisher_profiles.is_empty());
+        }
+        worker
+            .import_publisher_key(7, &disclosure.fingerprint, &disclosure.namespace)
+            .unwrap();
+        let profile = wait_for_publisher_key(&response, &progress, &worker.shared).unwrap();
+        assert_eq!(profile.fingerprint(), disclosure.fingerprint);
+        let profiles =
+            crate::trust::trusted_profiles(worker.settings.trust_store.as_deref()).unwrap();
+        assert_eq!(profiles, vec![profile]);
+        assert!(!worker.settings.state_file.exists());
+        let review = crate::trust::review(
+            &core,
+            &TrustOptions {
+                hub: crate::options::HubOptions {
+                    offline: true,
+                    ..Default::default()
+                },
+                trust_store: worker.settings.trust_store.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!review.disclosure.remembered);
+        assert!(worker.settings.trust_store.as_ref().unwrap().exists());
+        assert!(worker.pending_key.is_none());
+        worker.shutdown();
+    }
+
+    #[test]
+    fn publisher_key_rejection_and_cancelled_decisions_do_not_import_keys() {
+        for reject in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut worker, response, progress, _) = awaiting_key(temp.path());
+            if reject {
+                worker.execute(10, Command::RejectPublisherKey(7)).unwrap();
+                assert!(progress.is_cancelled());
+                assert!(wait_for_publisher_key(&response, &progress, &worker.shared).is_err());
+            } else {
+                progress.request_cancel();
+                // A queued click may arrive after the user cancelled the download.
+                let disclosure = &worker.pending_key.as_ref().unwrap().review.disclosure;
+                let fingerprint = disclosure.fingerprint.clone();
+                let namespace = disclosure.namespace.clone();
+                assert!(
+                    worker
+                        .import_publisher_key(7, &fingerprint, &namespace)
+                        .is_err()
+                );
+            }
+            assert!(worker.persistent.publisher_profiles.is_empty());
+            assert!(!worker.settings.state_file.exists());
+            worker.shutdown();
+            assert!(
+                worker
+                    .shared
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .view
+                    .publisher_key
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn publisher_key_save_failure_keeps_the_review_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut worker, response, _, _) = awaiting_key(temp.path());
+        std::fs::create_dir(worker.settings.trust_store.as_ref().unwrap()).unwrap();
+        let disclosure = worker
+            .pending_key
+            .as_ref()
+            .unwrap()
+            .review
+            .disclosure
+            .clone();
+        assert!(
+            worker
+                .import_publisher_key(7, &disclosure.fingerprint, &disclosure.namespace)
+                .is_err()
+        );
+        assert!(worker.persistent.publisher_profiles.is_empty());
+        assert!(worker.pending_key.is_some());
+        assert!(matches!(
+            response.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        worker.shutdown();
+    }
+
+    #[test]
+    fn publisher_key_wait_exits_when_the_application_closes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut worker, response, progress, _) = awaiting_key(temp.path());
+        let shared = worker.shared.clone();
+        let waiting = thread::spawn(move || wait_for_publisher_key(&response, &progress, &shared));
+        let started = std::time::Instant::now();
+        worker.shared.closing.store(true, Ordering::Release);
+        worker.shutdown();
+        assert!(waiting.join().unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!worker.settings.state_file.exists());
+    }
+}
+
+#[cfg(test)]
 mod download_rate_tests {
     use super::*;
 
@@ -437,6 +731,7 @@ struct Inner {
     operations: HashMap<u64, Operation>,
     downloads: Vec<DownloadSlot>,
     runtime_operation: Option<u64>,
+    publisher_profiles: Vec<flare_helios::runtime_core::Publisher>,
 }
 struct Shared {
     hardware: crate::hardware::HardwareMonitor,
@@ -470,7 +765,12 @@ impl Shared {
                 .unwrap_or_else(|e| e.into_inner())
                 .operations
                 .get(&operation)
-                .is_some_and(|v| v.cancel.load(Ordering::Acquire))
+                .is_some_and(|v| {
+                    v.cancel.load(Ordering::Acquire)
+                        || v.acquisition
+                            .as_ref()
+                            .is_some_and(AcquisitionProgress::is_cancelled)
+                })
     }
     fn id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
@@ -518,6 +818,7 @@ impl Controller {
                 startup: None,
                 operations: HashMap::new(),
                 runtime_operation: None,
+                publisher_profiles: persistent.publisher_profiles.clone(),
                 downloads: persistent
                     .downloads
                     .iter()
@@ -683,6 +984,17 @@ impl Controller {
                 .iter_mut()
                 .map(DownloadSlot::snapshot)
                 .collect();
+            if let Some(key) = &view.publisher_key {
+                if let Some(download) = view
+                    .downloads
+                    .iter_mut()
+                    .find(|download| download.operation_id == key.operation_id)
+                {
+                    download.phase = "Review publisher key".into();
+                    download.transfer_active = false;
+                    download.bytes_per_second = 0.0;
+                }
+            }
             // Borrow the session while sampling so its CUDA owner can only be
             // destroyed by the application worker after this lock is released.
             let live = inner.active.as_ref().map(|active| {
@@ -692,6 +1004,7 @@ impl Controller {
                 let dashboard = self.shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()).sample(&sample);
                 let bind = active.session.server().address();
                 view.bind_address = bind.to_string();
+                view.active_gpu = Some(active.runtime.gpu);
                 (
                     sample,
                     active.name.clone(),
@@ -813,6 +1126,8 @@ struct ActiveSession {
     runtime: RuntimeIdentity,
     model_names: Vec<String>,
     session: ServingSession,
+    /// mDNS advertisement of the session's endpoint, withdrawn before the session closes.
+    advertisement: Mutex<Option<crate::mdns::Advertisement>>,
     lease: Mutex<LeaseGuard>,
     id: String,
     name: String,
@@ -820,6 +1135,9 @@ struct ActiveSession {
 }
 impl ActiveSession {
     fn close(&self) -> flare_helios::Shutdown {
+        // Taken out first so the withdrawal, which waits on the mDNS thread, runs unlocked.
+        let advertisement = self.advertisement.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(advertisement);
         let shutdown = self.session.close();
         self.lease.lock().unwrap_or_else(|e| e.into_inner()).drained = shutdown.drained;
         shutdown
@@ -847,6 +1165,35 @@ struct DownloadDone {
     result: Result<String, String>,
     cancelled: bool,
 }
+struct PublisherKeyRequest {
+    decision: u64,
+    operation: u64,
+    review: crate::hub::PublisherKeyReview,
+    reply: mpsc::SyncSender<Result<flare_helios::runtime_core::Publisher, String>>,
+}
+enum DownloadEvent {
+    Finished(DownloadDone),
+    PublisherKey(PublisherKeyRequest),
+}
+
+fn wait_for_publisher_key(
+    response: &mpsc::Receiver<Result<flare_helios::runtime_core::Publisher, String>>,
+    progress: &AcquisitionProgress,
+    shared: &Shared,
+) -> Result<flare_helios::runtime_core::Publisher, String> {
+    loop {
+        if progress.is_cancelled() || shared.closing.load(Ordering::Acquire) {
+            return Err("Publisher key review cancelled".into());
+        }
+        match response.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Publisher key review dismissed".into());
+            }
+        }
+    }
+}
 struct Worker {
     shared: Arc<Shared>,
     settings: Settings,
@@ -854,10 +1201,33 @@ struct Worker {
     sources: HashMap<String, Source>,
     catalog: Vec<ModelView>,
     pending: Option<PendingReview>,
+    pending_key: Option<PublisherKeyRequest>,
     active: Option<Arc<ActiveSession>>,
     download_sender: Option<mpsc::SyncSender<DownloadJob>>,
-    download_done: mpsc::Receiver<DownloadDone>,
+    download_done: mpsc::Receiver<DownloadEvent>,
     download_thread: Option<JoinHandle<()>>,
+    hub_cores: HashMap<String, InstalledHubCore>,
+    hub_revisions: HashMap<HubRevisionKey, (Instant, Arc<HubRevision>)>,
+    update_scan: Option<UpdateScan>,
+    update_scan_requested: bool,
+}
+
+struct UpdateScan {
+    worker: JoinHandle<()>,
+    revisions: mpsc::Receiver<(HubRevisionKey, Instant, HubRevision)>,
+}
+
+impl InstalledHubCore {
+    fn new(entry: &crate::application::LibraryEntry, origin: HubOrigin) -> Self {
+        Self {
+            model: entry.model_key.clone(),
+            origin,
+            ready_sizes: ready_deployments(entry)
+                .filter_map(|deployment| deployment["tensor_parallel"].as_u64())
+                .filter_map(|size| u32::try_from(size).ok())
+                .collect(),
+        }
+    }
 }
 
 impl Worker {
@@ -885,40 +1255,102 @@ impl Worker {
                                 return Err("Acquisition cancelled".into());
                             }
                             let mut options = job.settings.hub.clone();
-                            let (_, revision) = crate::hub::repository(&job.saved.source)
-                                .map_err(|e| e.to_string())?;
-                            if options.revision.is_none() && revision.is_none() {
+                            if let Some(update) = &job.saved.update {
+                                options.core_cache = Some(job.saved.directory.clone());
+                                options.revision = Some(update.revision.clone());
+                                options.filename = update.filename.clone();
+                                options.tensor_parallel = update.sizes.clone();
+                            } else if options.revision.is_none()
+                                && crate::hub::repository(&job.saved.source)
+                                    .map_err(|e| e.to_string())?.1.is_none()
+                            {
                                 options.revision = Some(
-                                    crate::hardware::detect(1)
-                                        .map_err(|e| e.to_string())?
-                                        .into(),
+                                    crate::hardware::desktop_platform(job.settings.runtime.gpu)
+                                        .map_err(|e| e.to_string())?,
                                 );
                             }
                             let store = ModelStore::open(job.saved.directory.clone())
                                 .map_err(|e| e.to_string())?;
-                            let profiles =
+                            let mut profiles =
                                 crate::trust::trusted_profiles(job.settings.trust_store.as_deref())
                                     .map_err(|e| e.to_string())?;
-                            let entry = store
-                                .acquire(
+                            profiles.extend(
+                                observed
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .publisher_profiles
+                                    .clone(),
+                            );
+                            let acquire = |profiles: &[_]| {
+                                if let Some(update) = &job.saved.update {
+                                    return crate::hub::acquire_update(
+                                        &job.saved.source,
+                                        &options,
+                                        &job.settings.publisher_keys,
+                                        job.settings.trust_store.as_deref(),
+                                        profiles,
+                                        &update.model,
+                                        &update.commit,
+                                        job.progress.clone(),
+                                    );
+                                }
+                                store.acquire(
                                     &job.saved.source,
                                     &options,
                                     1,
                                     &job.settings.publisher_keys,
                                     job.settings.trust_store.as_deref(),
-                                    &profiles,
+                                    profiles,
                                     job.progress.clone(),
                                 )
-                                .map_err(|e| e.to_string())?;
+                            };
+                            let entry = match acquire(&profiles) {
+                                Ok(entry) => entry,
+                                Err(error) => {
+                                    let Some(required) =
+                                        error.downcast_ref::<crate::hub::PublisherKeyRequired>()
+                                    else {
+                                        return Err(error.to_string());
+                                    };
+                                    let review = required
+                                        .review(&TrustOptions {
+                                            publisher_keys: job.settings.publisher_keys.clone(),
+                                            profiles: profiles.clone(),
+                                            hub: options.clone(),
+                                            trust_store: job.settings.trust_store.clone(),
+                                            tensor_parallel: Some(1),
+                                            rank: None,
+                                            deployment_id: None,
+                                            capability_selection: None,
+                                        })
+                                        .map_err(|error| error.to_string())?;
+                                    let (reply, response) = mpsc::sync_channel(1);
+                                    done.send(DownloadEvent::PublisherKey(PublisherKeyRequest {
+                                        decision: observed.id(),
+                                        operation: job.saved.id,
+                                        review,
+                                        reply,
+                                    }))
+                                    .map_err(|_| "The acquisition worker is unavailable")?;
+                                    let profile = wait_for_publisher_key(
+                                        &response,
+                                        &job.progress,
+                                        &observed,
+                                    )?;
+                                    profiles.push(profile);
+                                    acquire(&profiles).map_err(|error| error.to_string())?
+                                }
+                            };
                             Ok(format!("local:{}@{}", entry.model(), entry.id()))
                         },
                     ))
                     .unwrap_or_else(|_| Err("The acquisition worker failed".into()));
-                    let _ = done.send(DownloadDone {
+                    let _ = done.send(DownloadEvent::Finished(DownloadDone {
                         id: job.saved.id,
                         result,
                         cancelled: job.progress.is_cancelled(),
-                    });
+                    }));
                 }
             })
             .ok();
@@ -930,10 +1362,15 @@ impl Worker {
             sources: HashMap::new(),
             catalog: Vec::new(),
             pending: None,
+            pending_key: None,
             active: None,
             download_sender,
             download_done,
             download_thread,
+            hub_cores: HashMap::new(),
+            hub_revisions: HashMap::new(),
+            update_scan: None,
+            update_scan_requested: false,
         }
     }
     fn state(&self, state: SessionState, detail: impl Into<String>) {
@@ -956,6 +1393,14 @@ impl Worker {
     fn run(&mut self, receiver: mpsc::Receiver<Envelope>) {
         while !self.shared.closing.load(Ordering::Acquire) {
             self.collect_downloads();
+            self.collect_update_checks();
+            if self
+                .pending_key
+                .as_ref()
+                .is_some_and(|key| self.shared.cancelled(key.operation))
+            {
+                self.clear_publisher_key();
+            }
             if self
                 .pending
                 .as_ref()
@@ -1043,6 +1488,7 @@ impl Worker {
                 runtime.validate()?;
                 let mut desired = self.settings.clone();
                 desired.runtime = runtime.clone();
+                let gpu_changed = runtime.gpu != self.settings.runtime.gpu;
                 let pending = if let Some(active) = &self.active {
                     let names: Vec<_> = active.model_names.iter().map(String::as_str).collect();
                     desired.runtime_identity(&names).map_err(|e| e.to_string())? != active.runtime
@@ -1055,17 +1501,30 @@ impl Worker {
                 self.shared.update(|s| {
                     s.view.runtime_settings = runtime;
                     s.view.runtime_settings_pending_reload = pending;
+                    if gpu_changed {
+                        s.view.model_detail = None;
+                        s.view.models.retain(|model| model.flags & 16 == 0);
+                    }
                 });
+                if gpu_changed {
+                    self.catalog.clear();
+                }
                 Ok(())
             }
-            Command::Refresh => self.refresh(),
+            Command::Refresh => {
+                self.update_scan_requested = true;
+                self.refresh()
+            }
             Command::InspectModel(target) => self.inspect_model(id, &target),
+            Command::DeleteModel { id, directory, clear_default } => {
+                self.delete_model(&id, &directory, clear_default)
+            }
             Command::RemoveReference(target) => self.remove_reference(&target),
             Command::LocateReference { id, path } => self.locate_reference(&id, path),
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
-                let hardware = crate::hardware::detect(1).ok();
-                let result = crate::catalog::search_for_hardware(&query, hardware)
+                let hardware = crate::hardware::desktop_platform(self.settings.runtime.gpu).ok();
+                let result = crate::catalog::search_for_hardware(&query, hardware.as_deref())
                     .map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
                 let entries = result?;
@@ -1081,8 +1540,10 @@ impl Worker {
                             license: entry.license,
                             quantization: entry.quantization,
                             hardware: entry.hardware,
+                            build_target_match: entry.build_target_match,
                             revision: entry.revision,
                             revision_commit: entry.revision_commit,
+                            revision_updated_at: entry.revision_updated_at,
                             base_model: entry.base_model,
                             context_tokens: entry.context_tokens,
                             parameter_count: entry.parameter_count,
@@ -1139,9 +1600,36 @@ impl Worker {
                 self.begin_review(id, model, name, source)
             }
             Command::Download(source) => {
-                self.queue_download(id, source, self.settings.model_directory.clone())
+                self.queue_download(id, source, self.settings.model_directory.clone(), None)
             }
+            Command::CheckModelUpdate(model) => {
+                self.check_model_update(id, &model);
+                Ok(())
+            }
+            Command::UpdateModel { id: model, commit } => self.queue_update(id, &model, &commit),
             Command::ClearFailedDownloads => self.clear_failed_downloads(),
+            Command::ImportPublisherKey {
+                decision,
+                fingerprint,
+                namespace,
+            } => self.import_publisher_key(decision, &fingerprint, &namespace),
+            Command::RejectPublisherKey(decision) => {
+                let pending = self
+                    .pending_key
+                    .as_ref()
+                    .ok_or("The publisher key review has expired")?;
+                if pending.decision != decision {
+                    return Err("The publisher key review has expired".into());
+                }
+                let operation = pending.operation;
+                self.shared.update(|state| {
+                    if let Some(control) = state.operations.get(&operation) {
+                        control.cancel();
+                    }
+                });
+                self.clear_publisher_key();
+                Ok(())
+            }
             Command::Resume(previous) => {
                 let saved = self
                     .persistent
@@ -1153,7 +1641,7 @@ impl Worker {
                 if !matches!(saved.state, FAILED | CANCELLED | PAUSED) {
                     return Err("Only interrupted acquisitions can resume".into());
                 }
-                self.queue_download(previous, saved.source, saved.directory)
+                self.queue_download(previous, saved.source, saved.directory, saved.update)
             }
             Command::Stop => {
                 self.clear_review();
@@ -1272,6 +1760,44 @@ fn external_id(path: &Path) -> String {
     format!("external:{:016x}", hash.finish())
 }
 
+fn local_model_name(entry: &crate::application::LibraryEntry) -> String {
+    let name = match entry.hub_repositories.as_slice() {
+        [repository] => repository.split_once('/').map_or(entry.model.as_str(), |(_, name)| name),
+        _ => &entry.model,
+    };
+    recommendations::local_name(name, &entry.hub_repositories)
+}
+
+fn version_order(version: &str) -> Option<(&str, (&str, u32))> {
+    flare_helios::core::naming::parse_version(version)
+        .map(|parsed| (parsed.build, parsed.order()))
+}
+
+fn home_versions(entries: &[crate::application::LibraryEntry]) -> HashMap<&str, &str> {
+    fn priority(entry: &crate::application::LibraryEntry) -> (bool, Option<(&str, u32)>, bool) {
+        (
+            entry.error.is_none(),
+            version_order(&entry.version).map(|(_, order)| order),
+            entry.selected,
+        )
+    }
+    let mut newest = HashMap::<&str, &crate::application::LibraryEntry>::new();
+    for entry in entries {
+        let current = newest.entry(&entry.model_key).or_insert(entry);
+        if priority(entry) > priority(current)
+            || (priority(entry) == priority(current) && entry.version > current.version)
+        {
+            *current = entry;
+        }
+    }
+    newest.into_iter().map(|(model, entry)| (model, entry.version.as_str())).collect()
+}
+
+fn ready_deployments(entry: &crate::application::LibraryEntry) -> impl Iterator<Item = &serde_json::Value> {
+    entry.metadata.as_ref().and_then(|metadata| metadata["deployments"].as_array())
+        .into_iter().flatten().filter(|deployment| deployment["ready"].as_bool() == Some(true))
+}
+
 fn local_model_metadata(entry: &crate::application::LibraryEntry) -> ModelMetadata {
     let mut result = ModelMetadata {
         author: entry.hub_repositories.first()
@@ -1281,22 +1807,26 @@ fn local_model_metadata(entry: &crate::application::LibraryEntry) -> ModelMetada
     };
     if let Some(metadata) = &entry.metadata {
         result.hardware = metadata["hardware_identity"].as_str().unwrap_or_default().to_ascii_uppercase();
-        if let Some(deployments) = metadata["deployments"].as_array() {
-            let ready: Vec<_> = deployments.iter()
-                .filter(|deployment| deployment["ready"].as_bool() == Some(true)).collect();
-            let single_gpu: Vec<_> = ready.iter().copied()
-                .filter(|deployment| deployment["tensor_parallel"].as_u64() == Some(1))
-                .collect();
-            let selected = match single_gpu.as_slice() {
-                [deployment] => Some(*deployment),
-                [] if ready.len() == 1 => ready.first().copied(),
-                _ => None,
-            };
-            if let Some(deployment) = selected {
-                result.context_tokens = deployment["max_sequence_tokens"].as_u64().filter(|value| *value > 0);
-                result.rank_count = deployment["tensor_parallel"].as_u64()
-                    .and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0);
+        let ready: Vec<_> = ready_deployments(entry).collect();
+        let single_gpu: Vec<_> = ready.iter().copied()
+            .filter(|deployment| deployment["tensor_parallel"].as_u64() == Some(1))
+            .collect();
+        let selected = match single_gpu.as_slice() {
+            [deployment] => Some(*deployment),
+            [first, rest @ ..]
+                if rest
+                    .iter()
+                    .all(|d| d["max_sequence_tokens"] == first["max_sequence_tokens"]) =>
+            {
+                Some(*first)
             }
+            [] if ready.len() == 1 => ready.first().copied(),
+            _ => None,
+        };
+        if let Some(deployment) = selected {
+            result.context_tokens = deployment["max_sequence_tokens"].as_u64().filter(|value| *value > 0);
+            result.rank_count = deployment["tensor_parallel"].as_u64()
+                .and_then(|value| u32::try_from(value).ok()).filter(|value| *value > 0);
         }
     }
     result
@@ -1353,6 +1883,68 @@ fn catalog_with_library(
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn cache_versions_order_numeric_collisions_within_each_build() {
+        let (build, first) = version_order("gb10-tp1-202611282212").unwrap();
+        let (second_build, second) = version_order("gb10-tp1-202611282212-2").unwrap();
+        let (tenth_build, tenth) = version_order("gb10-tp1-202611282212-10").unwrap();
+        assert_eq!((build, second_build, tenth_build), ("gb10-tp1", "gb10-tp1", "gb10-tp1"));
+        assert!(first < second && second < tenth);
+        assert!(tenth < version_order("gb10-tp1-202611282213").unwrap().1);
+        assert_ne!(build, version_order("gb10-tp1+tp2-202611282213").unwrap().0);
+        assert!(version_order("custom-core").is_none());
+    }
+
+    #[test]
+    fn home_uses_the_newest_readable_version_of_each_model() {
+        let entry = |model: &str, version: &str, selected, error: Option<String>| crate::application::LibraryEntry {
+            model: model.into(), model_key: model.into(), version: version.into(), selected, leased: false,
+            verification: crate::application::VerificationState::Unverified,
+            hub_repositories: Vec::new(), metadata: None, error,
+        };
+        let entries = [
+            entry("example", "gb10-tp1-202611282212-2", true, None),
+            entry("example", "gb202-tp1-202611282211", false, None),
+            entry("example", "gb10-tp1-202611282212-10", false, None),
+            entry("example", "gb10-tp1-202611292212", false, Some("unreadable".into())),
+            entry("another", "gb10-tp1-202611282210", true, None),
+        ];
+        let versions = home_versions(&entries);
+        assert_eq!(versions, HashMap::from([
+            ("example", "gb10-tp1-202611282212-10"),
+            ("another", "gb10-tp1-202611282210"),
+        ]));
+    }
+
+    #[test]
+    fn local_card_names_use_an_unambiguous_acquisition_repository() {
+        let mut entry = crate::application::LibraryEntry {
+            model: "checkpoint".into(),
+            model_key: "checkpoint".into(),
+            version: "gb10-tp1-build".into(),
+            selected: false,
+            leased: false,
+            verification: crate::application::VerificationState::Unverified,
+            hub_repositories: vec![
+                "local-inference-lab/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-FLARE".into(),
+            ],
+            metadata: None,
+            error: None,
+        };
+        assert_eq!(
+            local_model_name(&entry),
+            "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-FLARE"
+        );
+        entry.hub_repositories.push("another-publisher/another-name".into());
+        assert_eq!(local_model_name(&entry), "checkpoint");
+        entry.hub_repositories.clear();
+        assert_eq!(local_model_name(&entry), "checkpoint");
+        entry.model = "Locally prepared model".into();
+        assert_eq!(local_model_name(&entry), "Locally prepared model");
+        entry.hub_repositories.push(recommendations::PREPARED_REPOSITORY.into());
+        assert_eq!(local_model_name(&entry), recommendations::DISPLAY_MODEL);
+    }
 
     #[test]
     fn local_card_context_uses_an_unambiguous_deployment() {
@@ -1426,7 +2018,7 @@ mod tests {
                 id: format!("hub:{source}"),
                 name: source.into(),
                 source: source.into(),
-                metadata: ModelMetadata { context_tokens: Some(1048576), hardware: "GB202".into(), ..Default::default() },
+                metadata: ModelMetadata { context_tokens: Some(1048576), hardware: "GB202".into(), build_target_match: Some(false), revision: "gb202".into(), revision_updated_at: "2026-11-05T18:06:29Z".into(), ..Default::default() },
                 flags: 16,
                 ..Default::default()
             })
@@ -1436,7 +2028,11 @@ mod tests {
         assert_eq!(matched[0].id, "local:local-model@selected");
         assert_eq!(matched[0].metadata.context_tokens, Some(262144));
         assert_eq!(matched[0].metadata.hardware, "GB10");
+        assert_eq!(matched[0].metadata.build_target_match, Some(false));
         assert_eq!(matched[0].metadata.rank_count, Some(1));
+        assert_eq!(matched[0].metadata.revision, "gb202");
+        assert_eq!(matched[0].metadata.revision_updated_at, "2026-11-05T18:06:29Z");
+        assert!(models[1].metadata.revision_updated_at.is_empty());
         assert_eq!(matched[0].name, repository);
         assert_eq!(matched[0].logical_bytes, Some(42));
         assert_eq!(matched[0].flags, 1 | 16);
@@ -1521,6 +2117,7 @@ mod tests {
             external: vec![external.clone()],
             downloads: vec![SavedDownload {
                 installed_model: String::new(),
+                update: None,
                 id: 17,
                 source: "publisher/model@gb10".into(),
                 directory: directory.path().join("models"),
@@ -1555,6 +2152,7 @@ mod tests {
             extra: serde_json::from_value(serde_json::json!({"retained_preference": 7})).unwrap(),
             downloads: states.iter().enumerate().map(|(index, state)| SavedDownload {
                 installed_model: String::new(),
+                update: None,
                 id: index as u64 + 1,
                 source: format!("publisher/model-{index}@gb10"),
                 directory: data.clone(),
@@ -1618,6 +2216,7 @@ mod tests {
         let saved = Persistent {
             downloads: vec![SavedDownload {
                 installed_model: String::new(),
+                update: None,
                 id: 1,
                 source: "publisher/model@gb10".into(),
                 directory: directory.path().join("models"),
@@ -1691,6 +2290,7 @@ mod tests {
         Persistent {
             downloads: vec![SavedDownload {
                 id: 19,
+                update: None,
                 source: "example/model@revision".into(),
                 directory: directory.path().join("models"),
                 state: COMPLETE,
@@ -1824,6 +2424,7 @@ mod tests {
                 operations: HashMap::from([(7, operation.clone())]),
                 downloads: Vec::new(),
                 runtime_operation: Some(7),
+                publisher_profiles: Vec::new(),
             }),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -1847,23 +2448,54 @@ impl Worker {
         let store =
             ModelStore::open(self.settings.model_directory.clone()).map_err(|e| e.to_string())?;
         let entries = store.inventory().map_err(|e| e.to_string())?;
+        let home = home_versions(&entries);
+        let mut newest = HashMap::new();
+        for entry in entries.iter().filter(|entry| entry.error.is_none()) {
+            if let Some((build, order)) = version_order(&entry.version) {
+                let newest_order = newest.entry((entry.model_key.as_str(), build)).or_insert(order);
+                *newest_order = (*newest_order).max(order);
+            }
+        }
         let mut models = Vec::new();
         let mut sources = HashMap::new();
+        let mut hub_cores = HashMap::new();
         for entry in &entries {
             let id = format!("local:{}@{}", entry.model_key, entry.version);
             let source = Source::LocalModel {
                 model: entry.model_key.clone(),
                 version: Some(entry.version.clone()),
             };
-            let path = store
-                .resolve(&source)
-                .ok()
+            let resolved = store.resolve(&source).ok();
+            let path = resolved.as_ref()
                 .and_then(|r| r.path.canonicalize().ok())
                 .map(|path| path.display().to_string())
                 .unwrap_or_default();
+            if !path.is_empty() && !self.settings.hub.offline && !entry.hub_repositories.is_empty() {
+                if let Some(origin) = resolved.as_ref().and_then(|r| r.lease.as_ref())
+                    .and_then(|lease| store.hub_origin(lease).ok().flatten())
+                {
+                    hub_cores.insert(id.clone(), InstalledHubCore::new(entry, origin));
+                }
+            }
+            let previous = version_order(&entry.version).is_some_and(|(build, order)| {
+                newest.get(&(entry.model_key.as_str(), build)).is_some_and(|latest| order < *latest)
+            });
+            let mut flags = 1;
+            if entry.selected {
+                flags |= MODEL_SELECTED;
+            }
+            if previous {
+                flags |= MODEL_PREVIOUS;
+            }
+            if home.get(entry.model_key.as_str()) == Some(&entry.version.as_str()) {
+                flags |= MODEL_HOME;
+            }
+            if recommendations::is_recommended(&entry.hub_repositories) {
+                flags |= recommendations::RECOMMENDED;
+            }
             models.push(ModelView {
                 id: id.clone(),
-                name: recommendations::local_name(&entry.model, &entry.hub_repositories),
+                name: local_model_name(entry),
                 version: entry.version.clone(),
                 source: "Local library".into(),
                 path,
@@ -1877,8 +2509,10 @@ impl Worker {
                     .metadata
                     .as_ref()
                     .and_then(|m| m["logical_bytes"].as_u64()),
-                flags: 1 | if recommendations::is_recommended(&entry.hub_repositories) { recommendations::RECOMMENDED } else { 0 },
+                flags,
                 metadata: local_model_metadata(entry),
+                update: None,
+                installed_updated_at: String::new(),
             });
             sources.insert(id, source);
         }
@@ -1921,6 +2555,15 @@ impl Worker {
         );
         models.extend(catalog);
         self.sources = sources;
+        self.update_scan_requested |= self.hub_cores != hub_cores;
+        self.hub_cores = hub_cores;
+        self.hub_revisions.retain(|(repository, revision), _| {
+            self.hub_cores.values().map(|core| &core.origin).any(|origin| {
+                &origin.repository == repository
+                    && (&origin.revision == revision || origin.commit.eq_ignore_ascii_case(revision))
+            })
+        });
+        self.attach_hub_metadata(&mut models);
         let visible_downloads: HashMap<_, _> = self.persistent.downloads.iter().map(|saved| {
             (saved.id, visible_download_model(saved, &self.settings.model_directory, &self.sources))
         }).collect();
@@ -1933,6 +2576,132 @@ impl Worker {
             }
         });
         Ok(())
+    }
+
+    fn attach_hub_metadata(&self, models: &mut [ModelView]) {
+        for model in models {
+            let Some(core) = self.hub_cores.get(&model.id) else { continue; };
+            let origin = &core.origin;
+            let head = self.hub_revisions.get(&(origin.repository.clone(), origin.revision.clone()))
+                .map(|(_, revision)| revision.as_ref());
+            model.update = head.filter(|_| origin.tracks_revision())
+                .and_then(|revision| update_notice(core, revision, self.hub_cores.values()));
+            model.installed_updated_at = self.hub_revisions
+                .get(&(origin.repository.clone(), origin.commit.to_ascii_lowercase()))
+                .and_then(|(_, revision)| revision.date_at(&origin.commit))
+                .or_else(|| head.and_then(|revision| revision.date_at(&origin.commit)))
+                .unwrap_or_default()
+                .into();
+        }
+    }
+
+    fn record_hub_revision(&mut self, key: HubRevisionKey, checked_at: Instant, revision: HubRevision) {
+        let revision = Arc::new(revision);
+        let commit_key = (key.0.clone(), revision.commit().to_ascii_lowercase());
+        if revision.updated_at.is_some() {
+            self.hub_revisions.insert(commit_key.clone(), (checked_at, Arc::clone(&revision)));
+        }
+        if key != commit_key && self.hub_revisions.get(&key)
+            .is_none_or(|(previous, _)| *previous <= checked_at)
+        {
+            self.hub_revisions.insert(key, (checked_at, revision));
+        }
+    }
+
+    fn collect_update_checks(&mut self) {
+        if let Some(scan) = &self.update_scan {
+            let finished = scan.worker.is_finished();
+            let mut changed = false;
+            let results: Vec<_> = scan.revisions.try_iter().collect();
+            for (key, checked_at, revision) in results {
+                if self.hub_cores.values().map(|core| &core.origin).any(|origin| {
+                    origin.repository == key.0
+                        && (origin.revision == key.1 || origin.commit.eq_ignore_ascii_case(&key.1))
+                }) {
+                    self.record_hub_revision(key, checked_at, revision);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.shared.update(|s| self.attach_hub_metadata(&mut s.view.models));
+            }
+            if finished {
+                let _ = self.update_scan.take().unwrap().worker.join();
+            }
+        }
+        if self.update_scan.is_some() || !std::mem::take(&mut self.update_scan_requested) {
+            return;
+        }
+        let origins = self.hub_cores.values().map(|core| &core.origin);
+        let branches: std::collections::BTreeSet<_> = origins.clone()
+            .filter(|origin| origin.tracks_revision())
+            .map(|origin| (origin.repository.clone(), origin.revision.clone()))
+            .collect();
+        let commits: std::collections::BTreeSet<_> = origins
+            .map(|origin| (origin.repository.clone(), origin.commit.to_ascii_lowercase()))
+            .filter(|key| !self.hub_revisions.contains_key(key))
+            .collect();
+        if branches.is_empty() && commits.is_empty() {
+            return;
+        }
+        let (sender, revisions) = mpsc::channel();
+        let shared = self.shared.clone();
+        let options = self.settings.hub.clone();
+        if let Ok(worker) = thread::Builder::new().name("flare-model-updates".into()).spawn(move || {
+            let Ok(client) = RevisionClient::new(&options) else { return; };
+            client.scan_revisions(branches, commits, || shared.closing.load(Ordering::Acquire),
+                |key, checked_at, revision| sender.send((key, checked_at, revision)).is_ok());
+        }) {
+            self.update_scan = Some(UpdateScan { worker, revisions });
+        }
+    }
+
+    fn check_model_update(&mut self, operation_id: u64, model: &str) {
+        let update = self.hub_cores.get(model).filter(|core| core.origin.tracks_revision()).and_then(|core| {
+            let origin = &core.origin;
+            let client = RevisionClient::new(&self.settings.hub).ok()?;
+            let checked_at = Instant::now();
+            let revision = client.revision(&origin.repository, &origin.revision).ok()?;
+            let notice = update_notice(core, &revision, self.hub_cores.values());
+            Some(((origin.repository.clone(), origin.revision.clone()), checked_at, revision, notice))
+        }).and_then(|(key, checked_at, revision, notice)| {
+            self.record_hub_revision(key, checked_at, revision);
+            notice
+        });
+        self.shared.update(|s| {
+            self.attach_hub_metadata(&mut s.view.models);
+            s.view.model_update_check = Some(ModelUpdateCheck { operation_id, update });
+        });
+    }
+
+    fn queue_update(&mut self, operation: u64, id: &str, commit: &str) -> Result<(), String> {
+        let core = self.hub_cores.get(id).filter(|core| core.origin.tracks_revision())
+            .ok_or("This core has no update source")?;
+        let origin = &core.origin;
+        let confirmed = self.hub_revisions
+            .get(&(origin.repository.clone(), origin.revision.clone()))
+            .is_some_and(|(_, remote)| {
+                remote.commit() == commit && update_notice(core, remote, self.hub_cores.values()).is_some()
+            });
+        if !confirmed {
+            return Err("The available update changed. Refresh the model list and try again.".into());
+        }
+        let Some(Source::LocalModel { model, .. }) = self.sources.get(id) else {
+            return Err("The core is no longer in the local library".into());
+        };
+        let update = SavedUpdate {
+            model: model.clone(),
+            revision: origin.revision.clone(),
+            filename: origin.filename.clone(),
+            sizes: origin.sizes.clone(),
+            commit: commit.into(),
+        };
+        self.queue_download(
+            operation,
+            origin.repository.clone(),
+            self.settings.model_directory.clone(),
+            Some(update),
+        )
     }
     fn clear_review(&mut self) {
         if let Some(pending) = self.pending.take() {
@@ -1977,16 +2746,36 @@ impl Worker {
         self.state(SessionState::Loading, "Authenticate model metadata");
         let store =
             ModelStore::open(self.settings.model_directory.clone()).map_err(|e| e.to_string())?;
+        let base_options = TrustOptions {
+            publisher_keys: self.settings.publisher_keys.clone(),
+            profiles: self.persistent.publisher_profiles.clone(),
+            hub: self.settings.hub.clone(),
+            trust_store: self.settings.trust_store.clone(),
+            tensor_parallel: Some(1),
+            rank: None,
+            deployment_id: None,
+            capability_selection: None,
+        };
+        let model_names = store
+            .resolve(&source)
+            .ok()
+            .and_then(|resolved| crate::trust::catalog_model_names(&resolved.path, &base_options).ok())
+            .unwrap_or_default();
+        let name_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        let load_options = self
+            .settings
+            .load_options(&name_refs)
+            .unwrap_or_default();
+        let capability_selection = Some(desktop_capability_selection(
+            self.settings.runtime.gpu,
+            load_options,
+        ));
         let review = store
             .review_trust(
                 &source,
                 &TrustOptions {
-                    publisher_keys: self.settings.publisher_keys.clone(),
-                    profiles: Vec::new(),
-                    hub: self.settings.hub.clone(),
-                    trust_store: self.settings.trust_store.clone(),
-                    tensor_parallel: Some(1),
-                    rank: None,
+                    capability_selection,
+                    ..base_options
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -1997,28 +2786,7 @@ impl Worker {
         if review.disclosure.remembered {
             return self.authorize_and_load(operation, id, name, review);
         }
-        let disclosure = &review.disclosure;
-        let trust = TrustView {
-            decision_id: operation,
-            publisher: disclosure.namespace.clone(),
-            fingerprint: disclosure.fingerprint.clone(),
-            official_source: disclosure.official_source.clone(),
-            license: match (&disclosure.license_name, &disclosure.license_url) {
-                (Some(name), Some(url)) => format!("{name} ({url})"),
-                (Some(name), None) => name.clone(),
-                (None, Some(url)) => url.clone(),
-                _ => "No license declared in the core".into(),
-            },
-            identity_status: match &disclosure.identity {
-                crate::trust::Identity::Verified => {
-                    "Publisher repository confirmed this signing key".into()
-                }
-                crate::trust::Identity::Unverified(reason) => {
-                    format!("Local signing profile; repository identity unconfirmed: {reason}")
-                }
-                crate::trust::Identity::Development => "Local development publisher".into(),
-            },
-        };
+        let trust = TrustView::disclosure(operation, &review.disclosure);
         self.pending = Some(PendingReview {
             decision: operation,
             operation,
@@ -2071,10 +2839,13 @@ impl Worker {
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
-        let options = self
+        let gpu = self.settings.runtime.gpu;
+        let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
+        let mut options = self
             .settings
             .load_options(&names)
             .map_err(|e| e.to_string())?;
+        options.device_labels = Some(vec![gpu]);
         let runtime = RuntimeIdentity::new(&self.settings.runtime, &options)?;
         let model_names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         let path = authorized.path.canonicalize().map_err(|e| e.to_string())?.display().to_string();
@@ -2137,7 +2908,7 @@ impl Worker {
         // SAFETY: Publisher consent authorizes running a trusted prepared core.
         // Its programs must obey the loader's CUDA contract; signatures do not
         // establish memory safety. The owned session retains resources through drain.
-        let owner = match unsafe { NativeModel::load(core, &[0], &options, &progress) } {
+        let owner = match unsafe { NativeModel::load(core, &[cuda_ordinal], &options, &progress) } {
             Ok(owner) => owner,
             Err(error) => {
                 // The loader does not return drain evidence. Keep the core
@@ -2152,6 +2923,9 @@ impl Worker {
         let phase = progress.phase("Load tokenizer", None);
         let mut config = owner.server_config().clone();
         config["thinking_token_budget"] = serde_json::json!(self.settings.thinking_token_budget);
+        if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
+            config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+        }
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -2178,10 +2952,20 @@ impl Worker {
             }
         };
         phase.finish(format!("http://{}", session.server().address()));
+        // A failed advertisement leaves the session serving; the Ready detail reports it.
+        let (advertisement, advertisement_error) = match self.settings.advertise {
+            true => match crate::mdns::Advertisement::start(session.server()) {
+                Ok(advertisement) => (advertisement, None),
+                Err(error) => (None, Some(error)),
+            },
+            false => (None, None),
+        };
+        let advertised = advertisement.is_some();
         let active = Arc::new(ActiveSession {
             runtime,
             model_names,
             session,
+            advertisement: Mutex::new(advertisement),
             lease: Mutex::new(lease),
             id,
             name,
@@ -2209,7 +2993,14 @@ impl Worker {
                 }
             }
         } else {
-            self.state(SessionState::Ready, "Serving local requests");
+            self.state(
+                SessionState::Ready,
+                match advertisement_error {
+                    Some(error) => format!("Serving requests; mDNS advertisement failed: {error}"),
+                    None if advertised => "Serving requests; advertised over mDNS".into(),
+                    None => "Serving local requests".into(),
+                },
+            );
         }
         Ok(())
     }
@@ -2261,12 +3052,19 @@ impl Worker {
         id: u64,
         source: String,
         directory: PathBuf,
+        update: Option<SavedUpdate>,
     ) -> Result<(), String> {
         crate::hub::repository(&source).map_err(|e| e.to_string())?;
         let sender = self
             .download_sender
             .as_ref()
             .ok_or("The acquisition worker is unavailable")?;
+        if update.is_some() && self.persistent.downloads.iter().any(|download| {
+            matches!(download.state, QUEUED | RUNNING) && download.directory == directory
+                && download.source == source && download.update == update
+        }) {
+            return Err("This update is already downloading".into());
+        }
         if self
             .persistent
             .downloads
@@ -2279,6 +3077,7 @@ impl Worker {
         }
         let saved = SavedDownload {
             installed_model: String::new(),
+            update,
             id,
             source: source.clone(),
             directory,
@@ -2359,6 +3158,13 @@ impl Worker {
         Ok(())
     }
     fn finish_download(&mut self, done: DownloadDone) {
+        if self
+            .pending_key
+            .as_ref()
+            .is_some_and(|key| key.operation == done.id)
+        {
+            self.clear_publisher_key();
+        }
         let paused = self
             .shared
             .inner
@@ -2426,14 +3232,68 @@ impl Worker {
         }
     }
     fn collect_downloads(&mut self) {
-        while let Ok(done) = self.download_done.try_recv() {
-            self.finish_download(done);
+        while let Ok(event) = self.download_done.try_recv() {
+            match event {
+                DownloadEvent::Finished(done) => self.finish_download(done),
+                DownloadEvent::PublisherKey(request) => {
+                    if self.shared.cancelled(request.operation) || self.pending_key.is_some() {
+                        let _ = request
+                            .reply
+                            .try_send(Err("Publisher key review cancelled".into()));
+                        continue;
+                    }
+                    let view = PublisherKeyView {
+                        operation_id: request.operation,
+                        review: TrustView::disclosure(request.decision, &request.review.disclosure),
+                        publisher_name: request.review.disclosure.publisher.clone(),
+                        profile_url: request.review.profile_url.clone(),
+                    };
+                    self.pending_key = Some(request);
+                    self.shared
+                        .update(|state| state.view.publisher_key = Some(view));
+                }
+            }
         }
+    }
+    fn clear_publisher_key(&mut self) {
+        self.pending_key.take();
+        self.shared.update(|state| state.view.publisher_key = None);
+    }
+    fn import_publisher_key(
+        &mut self,
+        decision: u64,
+        fingerprint: &str,
+        namespace: &str,
+    ) -> Result<(), String> {
+        let request = self
+            .pending_key
+            .as_ref()
+            .ok_or("The publisher key review has expired")?;
+        if self.shared.cancelled(request.operation) || request.decision != decision {
+            return Err("The publisher key review has expired".into());
+        }
+        let profile = request
+            .review
+            .import(
+                &TrustAcceptance {
+                    fingerprint: fingerprint.to_owned(),
+                    namespace: namespace.to_owned(),
+                },
+                self.settings.trust_store.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+        self.shared.update(|state| {
+            state.view.publisher_key = None;
+        });
+        let request = self.pending_key.take().unwrap();
+        let _ = request.reply.try_send(Ok(profile));
+        Ok(())
     }
     fn shutdown(&mut self) {
         self.shared.preview.close();
         self.shared.hardware.close();
         self.clear_review();
+        self.clear_publisher_key();
         self.shared.update(|s| {
             for control in s.operations.values() {
                 control.cancel();
@@ -2445,6 +3305,9 @@ impl Worker {
             let _ = worker.join();
         }
         self.collect_downloads();
+        if let Some(scan) = self.update_scan.take() {
+            let _ = scan.worker.join();
+        }
         while !self.shared.preview.is_closed() {
             thread::sleep(Duration::from_millis(5));
         }
@@ -2502,14 +3365,14 @@ impl Worker {
                 source,
                 &TrustOptions {
                     publisher_keys: self.settings.publisher_keys.clone(),
-                    profiles: Vec::new(),
+                    profiles: self.persistent.publisher_profiles.clone(),
                     hub: self.settings.hub.clone(),
                     trust_store: self.settings.trust_store.clone(),
                     ..Default::default()
                 },
                 id.into(),
                 model.name.clone(),
-                &gpus,
+                gpus.iter().find(|gpu| gpu.visible_ordinal == Some(self.settings.runtime.gpu as u32)),
             )
             .map_err(|error| error.to_string())
         })();
@@ -2523,7 +3386,8 @@ impl Worker {
             ..Default::default()
         });
         detail.can_remove_reference = matches!(source, Some(Source::LocalPath(_))) && !active;
-        if active && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
+        if active && self.active.as_ref().is_some_and(|session| session.runtime.gpu == self.settings.runtime.gpu)
+            && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
         {
             detail.compatibility = Compatibility::Compatible;
             detail.compatibility_reason = "This core is serving in this process.".into();
@@ -2547,6 +3411,26 @@ impl Worker {
             );
         };
         Ok(path.clone())
+    }
+    fn delete_model(&mut self, id: &str, directory: &Path, clear_default: bool) -> Result<(), String> {
+        if directory != self.settings.model_directory {
+            return Err("The library directory changed. Select the core again.".into());
+        }
+        let Some(Source::LocalModel { model, version: Some(version) }) = self.sources.get(id) else {
+            return Err("Select a managed core version from the library".into());
+        };
+        let store = ModelStore::open(self.settings.model_directory.clone())
+            .map_err(|error| error.to_string())?;
+        let removal = store.remove(model, version, clear_default).map_err(|error| error.to_string());
+        if removal.is_ok() {
+            self.shared.update(|state| {
+                if state.view.model_detail.as_ref().is_some_and(|detail| detail.id == id) {
+                    state.view.model_detail = None;
+                }
+            });
+        }
+        let refreshed = self.refresh();
+        removal.and(refreshed)
     }
     fn remove_reference(&mut self, id: &str) -> Result<(), String> {
         let path = self.external_reference(id)?;
@@ -2583,6 +3467,39 @@ impl Worker {
     }
 }
 
+fn desktop_capability_selection(
+    gpu: i32,
+    options: flare_helios::runtime_core::LoadOptions,
+) -> flare_helios::runtime_core::CapabilitySelection {
+    desktop_capability_selection_with(
+        gpu,
+        options,
+        crate::hardware::desktop_cuda_ordinal,
+        flare_helios::runtime_core::NativeResources::visible_device_capabilities,
+        flare_helios::runtime_core::host_ram_bytes,
+    )
+}
+
+fn desktop_capability_selection_with(
+    gpu: i32,
+    options: flare_helios::runtime_core::LoadOptions,
+    resolve_ordinal: impl FnOnce(i32) -> std::result::Result<i32, Box<dyn std::error::Error>>,
+    probe_devices: impl FnOnce(
+        &[i32],
+    ) -> flare_helios::Result<Vec<flare_helios::runtime_core::DeviceCapability>>,
+    probe_host_ram: impl FnOnce() -> Option<flare_helios::runtime_core::MemorySnapshot>,
+) -> flare_helios::runtime_core::CapabilitySelection {
+    let devices = resolve_ordinal(gpu)
+        .ok()
+        .and_then(|ordinal| probe_devices(&[ordinal]).ok())
+        .unwrap_or_default();
+    flare_helios::runtime_core::CapabilitySelection {
+        devices,
+        host_ram: probe_host_ram(),
+        options,
+    }
+}
+
 #[cfg(test)]
 mod runtime_settings_tests {
     use super::*;
@@ -2599,7 +3516,11 @@ mod runtime_settings_tests {
         std::fs::write(config.with_file_name("desktop-state.json"),r#"{"unrelated_state":{"keep":7}}"#).unwrap();
         let app=Controller::new(Some(config.clone())).unwrap();
         let mut desired=app.snapshot().runtime_settings;
+        assert_eq!(desired.gpu, 0);
+        desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
+        assert_eq!(desired.kv_cache_limit, "context");
+        desired.kv_cache_limit = "memory".into();
         desired.host="0.0.0.0".into();desired.port=9001;desired.memory_limit="0.8".into();
         let operation=app.submit(Command::SetRuntimeSettings(desired.clone())).unwrap();
         let saved=wait_settings(&app,operation);
@@ -2623,6 +3544,12 @@ mod runtime_settings_tests {
         assert_eq!(ready.state,SessionState::Ready);
         assert_eq!(ready.error,"Keep runtime error");
         assert_eq!(ready.runtime_settings,desired);
+        let mut invalid = desired.clone();
+        invalid.gpu = -1;
+        let operation = app.submit(Command::SetRuntimeSettings(invalid)).unwrap();
+        let rejected = wait_settings(&app, operation);
+        assert!(!rejected.settings_error.is_empty());
+        assert_eq!(rejected.runtime_settings, desired);
         close(&app);drop(app);
         let restored=Controller::new(Some(config)).unwrap();
         assert_eq!(restored.snapshot().runtime_settings,desired);assert!(restored.snapshot().has_api_key);
@@ -2660,6 +3587,7 @@ mod download_root_tests {
         let id = "local:model-key@same-version";
         let saved = SavedDownload {
             installed_model: id.into(),
+            update: None,
             id: 7,
             source: "publisher/model".into(),
             directory: root_a.clone(),
@@ -2701,6 +3629,111 @@ mod download_root_workflow_tests {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    #[test]
+    fn deleting_a_previous_version_preserves_shared_data_and_the_selected_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _, publisher, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let directory = temp.path().join("library");
+        let root = Root::open(&directory).unwrap();
+        let metadata = reader::Metadata::open(&core).unwrap();
+        let selections = crate::cache_support::select_deployments(
+            &metadata, std::slice::from_ref(&publisher), &[1],
+        ).unwrap();
+        let source = || CoreSource::open(&core, std::slice::from_ref(&publisher), selections[0])
+            .unwrap().union(std::slice::from_ref(&publisher), &selections).unwrap();
+        let model = flare_helios::core::cache::model_key("owner/offline").unwrap();
+        let older_version = "gb10-tp1-202611282212-2";
+        let newer_version = "gb10-tp1-202611282212-10";
+        let older = root.install_core_staged(source(), &model, older_version).unwrap();
+        let newer = root.install_core(source(), &model, newer_version).unwrap();
+        let older_id = format!("local:{model}@{older_version}");
+        let newer_id = format!("local:{model}@{newer_version}");
+        let blobs: Vec<_> = std::fs::read_dir(directory.join("blobs")).unwrap()
+            .map(|entry| entry.unwrap().path()).filter(|path| path.is_file()).collect();
+        assert!(!blobs.is_empty());
+        let config = temp.path().join("config.toml");
+        std::fs::write(&config, format!(
+            "[paths]\ncore_cache='{}'\n", directory.display().to_string().replace('\\', "/"),
+        )).unwrap();
+        let app = Controller::new(Some(config)).unwrap();
+        let initial = wait(&app, |view| view.models.iter().any(|item| item.id == older_id));
+        let old_view = initial.models.iter().find(|item| item.id == older_id).unwrap();
+        let new_view = initial.models.iter().find(|item| item.id == newer_id).unwrap();
+        assert_ne!(old_view.flags & MODEL_PREVIOUS, 0);
+        assert_eq!(new_view.flags & (MODEL_PREVIOUS | MODEL_SELECTED), MODEL_SELECTED);
+        let selected_directory = PathBuf::from(initial.model_directory);
+        app.submit(Command::DeleteModel {
+            id: older_id.clone(), directory: temp.path().join("another-library"), clear_default: false,
+        }).unwrap();
+        wait(&app, |view| view.error.contains("library directory changed"));
+        app.submit(Command::DeleteModel {
+            id: older_id.clone(), directory: selected_directory.clone(), clear_default: false,
+        }).unwrap();
+        wait(&app, |view| view.error.contains("leased"));
+        assert!(older.directory().is_dir());
+        drop(older);
+
+        app.submit(Command::DeleteModel {
+            id: older_id.clone(), directory: selected_directory, clear_default: false,
+        }).unwrap();
+        let after = wait(&app, |view| !view.models.iter().any(|item| item.id == older_id));
+        assert!(after.error.is_empty());
+        assert!(after.models.iter().any(|item| item.id == newer_id));
+        assert!(root.entry(&model, older_version).is_err());
+        assert_eq!(root.ref_entry(&model).unwrap().as_deref(), Some(newer_version));
+        root.collect().unwrap();
+        assert!(blobs.iter().all(|path| path.is_file()));
+        root.check_ready_installed(&newer, &source()).unwrap();
+        app.close();
+    }
+
+    #[test]
+    fn installed_hub_revision_clears_the_update_offer_on_retained_cores() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _, publisher, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let path = temp.path().join("library");
+        let root = Root::open(&path).unwrap();
+        let store = ModelStore::open(path).unwrap();
+        let model = "owner_2Foffline";
+        let repository = "publisher/prepared";
+        let metadata = reader::Metadata::open(&core).unwrap();
+        let envelope = *flare_helios::core::PayloadId::of(&metadata.envelope).as_bytes();
+        let selections = crate::cache_support::select_deployments(
+            &metadata, std::slice::from_ref(&publisher), &[1],
+        ).unwrap();
+        let install = |version: &str, revision: &str, commit: &str, filename: &str| {
+            let source = CoreSource::open(&core, std::slice::from_ref(&publisher), selections[0])
+                .unwrap().union(std::slice::from_ref(&publisher), &selections).unwrap();
+            let entry = root.install_core_staged(source, model, version).unwrap();
+            let selector = serde_json::json!(["huggingface", repository, revision, filename, [1]]);
+            root.publish_entry_source(&selector.to_string(), commit, &entry, envelope).unwrap();
+            let inventory = store.inventory().unwrap();
+            let row = inventory.iter().find(|row| row.version == version).unwrap();
+            assert!(row.error.is_none());
+            InstalledHubCore::new(row, store.hub_origin(&entry).unwrap().unwrap())
+        };
+        let old_commit = "a".repeat(40);
+        let new_commit = "b".repeat(40);
+        let older = install("older", "gb10", &old_commit, "model.safetensors");
+        let head: HubRevision = serde_json::from_value(serde_json::json!({
+            "sha": new_commit,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        })).unwrap();
+        let offered = update_notice(&older, &head, [&older].into_iter()).unwrap();
+        assert_eq!(offered.commit, new_commit);
+
+        let other_file = install("other-file", &new_commit, &new_commit, "other.safetensors");
+        assert!(update_notice(&older, &head, [&older, &other_file].into_iter()).is_some());
+        let newest = install("newest", &new_commit, &new_commit, "model.safetensors");
+        assert_eq!(newest.ready_sizes, [1]);
+        assert!(update_notice(&older, &head, [&older, &newest].into_iter()).is_none());
+
+        let mut incomplete = newest;
+        incomplete.ready_sizes.clear();
+        assert!(update_notice(&older, &head, [&older, &incomplete].into_iter()).is_some());
+    }
+
     #[test]
     fn library_switch_hides_a_completed_choice_on_id_collision_and_restores_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -2740,6 +3773,7 @@ mod download_root_workflow_tests {
         Persistent {
             downloads: vec![SavedDownload {
                 installed_model: selected.clone(),
+                update: None,
                 id: 17,
                 source: "publisher/model".into(),
                 directory: root_a.clone(),
@@ -2800,5 +3834,60 @@ mod download_root_workflow_tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn desktop_capability_selection_uses_configured_gpu_ordinal_and_real_host_ram() {
+        use flare_helios::runtime_core::{DeviceCapability, LoadOptions, MemorySnapshot};
+
+        let target = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 31 << 30,
+                total: 32 << 30,
+            },
+            multi_processor_count: Some(170),
+        };
+        let mut probed = Vec::new();
+        let selection = desktop_capability_selection_with(
+            1,
+            LoadOptions::default(),
+            |gpu| {
+                assert_eq!(gpu, 1);
+                Ok(2)
+            },
+            |ordinals| {
+                probed.extend_from_slice(ordinals);
+                Ok(vec![target])
+            },
+            flare_helios::runtime_core::host_ram_bytes,
+        );
+        assert_eq!(probed, vec![2]);
+        assert_eq!(selection.devices, vec![target]);
+        let ram = selection
+            .host_ram
+            .expect("host_ram_bytes must report host memory");
+        assert!(ram.total > 0 && ram.free <= ram.total, "{ram:?}");
+
+        // Unavailable GPU selection must leave devices empty rather than falling back to GPU 0.
+        let mut fallback_called = false;
+        let expected_ram = MemorySnapshot {
+            free: 64 << 30,
+            total: 128 << 30,
+        };
+        let unavailable = desktop_capability_selection_with(
+            5,
+            LoadOptions::default(),
+            |_| Err("Serving GPU 5 is unavailable".into()),
+            |_| {
+                fallback_called = true;
+                Ok(vec![target])
+            },
+            || Some(expected_ram),
+        );
+        assert!(!fallback_called);
+        assert!(unavailable.devices.is_empty());
+        assert_eq!(unavailable.host_ram, Some(expected_ram));
     }
 }

@@ -28,6 +28,59 @@ def _execution(*, model_class=PreparedExecution, **changes):
     return model_class(**(arguments | changes))
 
 
+def test_model_closes_private_graphs_before_kernel_plans_and_storage(monkeypatch):
+    import torch
+    from ignition.preparation.model import PreparedModel
+
+    order = []
+    graph = SimpleNamespace(reset=lambda: order.append("serving graph"))
+    observer = SimpleNamespace(close=lambda: order.append("private graph"))
+    session = SimpleNamespace(close=lambda: order.append("kernel plans"))
+    storage = SimpleNamespace(close=lambda: order.append("storage"))
+    model = _execution(model_class=PreparedModel,
+        graphs={"decode": graph, "prefill": graph}, server_config={}, memory_report={},
+        session=session, graph_resources=(observer,), close_resources=(storage,))
+    model.runtime = SimpleNamespace(close=lambda: order.append("native drain"), drained=True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: order.append("synchronize"))
+
+    model.close()
+
+    assert order == ["native drain", "synchronize", "serving graph", "serving graph",
+                     "private graph", "kernel plans", "storage"]
+    assert model.closed and not model._graph_resources and not model._close_resources
+    model.close()
+    assert order.count("private graph") == 1
+
+
+@pytest.mark.parametrize("failure", ("native drain", "synchronize", "private graph"))
+def test_model_retains_graph_owners_when_shutdown_fails(monkeypatch, failure):
+    import torch
+    from ignition.preparation.model import PreparedModel
+
+    order = []
+    def step(name):
+        order.append(name)
+        if name == failure:
+            raise RuntimeError(name)
+    graph = SimpleNamespace(reset=lambda: step("serving graph"))
+    observer = SimpleNamespace(close=lambda: step("private graph"))
+    session = SimpleNamespace(close=lambda: step("kernel plans"))
+    storage = SimpleNamespace(close=lambda: step("storage"))
+    model = _execution(model_class=PreparedModel,
+        graphs={"decode": graph, "prefill": graph}, server_config={}, memory_report={},
+        session=session, graph_resources=(observer,), close_resources=(storage,), resources=(observer,))
+    model.runtime = SimpleNamespace(close=lambda: step("native drain"), drained=failure != "native drain")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: step("synchronize"))
+
+    with pytest.raises(RuntimeError, match=failure):
+        model.close()
+
+    assert not model.closed
+    assert model._graph_resources == (observer,) and model._close_resources == (storage,)
+    assert model.resources == (observer,)
+    assert "kernel plans" not in order and "storage" not in order
+
+
 def test_manifest_offsets_are_stable_across_graphs(monkeypatch):
     execution = _execution(estimated_durations_ns={"decode": 123_000, "prefill": 456_000})
     spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
@@ -191,7 +244,7 @@ def test_diagnostic_manifest_selects_fixed_width_without_discarding_export_graph
     lambda: GraphSignature("decode", 1, 1, ("token_ids", "token_ids")),
     lambda: GraphSignature("decode", 1, 1, ("completion_records",)),
     lambda: GraphSignature("decode", 1, 1, sampling_mode="automatic"),
-    lambda: GraphSignature("speculative", 3, 4),
+    lambda: GraphSignature("speculative", 65, 4),
     lambda: GraphSignature("speculative", 1, 1 << 31),
 ])
 def test_invalid_execution_signature_fails_before_cuda(signature):
@@ -216,10 +269,14 @@ def test_invalid_graph_durations_fail_before_cuda(durations):
         _execution(estimated_durations_ns=durations)
 
 
-@pytest.mark.parametrize("prefill,width,enabled", [(64, 1, False), (64, 1, True), (512, 8, True)])
-def test_mixed_manifest_preserves_both_capacities_and_decode_mode(monkeypatch, prefill, width, enabled):
+@pytest.mark.parametrize("prefill,width,enabled,depth", [
+    (64, 1, False, None),
+    (64, 1, True, None),
+    (512, 8, True, 15),
+])
+def test_mixed_manifest_preserves_speculative_depth_and_ordinary_mode(monkeypatch, prefill, width, enabled, depth):
     signature = GraphSignature("mixed", 4, width, ("prefill_row",),
-                               speculation_enabled=enabled, prefill_capacity=prefill)
+                               speculation_enabled=enabled, prefill_capacity=prefill, draft_tokens=depth)
     execution = _execution()
     buffers = dict(execution.buffers)
     buffers["completion_records"] = _tensor("int64", (2, 4, 32))
@@ -235,7 +292,44 @@ def test_mixed_manifest_preserves_both_capacities_and_decode_mode(monkeypatch, p
     decoded = ExecutionGraph.FromString(encoded.SerializeToString())
     assert (decoded.batch_capacity, decoded.token_capacity, decoded.prefill_capacity) == (4, width, prefill)
     assert decoded.speculation_enabled == enabled
+    if enabled:
+        expected_depth = width - 1 if depth is None else depth
+        assert decoded.HasField("draft_tokens") and decoded.draft_tokens == expected_depth
+        assert decoded.HasField("verify_tokens") and decoded.verify_tokens == width
+        assert decoded.draft_source == 1
+    else:
+        assert not decoded.HasField("draft_tokens") and not decoded.HasField("verify_tokens")
+        assert decoded.draft_source == 0
+    assert decoded.packed_token_capacity == 0
     assert "prefill_row" in [b.buffer_name for b in decoded.input_bindings]
+
+
+def test_speculative_mixed_diagnostic_manifest_selects_enabled_variant(monkeypatch):
+    signatures = {
+        "mixed-ordinary": GraphSignature("mixed", 4, 1, ("prefill_row",),
+            speculation_enabled=False, prefill_capacity=64),
+        "mixed-speculative": GraphSignature("mixed", 4, 4, ("prefill_row",),
+            speculation_enabled=True, prefill_capacity=64),
+    }
+    buffers = dict(_execution().buffers)
+    buffers["prefill_row"] = _tensor("int32", (1,))
+    execution = _execution(graphs=dict.fromkeys(signatures, object()), signatures=signatures, buffers=buffers)
+    spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1), (24576, 4)]
+    monkeypatch.setattr(execution, "_validate_resources", lambda: (9, [11, 12], spans))
+
+    assert [graph["name"] for graph in execution.manifest()["graphs"]] == ["mixed-speculative"]
+    assert {graph["name"] for graph in execution.manifest(all_variants=True)["graphs"]} == set(signatures)
+
+
+def test_mixed_draft_depth_requires_speculation_and_matches_width_one():
+    ordinary = dict(kind="mixed", batch_capacity=4, token_capacity=1, inputs=("prefill_row",),
+                    speculation_enabled=False, prefill_capacity=64)
+    with pytest.raises(ValueError, match="speculation-enabled graph"):
+        GraphSignature(**(ordinary | {"draft_tokens": 0}))
+    speculative = ordinary | {"speculation_enabled": True}
+    assert GraphSignature(**speculative).draft_tokens == 0
+    with pytest.raises(ValueError, match="width-one graphs require zero"):
+        GraphSignature(**(speculative | {"draft_tokens": 1}))
 
 
 def test_verification_protobuf_preserves_physical_rows_and_legacy_width_bounds():
@@ -249,7 +343,7 @@ def test_verification_protobuf_preserves_physical_rows_and_legacy_width_bounds()
 
 
 @pytest.mark.parametrize("changes", [
-    {"batch_capacity": 1}, {"batch_capacity": 3}, {"prefill_capacity": 0},
+    {"batch_capacity": 1}, {"batch_capacity": 65}, {"prefill_capacity": 0},
     {"prefill_capacity": 65}, {"prefill_capacity": 1 << 31}, {"prefill_capacity": True}, {"token_capacity": 1 << 31},
     {"speculation_enabled": None}, {"speculation_enabled": False, "token_capacity": 2},
     {"inputs": ()}, {"kind": "prefill"},
@@ -275,3 +369,147 @@ def test_native_round_metadata_retains_full_proposal_depth(width, depth):
     assert (graph.token_capacity, graph.draft_tokens, graph.confidence_width) == (width, depth, depth)
     with pytest.raises(ValueError, match="draft depth"):
         GraphSignature("speculative", 4, width, draft_tokens=(1 << 31) - 1)
+
+
+def test_async_transfer_channel_rejects_external_extents_alignment_above_container_alignment():
+    from ignition.preparation.execution import AsyncTransferChannel
+
+    # 4 KiB matches core container alignment.
+    channel = AsyncTransferChannel(
+        name="experts",
+        device_pool="dev_pool",
+        control_buffer="ctrl",
+        alignment=4096,
+        extent_directory="/tmp/ext.dir",
+        extent_segments=("/tmp/ext.seg",),
+    )
+    assert channel.alignment == 4096
+
+    # Alignment > 4 KiB is allowed when no external_extents files are attached.
+    no_extents = AsyncTransferChannel(
+        name="experts",
+        device_pool="dev_pool",
+        control_buffer="ctrl",
+        alignment=8192,
+    )
+    assert no_extents.alignment == 8192
+
+    # Alignment > 4 KiB with external_extents exceeds core container alignment.
+    with pytest.raises(ValueError, match="exceeds core container alignment 4096"):
+        AsyncTransferChannel(
+            name="experts",
+            device_pool="dev_pool",
+            control_buffer="ctrl",
+            alignment=8192,
+            extent_directory="/tmp/ext.dir",
+            extent_segments=("/tmp/ext.seg",),
+        )
+
+
+def test_strided_initializer_spec_validates_geometry_and_serializes():
+    from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
+
+    f0 = StridedFieldSpec(address=0x10000, destination_stride=128, source_offset=0, nbytes=128)
+    f1 = StridedFieldSpec(address=0x20000, destination_stride=64, source_offset=128, nbytes=64)
+    spec = StridedInitializerSpec(
+        source_path="/tmp/seg_000.bin",
+        record_stride=256,
+        record_count=4,
+        fields=(f0, f1),
+        source_offset=4096,
+        payload_name="extents-tiered_moe-seg-0",
+    )
+    assert spec.to_native_dict() == {
+        "source_path": "/tmp/seg_000.bin",
+        "source_offset": 4096,
+        "record_stride": 256,
+        "record_count": 4,
+        "fields": [
+            {"address": 0x10000, "destination_stride": 128, "source_offset": 0, "nbytes": 128},
+            {"address": 0x20000, "destination_stride": 64, "source_offset": 128, "nbytes": 64},
+        ],
+        "payload_name": "extents-tiered_moe-seg-0",
+    }
+
+    with pytest.raises(ValueError, match="destination_stride"):
+        StridedFieldSpec(address=0x10000, destination_stride=64, source_offset=0, nbytes=128)
+    with pytest.raises(ValueError, match="exceeds record_stride"):
+        StridedInitializerSpec(
+            source_path="/tmp/seg_000.bin",
+            record_stride=160,
+            record_count=4,
+            fields=(f0, f1),
+        )
+    with pytest.raises(ValueError, match="record_count"):
+        StridedInitializerSpec(source_path="/tmp/seg_000.bin", record_stride=256, record_count=0, fields=(f0,))
+
+    execution = _execution(strided_initializers=(spec,), deployment_id="gb202-tp1-fixed")
+    assert execution.strided_initializers == (spec,)
+    assert execution.deployment_id == "gb202-tp1-fixed"
+
+
+def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypatch):
+    for kind in ("prefill", "terminal_prefill"):
+        sig = GraphSignature(kind, 4, 128, ("tokens",), packed_token_capacity=512)
+        assert (sig.batch_capacity, sig.token_capacity, sig.packed_token_capacity) == (4, 128, 512)
+        partial = GraphSignature(kind, 8, 256, ("tokens",), packed_token_capacity=1024)
+        assert partial.packed_token_capacity == 1024
+        execution = _execution(graphs={f"{kind}_b4": object()}, signatures={f"{kind}_b4": sig})
+        spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
+        monkeypatch.setattr(execution, "_validate_resources", lambda: (9, [11], spans))
+        graph = execution.manifest()["graphs"][0]
+        assert (graph["batch_capacity"], graph["token_capacity"], graph["packed_token_capacity"]) == (4, 128, 512)
+
+    for bad in (
+        dict(kind="prefill", batch_capacity=1, token_capacity=128, packed_token_capacity=128),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=0),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=96),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=256, packed_token_capacity=128),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=64, packed_token_capacity=320),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             draft_tokens=1),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_feature_slot")),
+        dict(kind="prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_token_indices")),
+        dict(kind="scored_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("prompt_target_tokens",)),
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            GraphSignature(**bad)
+
+
+def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
+    from ignition.preparation.model import PreparedModel
+
+    sig = GraphSignature("terminal_prefill", 4, 256, ("tokens",), packed_token_capacity=1024)
+    ok = _execution(
+        model_class=PreparedModel,
+        graphs={"tp_b4": object()},
+        signatures={"tp_b4": sig},
+        max_active=4,
+        server_config={"prefill_chunk_size": 1024},
+        memory_report={},
+        session=None,
+    )
+    assert ok.server_config["prefill_chunk_size"] == 1024
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={"prefill_chunk_size": 512},
+            memory_report={},
+            session=None,
+        )
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={},
+            memory_report={},
+            session=None,
+        )

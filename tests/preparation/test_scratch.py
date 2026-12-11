@@ -101,53 +101,6 @@ def test_named_operands_share_capacity_across_shapes_without_overlapping_within_
         bind_scratch(dict(scores=((1,), torch.int32)), device="cpu", workspace=workspace)
 
 
-def test_graph_cursor_reuses_space_skipped_by_larger_buffers_without_moving_live_views():
-    pool = GraphBufferPool("cpu", chunk_bytes=512)
-    first = pool.cursor()
-    small = first.zeros((129,), torch.uint8)
-    large = first.zeros((768,), torch.uint8)
-    tail = first.zeros((256,), torch.uint8)
-    assert pool.nbytes == 1280
-    assert tail.data_ptr() == small.data_ptr() + 256
-    for value, tensor in enumerate((small, large, tail), 1):
-        tensor.fill_(value)
-    for value, tensor in enumerate((small, large, tail), 1):
-        assert torch.all(tensor == value)
-    pointers = tuple(t.data_ptr() for t in (small, large, tail))
-    second = pool.cursor()
-    wide = second.zeros((768,), torch.uint8)
-    narrow = second.zeros((512,), torch.uint8)
-    assert pool.nbytes == 1280
-    assert wide.data_ptr() == large.data_ptr() and narrow.data_ptr() == small.data_ptr()
-    assert tuple(t.data_ptr() for t in (small, large, tail)) == pointers
-    wide.fill_(17)
-    narrow.fill_(23)
-    assert torch.all(large == 17) and torch.all(small == 23) and torch.all(tail == 23)
-
-
-def test_sequential_stage_cursors_preserve_live_values_and_concurrent_branches():
-    pool = GraphBufferPool("cpu", chunk_bytes=1024)
-    graph = pool.cursor()
-    live = graph.full(256, 7, torch.uint8)
-    attention, experts = graph.fork(), graph.fork()
-    attended = attention.zeros(512, torch.uint8)
-    shared = experts.zeros(256, torch.uint8)
-    routed = experts.zeros(512, torch.uint8)
-    assert attended.data_ptr() == shared.data_ptr()
-    assert routed.data_ptr() == shared.data_ptr() + 256
-    graph.join(attention, experts)
-    retained = graph.full(256, 11, torch.uint8)
-    attended.fill_(13)
-    assert torch.all(live == 7) and torch.all(retained == 11)
-    shared.fill_(17)
-    routed.fill_(19)
-    assert torch.all(shared == 17) and torch.all(routed == 19)
-    assert torch.all(live == 7) and torch.all(retained == 11)
-    assert pool.nbytes == 2048
-    with pytest.raises(ValueError, match="share a pool"):
-        graph.join(GraphBufferPool("cpu").cursor())
-
-
 def test_rank_scratch_finalization_preserves_shared_offsets(monkeypatch):
     import torch.distributed as dist
 
@@ -166,32 +119,6 @@ def test_rank_scratch_finalization_preserves_shared_offsets(monkeypatch):
     assert owner.side.storage_offset() == 512
     assert owner.main.untyped_storage()._cdata == owner.side.untyped_storage()._cdata == arena.tensor.untyped_storage()._cdata
     assert arena.nbytes == 1024
-
-
-def test_trial_binding_replaces_parallel_plans_and_retains_finalizers():
-    arena = ScratchArena("cpu")
-    class Plan:
-        def __init__(self, size):
-            self.size = size
-
-        def memory_requirements(self):
-            return SimpleNamespace(scratch_nbytes=self.size)
-
-    original, replacement, side = Plan(128), Plan(384), Plan(256)
-    arena.register_parallel(original, side)
-    arena.reserve(1024)
-    bound = []
-    arena.register_finalizer(lambda: bound.append(arena.views(((64,), torch.uint8))[0]))
-    arena.finalize(retain=True)
-    assert len(bound) == 1 and bound[0].data_ptr() == arena.tensor.data_ptr()
-    arena.replace_parallel_plans({original: replacement})
-    assert arena.parallel_nbytes(lambda plan: plan.memory_requirements().scratch_nbytes) == 768
-    arena.finalize()
-    assert len(bound) == 2 and bound[1].data_ptr() == bound[0].data_ptr()
-    assert arena._finalizers == []
-    arena.freeze()
-    with pytest.raises(RuntimeError, match="frozen"):
-        arena.replace_parallel_plans({replacement: original})
 
 
 def test_arena_owns_one_aligned_highwater_storage_across_operator_specs():
@@ -219,6 +146,106 @@ def test_arena_owns_one_aligned_highwater_storage_across_operator_specs():
         assert view.shape == (requirement,)
         assert scratch_tensor(view, (spec(requirement),), owner="test").data_ptr() == second.data_ptr()
     assert arena.nbytes == 512
+
+
+def test_preparation_release_drops_backing_after_binding_finalization():
+    arena = ScratchArena("cpu")
+    arena.reserve(1024)
+    backing = weakref.ref(arena.tensor)
+    bound_sizes = []
+    arena.register_finalizer(lambda: bound_sizes.append(arena.nbytes))
+    arena.freeze()
+    arena.finalize()
+    assert bound_sizes == [1024]
+    arena.release_preparation()
+    assert backing() is None
+    assert arena.nbytes == 0 and arena.device == torch.device("cpu")
+    empty = arena.tensor
+    arena.release_preparation()
+    assert arena.tensor is empty
+
+
+def test_preparation_release_rejects_unfinished_binding_without_dropping_storage():
+    arena = ScratchArena("cpu")
+    backing = arena.reserve(256)
+    with pytest.raises(RuntimeError, match="completed binding finalization"):
+        arena.release_preparation()
+    arena.register_finalizer(lambda: None)
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="completed binding finalization"):
+        arena.release_preparation()
+    assert arena.tensor is backing and arena.nbytes == 256
+    arena.finalize()
+    arena.release_preparation()
+    assert arena.nbytes == 0
+
+
+def test_declaration_owners_release_after_all_bindings_with_backing_alive():
+    arena = ScratchArena("cpu")
+    arena.reserve(512)
+    events = []
+    arena.register_finalizer(lambda: events.append(("binding", arena.nbytes)))
+    arena.register_preparation_release(lambda: events.append(("owner", arena.nbytes)))
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="completed binding finalization"):
+        arena.release_preparation()
+    assert events == []
+    arena.finalize()
+    arena.release_preparation()
+    arena.release_preparation()
+    assert events == [("binding", 512), ("owner", 512)]
+    assert arena.nbytes == 0
+
+
+def test_failed_declaration_release_preserves_backing_and_can_retry():
+    arena = ScratchArena("cpu")
+    backing = arena.reserve(256)
+    attempts = []
+
+    def release():
+        attempts.append(arena.nbytes)
+        if len(attempts) == 1:
+            raise RuntimeError("declaration owner is still in use")
+
+    arena.register_preparation_release(release)
+    arena.freeze()
+    arena.finalize()
+    with pytest.raises(RuntimeError, match="owner is still in use"):
+        arena.release_preparation()
+    assert arena.tensor is backing
+    arena.release_preparation()
+    assert attempts == [256, 256]
+    assert arena.nbytes == 0
+
+
+def test_preparation_release_registration_rejects_invalid_and_retired_owners():
+    arena = ScratchArena("cpu")
+    with pytest.raises(TypeError, match="must be callable"):
+        arena.register_preparation_release(None)
+    arena.freeze()
+    arena.finalize()
+    arena.release_preparation()
+    with pytest.raises(RuntimeError, match="storage has been released"):
+        arena.register_preparation_release(lambda: None)
+
+
+@pytest.mark.parametrize("operation", [
+    lambda arena: arena.reserve(0),
+    lambda arena: arena.reserve(256),
+    lambda arena: arena.views(((0,), torch.uint8)),
+    lambda arena: arena.trim(0),
+    lambda arena: arena.finalize(),
+    lambda arena: arena.auxiliary_stream,
+])
+def test_released_arena_rejects_storage_and_binding_reuse(operation):
+    arena = ScratchArena("cpu")
+    arena.reserve(256)
+    arena.freeze()
+    arena.finalize()
+    arena.release_preparation()
+    with pytest.raises(RuntimeError, match="storage has been released"):
+        operation(arena)
+    assert arena.nbytes == 0
 
 
 def test_serial_arena_admits_no_auxiliary_stream_or_concurrent_plans():
@@ -516,3 +543,178 @@ def test_priming_owners_retain_arena_instead_of_transient_views():
     assert prime_owners(scratch, scratch, binding) == (scratch, binding)
     assert prime_owners(None, scratch, binding) == (scratch, binding)
     assert prime_owners(None) == ()
+
+
+def test_arena_reserve_sms_floor_and_bidirectional_parallel_enforcement():
+    arena = ScratchArena("cpu", min_reserve_sms=2)
+    assert arena.reserve_sms_floor == 2
+    assert arena.resolve_reserve_sms(0) == 2
+    assert arena.resolve_reserve_sms(6) == 6
+
+    plan_a, plan_b, plan_c = SimpleNamespace(name="a"), SimpleNamespace(name="b"), SimpleNamespace(name="c")
+    # Parallel overlap before cooperative registration raises the floor and rejects undersized plans.
+    arena.register_parallel(plan_a, plan_b, reserve_sms=4)
+    assert arena.reserve_sms_floor == 4
+    assert arena.resolve_reserve_sms(0) == 4
+    with pytest.raises(ValueError, match="requires reserve_sms >= 4"):
+        arena.register_cooperative_plan(plan_a, reserve_sms=2)
+    arena.register_cooperative_plan(plan_a, reserve_sms=4)
+
+    # Multiple cooperative ops sharing a plan keep the weakest-link headroom.
+    plan_d = SimpleNamespace(name="d")
+    arena.register_cooperative_plan(plan_d, reserve_sms=8)
+    arena.register_cooperative_plan(plan_d, reserve_sms=4)
+    with pytest.raises(ValueError, match="requires at least 6 reserved SMs"):
+        arena.register_parallel(plan_d, plan_b, reserve_sms=6)
+
+    # Cooperative registration before parallel overlap fails closed when a later overlap needs more SMs.
+    arena.register_cooperative_plan(plan_c, reserve_sms=4)
+    arena.register_parallel(plan_c, plan_b, reserve_sms=0)
+    arena.register_parallel(plan_c, plan_b, reserve_sms=4)
+    with pytest.raises(ValueError, match="requires at least 8 reserved SMs"):
+        arena.register_parallel(plan_c, plan_b, reserve_sms=8)
+
+    # Raising the arena-wide floor also rejects existing undersized cooperative plans.
+    with pytest.raises(ValueError, match="below required floor 6"):
+        arena.require_reserve_sms(6)
+    arena.require_reserve_sms(4)
+    assert arena.reserve_sms_floor == 4
+
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.require_reserve_sms(4)
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=4)
+    arena.finalize()
+    arena.release_preparation()
+    assert not arena._cooperative_plans and not arena._parallel_reserve_sms
+    assert arena.reserve_sms_floor == 0
+
+
+def test_arena_reserve_sms_validation_and_serial_mode():
+    serial = ScratchArena("cpu", overlap=False, min_reserve_sms=4)
+    assert serial.reserve_sms_floor == 0
+    assert serial.resolve_reserve_sms(0) == 0
+    assert serial.resolve_reserve_sms(3) == 3
+    serial.register_cooperative_plan(SimpleNamespace(), reserve_sms=0)
+    with pytest.raises(RuntimeError, match="stream overlap is disabled"):
+        serial.require_reserve_sms(2)
+
+    arena = ScratchArena("cpu")
+    for bad in (-1, True, False, 1.5, "4"):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            ScratchArena("cpu", min_reserve_sms=bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.require_reserve_sms(bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.resolve_reserve_sms(bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.register_parallel(SimpleNamespace(), SimpleNamespace(), reserve_sms=bad)
+
+
+def test_reserve_scratch_handles_undeclared_parallel_plan():
+    from b12x.preparation.types import MemoryRequirements
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    arena = ScratchArena("cpu")
+    contract = SimpleNamespace(
+        component_id="demo.tuned",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
+        candidate_contract_version=1,
+        source_fingerprint="fp",
+        encode_query=lambda query: {"q": query},
+    )
+    tuned_plan = SimpleNamespace(
+        contract=contract,
+        query="q",
+        invocation=(),
+        override=None,
+        _device="cpu",
+        memory_requirements=lambda: MemoryRequirements(scratch=(spec(512),)),
+    )
+    undeclared_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=256),
+    )
+    arena.register_parallel(undeclared_plan, tuned_plan)
+    req = SimpleNamespace(plan=tuned_plan, dependencies=())
+
+    session = RecordedPreparationSession.__new__(RecordedPreparationSession)
+    session._scratch_arena = arena
+    session.autotune = False
+    session.candidate_memory_envelope = lambda group: MemoryRequirements(scratch=(spec(512),))
+
+    report = session._reserve_scratch((req,))
+    assert report["parallel_candidate_scratch_bytes"] == 768
+    assert report["candidate_reserved_bytes"] == 768
+
+
+def test_reserve_scratch_retry_keeps_undeclared_parallel_plan(monkeypatch):
+    from b12x.preparation.types import MemoryRequirements
+    from ignition.preparation import tuning as tuning_mod
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    arena = ScratchArena("cpu")
+    contract = SimpleNamespace(
+        component_id="demo.tuned",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
+        candidate_contract_version=1,
+        source_fingerprint="fp",
+        encode_query=lambda query: {"q": query},
+    )
+    tuned_plan = SimpleNamespace(
+        contract=contract,
+        query="q",
+        invocation=(),
+        override=None,
+        _device="cpu",
+        memory_requirements=lambda: MemoryRequirements(scratch=(spec(512),)),
+    )
+    undeclared_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=256),
+    )
+    arena.register_parallel(undeclared_plan, tuned_plan)
+    req = SimpleNamespace(plan=tuned_plan, dependencies=())
+
+    session = RecordedPreparationSession.__new__(RecordedPreparationSession)
+    session._scratch_arena = arena
+    session._coordinator = None
+    session._replica_coordinator = None
+    session.tuning_replica = None
+    session.device = SimpleNamespace(ordinal=0)
+    session.headroom_bytes = 0
+    session.autotune = True
+
+    configured_limits = []
+    envelope_calls = 0
+
+    def configure_scratch_limit(limit):
+        configured_limits.append(limit)
+
+    def candidate_memory_envelope(group):
+        nonlocal envelope_calls
+        envelope_calls += 1
+        # First pass exceeds the 640 B budget (512 + 256 = 768 > 640); after the
+        # limit is configured and envelopes are cleared, the tuned plan shrinks to
+        # 256 B so 256 + 256 = 512 <= 640 succeeds on retry.
+        return MemoryRequirements(scratch=(spec(512 if not configured_limits else 256),))
+
+    session.configure_scratch_limit = configure_scratch_limit
+    session.candidate_memory_envelope = candidate_memory_envelope
+    monkeypatch.setattr(tuning_mod, "candidate_scratch_limit", lambda *args, **kwargs: 640)
+
+    report = session._reserve_scratch((req,))
+    assert configured_limits == [640]
+    assert envelope_calls == 2
+    assert report["parallel_candidate_scratch_bytes"] == 512
+    assert report["candidate_reserved_bytes"] == 512
+
+    # When the undeclared plan keeps the combined retry above the budget, fail explicitly.
+    monkeypatch.setattr(tuning_mod, "candidate_scratch_limit", lambda *args, **kwargs: 384)
+    with pytest.raises(MemoryError, match="concurrent kernel scratch requires 512 bytes"):
+        session._reserve_scratch((req,))

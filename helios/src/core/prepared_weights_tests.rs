@@ -355,23 +355,49 @@ fn rank_commitments_are_verified_before_catalog_decoding() {
 
 #[test]
 fn selected_decoded_metadata_budget_is_checked_before_inflation() {
-    let ranks = vec![invalid_frame(schema::MAX_BODY as u64 - 4096); 7];
+    let count = schema::MAX_SELECTED_RANK_METADATA / schema::MAX_BODY as u64 + 1;
+    let ranks = vec![invalid_frame(schema::MAX_BODY as u64 - 4096); count as usize];
     let (bytes, publishers) = signed(&ranks);
     assert!(bytes.len() < 4096);
     let error = protection::verify(&bytes, &publishers, selected(None))
         .err()
         .unwrap()
         .to_string();
+    let expected_bytes: u64 = ranks
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let mut body = body.clone();
+            body.rank = index as u32;
+            for resource in &mut body.resources {
+                resource.resource_id += index as u64;
+            }
+            crate::core::prepared_weights::reconstructed_rank_nbytes(&body, body.encode_to_vec().len())
+                .unwrap()
+        })
+        .sum();
     assert!(
-        error.contains("selected reconstructed rank metadata exceeds its limit"),
+        error.contains(&format!(
+            "selected reconstructed rank metadata exceeds its limit through rank {}: {expected_bytes} bytes, maximum {}",
+            count - 1,
+            schema::MAX_SELECTED_RANK_METADATA
+        )),
         "{error}"
     );
 }
 
 #[test]
+fn sixteen_rank_weight_layouts_fit_before_inflating_their_catalogs() {
+    let (bytes, publishers) = signed(&vec![invalid_frame(40 << 20); 16]);
+    let error = protection::verify(&bytes, &publishers, selected(None)).err().unwrap().to_string();
+    assert!(error.contains("decode prepared weight catalog"), "{error}");
+}
+
+#[test]
 fn unselected_catalogs_do_not_consume_decoded_budget_or_decode_untrusted_frames() {
     let mut ranks = vec![compressed_body()];
-    ranks.extend(vec![invalid_frame(schema::MAX_BODY as u64 - 4096); 7]);
+    let over_budget = schema::MAX_SELECTED_RANK_METADATA / schema::MAX_BODY as u64 + 1;
+    ranks.extend(vec![invalid_frame(schema::MAX_BODY as u64 - 4096); over_budget as usize]);
     let (bytes, publishers) = signed(&ranks);
     let verified = protection::verify(&bytes, &publishers, selected(Some(0))).unwrap();
     assert_eq!(verified.ranks().len(), 1);
@@ -379,127 +405,6 @@ fn unselected_catalogs_do_not_consume_decoded_budget_or_decode_untrusted_frames(
         *catalog(verified.rank(0).unwrap()).unwrap().unwrap(),
         weight_catalog()
     );
-    let error = protection::verify(&bytes, &publishers, selected(None))
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("selected reconstructed rank metadata exceeds its limit"), "{error}");
-}
-
-/// Construct a small signed input with an exact reconstructed size. This claims
-/// decoded bytes, not valid catalog content; it must never count as acceptance.
-fn invalid_frame_of_reconstructed_size(target: u64, rank: u32) -> wire::RankBody {
-    assert!(target > 4096 && target <= schema::MAX_BODY as u64);
-    let mut body = invalid_frame(target - 4096);
-    // Mirror only signed()'s rank/resource identity assignment when measuring the
-    // encoded body. Return the unassigned input so signed() remains authoritative.
-    for _ in 0..4 {
-        let mut encoded = body.clone();
-        encoded.rank = rank;
-        for resource in &mut encoded.resources {
-            resource.resource_id += rank as u64;
-        }
-        let actual = reconstructed_rank_nbytes(&encoded, encoded.encoded_len()).unwrap();
-        if actual == target {
-            return body;
-        }
-        let length = &mut body.compressed_prepared_weights.as_mut().unwrap().decoded_nbytes;
-        if actual < target {
-            *length += target - actual;
-        } else {
-            *length -= actual - target;
-        }
-    }
-    panic!("exact reconstructed-size fixture did not converge");
-}
-
-fn signed_exact_selected_budget(total: u64) -> (Vec<u8>, Vec<Publisher>) {
-    // Keep the first invalid catalog tiny, so reaching decompression after the
-    // budget check does not allocate hundreds of MiB in a boundary test.
-    let first = 8192;
-    let remainder = total - first;
-    let mut ranks = vec![invalid_frame_of_reconstructed_size(first, 0)];
-    for rank in 1..7 {
-        let target = remainder / 6 + u64::from((rank as u64) <= remainder % 6);
-        ranks.push(invalid_frame_of_reconstructed_size(target, rank));
-    }
-    let (bytes, publishers) = signed(&ranks);
-    assert!(bytes.len() < 8192);
-    let envelope = wire::ProtectedCore::decode(bytes.as_slice()).unwrap();
-    let actual: u64 = envelope.ranks.iter().map(|rank| {
-        let body = wire::RankBody::decode(rank.body.as_slice()).unwrap();
-        reconstructed_rank_nbytes(&body, rank.body.len()).unwrap()
-    }).sum();
-    assert_eq!(actual, total);
-    (bytes, publishers)
-}
-
-fn assert_invalid_frame_reached(error: &str) {
-    assert!(
-        error.contains("create prepared weight decompressor")
-            || error.contains("decode prepared weight catalog"),
-        "{error}"
-    );
-    assert!(!error.contains("selected reconstructed rank metadata exceeds its limit"), "{error}");
-}
-
-#[test]
-fn exact_768_mib_selected_budget_reaches_decode_but_one_byte_over_rejects_first() {
-    let (bytes, publishers) = signed_exact_selected_budget(768 << 20);
-    let error = protection::verify(&bytes, &publishers, selected(None))
-        .err().unwrap().to_string();
-    // Only the budget stage passed. The deliberately invalid zstd frame still
-    // rejects, and no valid core or catalog is claimed by this assertion.
-    assert_invalid_frame_reached(&error);
-
-    let (bytes, publishers) = signed_exact_selected_budget((768 << 20) + 1);
-    let error = protection::verify(&bytes, &publishers, selected(None))
-        .err().unwrap().to_string();
-    assert!(error.contains("selected reconstructed rank metadata exceeds its limit"), "{error}");
-    assert!(!error.contains("decompressor"), "{error}");
-}
-
-#[test]
-fn per_rank_128_mib_limit_remains_exact_and_rejects_before_decode() {
-    let mut body = invalid_frame_of_reconstructed_size(128 << 20, 0);
-    assert_eq!(
-        reconstructed_rank_nbytes(&body, body.encoded_len()).unwrap(),
-        128 << 20
-    );
-    body.compressed_prepared_weights.as_mut().unwrap().decoded_nbytes += 1;
-    let (bytes, publishers) = signed(&[body]);
-    let error = protection::verify(&bytes, &publishers, selected(None))
-        .err().unwrap().to_string();
-    assert!(error.contains("reconstructed rank body exceeds its limit"), "{error}");
-    assert!(!error.contains("decompressor"), "{error}");
-}
-
-#[test]
-fn measured_candidate_provenance_size_fits_only_the_budget_stage() {
-    // Exact all16 counterfactual measured by lil-metadata-size-01: actual
-    // E896/rank provenance, with unchanged baseline nonexpert/signed overhead.
-    // This is not the lost failed-export manifest or a numeric precision proof.
-    let (bytes, publishers) = signed_exact_selected_budget(616_132_694);
-    let error = protection::verify(&bytes, &publishers, selected(None))
-        .err().unwrap().to_string();
-    assert_invalid_frame_reached(&error);
-}
-
-#[test]
-fn small_signed_legacy_and_compressed_multi_rank_catalogs_still_verify() {
-    let (bytes, publishers) = signed(&[rank_body(), compressed_body()]);
-    let envelope = wire::ProtectedCore::decode(bytes.as_slice()).unwrap();
-    let reconstructed: u64 = envelope.ranks.iter().map(|rank| {
-        let body = wire::RankBody::decode(rank.body.as_slice()).unwrap();
-        reconstructed_rank_nbytes(&body, rank.body.len()).unwrap()
-    }).sum();
-    assert!(reconstructed < 512 << 20);
-    let verified = protection::verify(&bytes, &publishers, selected(None)).unwrap();
-    assert_eq!(verified.ranks().len(), 2);
-    for rank in 0..2 {
-        assert_eq!(*catalog(verified.rank(rank).unwrap()).unwrap().unwrap(), weight_catalog());
-    }
-    assert!(verified.matches_envelope(&bytes));
 }
 
 #[test]

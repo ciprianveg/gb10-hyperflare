@@ -115,6 +115,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(unix)]
     super::transfer::register(module)?;
     module.add_function(wrap_pyfunction!(export_source_identity, module)?)?;
+    module.add_function(wrap_pyfunction!(build_source_identity, module)?)?;
+    module.add_function(wrap_pyfunction!(embedded_publishers, module)?)?;
     Ok(())
 }
 
@@ -205,6 +207,474 @@ pub(crate) fn execution(
             .ok_or_else(|| super::invalid("tuning graphs must be an array"))? {
             tuner.as_object_mut()
                 .ok_or_else(|| super::invalid("invalid tuning graph"))?.remove("handle");
+        }
+    }
+    if let Some(workers) = object.get("persistent_workers").cloned() {
+        if workers.is_null() {
+            object.remove("persistent_workers");
+        } else {
+            let workers = workers
+                .as_array()
+                .ok_or_else(|| super::invalid("persistent_workers must be an array"))?;
+            if workers.len() > 1 {
+                return Err(super::invalid(
+                    "at most one persistent worker is supported per rank",
+                ));
+            }
+            let buffers = object
+                .get("buffers")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| super::invalid("execution buffers must be an array"))?;
+            let serving_names: Vec<&str> = object
+                .get("graphs")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|g| g.get("name").and_then(|n| n.as_str()))
+                .collect();
+            let tuning_names: Vec<&str> = object
+                .get("tuning_graphs")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|g| g.get("name").and_then(|n| n.as_str()))
+                .collect();
+            let resolve_mapped_host =
+                |buf_name: &str, offset: u64, nbytes: u64| -> super::Result<(String, u64)> {
+                    if let Some(buf) = buffers
+                        .iter()
+                        .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(buf_name))
+                    {
+                        let buf_nbytes = buf.get("nbytes").and_then(|v| v.as_u64()).ok_or_else(
+                            || super::invalid("persistent worker buffer lacks nbytes"),
+                        )?;
+                        let end = offset.checked_add(nbytes).ok_or_else(|| {
+                            super::invalid("persistent worker buffer offset overflow")
+                        })?;
+                        if end > buf_nbytes {
+                            return Err(super::invalid(
+                                "persistent worker range exceeds registered buffer",
+                            ));
+                        }
+                        let reference = buf
+                            .get("reference")
+                            .and_then(|v| v.as_object())
+                            .ok_or_else(|| {
+                                super::invalid(
+                                    "persistent worker buffer lacks allocation reference",
+                                )
+                            })?;
+                        let alloc_name = reference
+                            .get("allocation")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                super::invalid("persistent worker reference lacks allocation name")
+                            })?;
+                        let alloc_offset = reference
+                            .get("offset")
+                            .and_then(|v| v.as_u64())
+                            .ok_or_else(|| {
+                                super::invalid("persistent worker reference lacks offset")
+                            })?;
+                        let alloc = allocations
+                            .iter()
+                            .find(|a| a.name == alloc_name)
+                            .ok_or_else(|| {
+                                super::invalid("persistent worker allocation not found")
+                            })?;
+                        if alloc.memory != "mapped_host" || alloc.sizing.is_some() {
+                            return Err(super::invalid(
+                                "persistent worker stop flag must reside in a fixed mapped_host allocation",
+                            ));
+                        }
+                        let final_offset = alloc_offset.checked_add(offset).ok_or_else(|| {
+                            super::invalid("persistent worker allocation offset overflow")
+                        })?;
+                        let final_end = final_offset.checked_add(nbytes).ok_or_else(|| {
+                            super::invalid("persistent worker allocation offset overflow")
+                        })?;
+                        if final_end > alloc.nbytes {
+                            return Err(super::invalid(
+                                "persistent worker range exceeds mapped_host allocation",
+                            ));
+                        }
+                        return Ok((alloc_name.to_owned(), final_offset));
+                    }
+                    if let Some(alloc) = allocations.iter().find(|a| a.name == buf_name) {
+                        if alloc.memory != "mapped_host" || alloc.sizing.is_some() {
+                            return Err(super::invalid(
+                                "persistent worker stop flag must reside in a fixed mapped_host allocation",
+                            ));
+                        }
+                        let end = offset.checked_add(nbytes).ok_or_else(|| {
+                            super::invalid("persistent worker allocation offset overflow")
+                        })?;
+                        if end > alloc.nbytes {
+                            return Err(super::invalid(
+                                "persistent worker range exceeds mapped_host allocation",
+                            ));
+                        }
+                        return Ok((buf_name.to_owned(), offset));
+                    }
+                    Err(super::invalid(
+                        "persistent worker references unknown stop_flag buffer or allocation",
+                    ))
+                };
+            let mut resolved = Vec::with_capacity(workers.len());
+            for worker in workers {
+                let mut worker_obj = worker
+                    .as_object()
+                    .ok_or_else(|| super::invalid("persistent worker entry must be an object"))?
+                    .clone();
+                worker_obj.remove("handle");
+                let sm_count = worker_obj
+                    .get("worker_sm_count")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        super::invalid(
+                            "persistent worker requires a positive uint32 worker_sm_count",
+                        )
+                    })?;
+                if sm_count == 0 || sm_count > u32::MAX as u64 {
+                    return Err(super::invalid(
+                        "persistent worker requires a positive uint32 worker_sm_count",
+                    ));
+                }
+                let graph = worker_obj
+                    .get("graph")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        super::invalid("persistent worker requires a nonempty graph name")
+                    })?;
+                if serving_names.contains(&graph) || tuning_names.contains(&graph) {
+                    return Err(super::invalid(
+                        "persistent worker graph must be distinct from serving and tuning graphs",
+                    ));
+                }
+                let resolve_host_ref = |field: &str,
+                                        align_label: &str,
+                                        ref_obj: &serde_json::Map<String, serde_json::Value>,
+                                        nbytes: u64,
+                                        alignment: u64|
+                 -> super::Result<serde_json::Value> {
+                    let alloc_name = ref_obj
+                        .get("allocation")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "persistent worker {field} requires an allocation name"
+                            ))
+                        })?;
+                    let offset = match ref_obj.get("offset") {
+                        None => 0,
+                        Some(v) => v.as_u64().ok_or_else(|| {
+                            super::invalid(format!(
+                                "persistent worker {field} offset must be a nonnegative integer"
+                            ))
+                        })?,
+                    };
+                    let (resolved_alloc, resolved_off) =
+                        resolve_mapped_host(alloc_name, offset, nbytes)?;
+                    if resolved_off % alignment != 0 {
+                        return Err(super::invalid(format!(
+                            "persistent worker {align_label} offset must be {alignment}-byte aligned"
+                        )));
+                    }
+                    Ok(serde_json::json!({
+                        "allocation": resolved_alloc,
+                        "offset": resolved_off
+                    }))
+                };
+                let stop_flag = worker_obj
+                    .get("stop_flag")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| {
+                        super::invalid("persistent worker requires a stop_flag reference")
+                    })?;
+                let resolved_stop = resolve_host_ref("stop_flag", "stop flag", stop_flag, 4, 4)?;
+                worker_obj.insert("stop_flag".into(), resolved_stop);
+                let metrics_val = worker_obj.get("metrics").filter(|v| !v.is_null()).cloned();
+                let metrics_count = match worker_obj.get("metrics_count").filter(|v| !v.is_null()) {
+                    None => 0u64,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        super::invalid(
+                            "persistent worker metrics_count must be a nonnegative uint32",
+                        )
+                    })?,
+                };
+                if metrics_count > u32::MAX as u64 {
+                    return Err(super::invalid(
+                        "persistent worker metrics_count must fit in uint32",
+                    ));
+                }
+                match (metrics_val, metrics_count) {
+                    (None, 0) => {
+                        worker_obj.remove("metrics");
+                    }
+                    (Some(_), 0) => {
+                        return Err(super::invalid(
+                            "persistent worker metrics reference requires a positive metrics_count",
+                        ));
+                    }
+                    (None, _) => {
+                        return Err(super::invalid(
+                            "persistent worker metrics_count requires a metrics reference",
+                        ));
+                    }
+                    (Some(metrics_val), count) => {
+                        let metrics_obj = metrics_val.as_object().ok_or_else(|| {
+                            super::invalid("persistent worker metrics must be an object")
+                        })?;
+                        let metrics_bytes = count.checked_mul(8).ok_or_else(|| {
+                            super::invalid("persistent worker metrics size overflow")
+                        })?;
+                        let resolved_metrics =
+                            resolve_host_ref("metrics", "metrics", metrics_obj, metrics_bytes, 8)?;
+                        worker_obj.insert("metrics".into(), resolved_metrics);
+                    }
+                }
+                resolved.push(serde_json::Value::Object(worker_obj));
+            }
+            object.insert(
+                "persistent_workers".into(),
+                serde_json::Value::Array(resolved),
+            );
+        }
+    }
+    if let Some(channels) = object.get("async_transfers").cloned() {
+        if channels.is_null() {
+            object.remove("async_transfers");
+        } else {
+            let channels = channels
+                .as_array()
+                .ok_or_else(|| super::invalid("async_transfers must be an array"))?;
+            let buffers = object
+                .get("buffers")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| super::invalid("execution buffers must be an array"))?;
+            let resolve_ref = |expected_memory: &str,
+                               label: &str,
+                               ref_obj: &serde_json::Map<String, serde_json::Value>,
+                               nbytes: u64,
+                               alignment: u64|
+             -> super::Result<serde_json::Value> {
+                let target_name = ref_obj
+                    .get("allocation")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} requires an allocation name"))
+                    })?;
+                let offset = match ref_obj.get("offset") {
+                    None => 0,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        super::invalid(format!(
+                            "async transfer {label} offset must be a nonnegative integer"
+                        ))
+                    })?,
+                };
+                let (resolved_alloc, resolved_off) = if let Some(buf) = buffers
+                    .iter()
+                    .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(target_name))
+                {
+                    let buf_nbytes = buf.get("nbytes").and_then(|v| v.as_u64()).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} buffer lacks nbytes"))
+                    })?;
+                    let end = offset.checked_add(nbytes).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    if end > buf_nbytes {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} range exceeds registered buffer"
+                        )));
+                    }
+                    let reference = buf
+                        .get("reference")
+                        .and_then(|v| v.as_object())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "async transfer {label} buffer lacks allocation reference"
+                            ))
+                        })?;
+                    let alloc_name = reference
+                        .get("allocation")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "async transfer {label} reference lacks allocation name"
+                            ))
+                        })?;
+                    let alloc_offset = reference
+                        .get("offset")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "async transfer {label} reference lacks offset"
+                            ))
+                        })?;
+                    let alloc = allocations
+                        .iter()
+                        .find(|a| a.name == alloc_name)
+                        .ok_or_else(|| {
+                            super::invalid(format!("async transfer {label} allocation not found"))
+                        })?;
+                    if alloc.memory != expected_memory || alloc.sizing.is_some() {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} must reside in a fixed {expected_memory} allocation"
+                        )));
+                    }
+                    let final_offset = alloc_offset.checked_add(offset).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    let final_end = final_offset.checked_add(nbytes).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    if final_end > alloc.nbytes {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} range exceeds allocation"
+                        )));
+                    }
+                    (alloc_name.to_owned(), final_offset)
+                } else if let Some(alloc) = allocations.iter().find(|a| a.name == target_name) {
+                    if alloc.memory != expected_memory || alloc.sizing.is_some() {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} must reside in a fixed {expected_memory} allocation"
+                        )));
+                    }
+                    let end = offset.checked_add(nbytes).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    if end > alloc.nbytes {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} range exceeds allocation"
+                        )));
+                    }
+                    (target_name.to_owned(), offset)
+                } else {
+                    return Err(super::invalid(format!(
+                        "async transfer references unknown {label} buffer or allocation"
+                    )));
+                };
+                if resolved_off % alignment != 0 {
+                    return Err(super::invalid(format!(
+                        "async transfer {label} offset must be {alignment}-byte aligned"
+                    )));
+                }
+                Ok(serde_json::json!({
+                    "allocation": resolved_alloc,
+                    "offset": resolved_off,
+                }))
+            };
+            let mut seen_names = std::collections::BTreeSet::new();
+            let mut resolved = Vec::with_capacity(channels.len());
+            for channel in channels {
+                let mut ch_obj = channel
+                    .as_object()
+                    .ok_or_else(|| super::invalid("async transfer entry must be an object"))?
+                    .clone();
+                let name = ch_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| super::invalid("async transfer channel requires a nonempty name"))?
+                    .to_owned();
+                if !seen_names.insert(name) {
+                    return Err(super::invalid("duplicate async transfer channel name"));
+                }
+                let pool_name = ch_obj
+                    .get("device_pool")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| super::invalid("async transfer channel requires device_pool"))?;
+                let pool_alloc = allocations
+                    .iter()
+                    .find(|a| a.name == pool_name)
+                    .ok_or_else(|| {
+                        super::invalid("async transfer device_pool allocation not found")
+                    })?;
+                let is_device_pool = pool_alloc.memory == "device"
+                    && pool_alloc.sizing.as_ref().is_some_and(|s| {
+                        s.get("capacity").is_some_and(|c| {
+                            c.as_str() == Some("DEVICE_POOL") || c.as_u64() == Some(2)
+                        })
+                    });
+                if !is_device_pool {
+                    return Err(super::invalid(
+                        "async transfer device_pool must reference a Capacity::DEVICE_POOL allocation",
+                    ));
+                }
+                let ring_capacity = ch_obj
+                    .get("ring_capacity")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer ring_capacity is required"))?;
+                if ring_capacity < u64::from(helios_core::async_transfer::MIN_RING_CAPACITY)
+                    || ring_capacity > u64::from(helios_core::async_transfer::MAX_RING_CAPACITY)
+                    || !ring_capacity.is_power_of_two()
+                {
+                    return Err(super::invalid(
+                        "async transfer ring_capacity must be a power of two in [16, 4096]",
+                    ));
+                }
+                let completion_slots = ch_obj
+                    .get("completion_slots")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer completion_slots is required"))?;
+                if completion_slots == 0 || completion_slots > u32::MAX as u64 {
+                    return Err(super::invalid(
+                        "async transfer completion_slots must be a positive uint32",
+                    ));
+                }
+                let alignment = ch_obj
+                    .get("alignment")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer alignment is required"))?;
+                if alignment < 4096 || alignment > u32::MAX as u64 || !alignment.is_power_of_two() {
+                    return Err(super::invalid(
+                        "async transfer alignment must be a power of two >= 4096",
+                    ));
+                }
+                let min_control = helios_core::async_transfer::required_control_bytes(
+                    ring_capacity as u32,
+                    completion_slots as u32,
+                )
+                .ok_or_else(|| super::invalid("async transfer control size overflow"))?;
+                let control_bytes = ch_obj
+                    .get("control_bytes")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer control_bytes is required"))?;
+                if control_bytes < min_control {
+                    return Err(super::invalid(
+                        "async transfer control_bytes is smaller than header, ring, and completion slots",
+                    ));
+                }
+                let control_obj = ch_obj
+                    .get("control")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| super::invalid("async transfer requires a control reference"))?;
+                let resolved_ctrl =
+                    resolve_ref("mapped_host", "control", control_obj, control_bytes, 64)?;
+                ch_obj.insert("control".into(), resolved_ctrl);
+                if let Some(comp_val) = ch_obj.get("device_completions").filter(|v| !v.is_null()).cloned() {
+                    let comp_obj = comp_val.as_object().ok_or_else(|| {
+                        super::invalid("async transfer device_completions must be an object")
+                    })?;
+                    let comp_bytes = completion_slots.checked_mul(8).ok_or_else(|| {
+                        super::invalid("async transfer device_completions size overflow")
+                    })?;
+                    let resolved_comp =
+                        resolve_ref("device", "device_completions", comp_obj, comp_bytes, 8)?;
+                    ch_obj.insert("device_completions".into(), resolved_comp);
+                } else {
+                    ch_obj.remove("device_completions");
+                }
+                resolved.push(serde_json::Value::Object(ch_obj));
+            }
+            object.insert(
+                "async_transfers".into(),
+                serde_json::Value::Array(resolved),
+            );
         }
     }
     message("Execution", &value)
@@ -336,53 +806,20 @@ pub(crate) fn finish_rank(
         validate_rebuild_weights(&weights, &output.index.ranks[0].allocations)?;
         output.index.ranks[0].rebuild_weights = Some(weights);
     }
-    let (legacy, communicators) = transport_descriptors(request)?;
-    let normalized = helios_core::runtime_core::roce_communicators::normalize(
-        legacy.clone(), communicators.clone(), Some(&helios_core::runtime_core::ClusterRank {
-            world: request.world_size, rank: request.rank, export_id: String::new(),
-        }))?;
-    let bundle = &mut output.index.ranks[0];
-    if bundle.roce.is_some() || !bundle.roce_communicators.is_empty() {
-        return Err(super::invalid("transport metadata is already bound"));
-    }
-    helios_core::runtime_core::roce_communicators::validate_owned_ranges(&normalized, &bundle.allocations)?;
-    bundle.roce = legacy;
-    bundle.roce_communicators = communicators;
-    Ok(())
-}
-
-fn transport_descriptors(request: &CaptureRequest) -> super::Result<(
-    Option<super::wire::RoceTransport>, Vec<super::wire::RoceCommunicator>,
-)> {
-    let mut legacy = None;
-    let mut communicators = Vec::new();
-    for value in &request.transports {
-        let transport = serde_json::json!({
-            "proxy_abi":value["proxy_abi"],"world":value["world_size"],"rank":value["rank"],
-            "region_address":value["region"]["address"],"region_bytes":value["region"]["nbytes"],
-            "counters_address":value["counters"]["address"],"counters_bytes":value["counters"]["nbytes"],
-            "slot_bytes":value["slot_bytes"],"pipe_bytes":value["pipe_bytes"],
-            "ctrl_offset":value["ctrl_offset"],"varlen_bytes":value.get("varlen_bytes").cloned().unwrap_or(0.into())
-        });
-        let transport = message("RoceTransport", &transport)?;
-        match (value.get("communicator_id"), value.get("members")) {
-            (None, None) if request.transports.len() == 1 => legacy = Some(transport),
-            (Some(id), Some(members)) => {
-                let id = id.as_str().ok_or_else(|| super::invalid("communicator ID must be a string"))?;
-                let members: Vec<u32> = serde_json::from_value(members.clone())
-                    .map_err(|error| super::invalid(format!("invalid communicator membership: {error}")))?;
-                communicators.push(super::wire::RoceCommunicator {
-                    id: id.into(), members, transport: Some(transport),
-                });
-            }
-            _ => return Err(super::invalid("multiple transports require explicit IDs/members; legacy cannot be mixed")),
+    for transport in &request.transports {
+        if output.index.ranks[0].roce.is_some() {
+            return Err(super::invalid("a rank exports at most one RoCE transport"));
         }
+        let transport = serde_json::json!({
+            "proxy_abi":transport["proxy_abi"],"world":transport["world_size"],"rank":transport["rank"],
+            "region_address":transport["region"]["address"],"region_bytes":transport["region"]["nbytes"],
+            "counters_address":transport["counters"]["address"],"counters_bytes":transport["counters"]["nbytes"],
+            "slot_bytes":transport["slot_bytes"],"pipe_bytes":transport["pipe_bytes"],
+            "ctrl_offset":transport["ctrl_offset"],"varlen_bytes":transport.get("varlen_bytes").cloned().unwrap_or(0.into())
+        });
+        output.index.ranks[0].roce = Some(message("RoceTransport", &transport)?);
     }
-    helios_core::runtime_core::roce_communicators::normalize(
-        legacy.clone(), communicators.clone(), Some(&helios_core::runtime_core::ClusterRank {
-            world: request.world_size, rank: request.rank, export_id: String::new(),
-        }))?;
-    Ok((legacy, communicators))
+    Ok(())
 }
 
 fn validate_rebuild_weights(
@@ -449,6 +886,9 @@ fn append_planes(
 ) -> super::Result<()> {
     for name in ["weights", "scales"] {
         if let Some(parts) = value.get_mut(name) {
+            if parts.is_null() {
+                continue;
+            }
             let sources: Vec<super::FileSource> = serde_json::from_value(parts.clone())?;
             *cursor = align(*cursor)?;
             let start = *cursor;
@@ -482,7 +922,9 @@ fn append_planes(
 pub(crate) struct NativeExportStage {
     directory: std::sync::Mutex<Option<tempfile::TempDir>>,
     cache: Option<std::path::PathBuf>,
-    leases: std::sync::Mutex<Vec<crate::core::cache::PayloadObject>>,
+    leases: std::sync::Mutex<
+        std::collections::BTreeMap<helios_core::core::PayloadId, crate::core::cache::PayloadObject>,
+    >,
     #[pyo3(get)]
     path: String,
 }
@@ -491,7 +933,9 @@ impl NativeExportStage {
     /// Retain payload object leases for the export's lifetime.
     ///
     /// A closed stage rejects retention instead of accepting leases it will drop
-    /// with its workspace, so the caller learns immediately.
+    /// with its workspace, so the caller learns immediately. Duplicate payload
+    /// identities across ranks share a single open lease to avoid exhausting
+    /// file descriptors.
     pub(crate) fn retain_payload_leases(
         &self,
         leases: crate::export::PayloadLeases,
@@ -510,7 +954,9 @@ impl NativeExportStage {
             .leases
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        held.extend(leases.0);
+        for object in leases.0 {
+            held.entry(object.id()).or_insert(object);
+        }
         drop(directory);
         Ok(())
     }
@@ -524,7 +970,7 @@ impl NativeExportStage {
                 Some(tempfile::tempdir().unwrap())
             }),
             cache,
-            leases: std::sync::Mutex::new(Vec::new()),
+            leases: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             path: String::new(),
         }
     }
@@ -558,45 +1004,60 @@ impl NativeExportStage {
             path: directory.path().to_string_lossy().into_owned(),
             directory: std::sync::Mutex::new(Some(directory)),
             cache: cache.map(|path| path.to_path_buf()),
-            leases: std::sync::Mutex::new(Vec::new()),
+            leases: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         })
     }
     /// Reserve one rank's staged source path inside the live workspace.
     fn rank_path(&self, py: Python<'_>, rank: usize) -> PyResult<String> {
-        let directory = self
-            .directory
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let directory = directory
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("export stage is closed"))?;
+        let root = {
+            let directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            directory
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("export stage is closed"))?
+                .path()
+                .to_path_buf()
+        };
         if !py
-            .detach(|| directory.path().try_exists())
+            .detach(|| root.try_exists())
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
         {
             return Err(PyRuntimeError::new_err("export stage is closed"));
         }
-        Ok(directory
-            .path()
+        Ok(root
             .join(format!("rank-{rank}.json"))
             .to_string_lossy()
             .into_owned())
     }
-    /// Lease every cache payload named by staged rank sources.
+    /// Lease every cache payload named by staged rank sources, returning the
+    /// number of newly acquired leases not already held by this stage.
     ///
     /// Python drops preparation leases when it closes the prepared model, so the
-    /// stage keeps its own leases until it is closed.
+    /// stage keeps its own deduplicated leases until it is closed.
     fn retain_sources(&self, py: Python<'_>, paths: Vec<std::path::PathBuf>) -> PyResult<usize> {
         let cache = self
             .cache
             .clone()
             .ok_or_else(|| PyRuntimeError::new_err("export stage has no core cache"))?;
+        let already_held: std::collections::BTreeSet<helios_core::core::PayloadId> = self
+            .leases
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .keys()
+            .copied()
+            .collect();
         let retained = py
             .detach(|| -> super::Result<Vec<crate::core::cache::PayloadObject>> {
                 let root = crate::core::cache::Root::open(&cache)?;
+                let mut seen = already_held;
                 let mut objects = Vec::new();
                 for path in paths {
                     for id in super::core::source_payload_ids(&path)? {
+                        if !seen.insert(id) {
+                            continue;
+                        }
                         let object = root
                             .payload(id)?
                             .ok_or_else(|| super::invalid(format!("staged source names missing payload {id}")))?;
@@ -685,17 +1146,40 @@ mod stage_tests {
     }
 }
 
-#[pyfunction(signature = (roots, *, excluded_directories = None))]
+#[pyfunction(signature = (roots, *, excluded_directories = None, excluded_files = None))]
 fn export_source_identity(
     py: Python<'_>,
     roots: Vec<std::path::PathBuf>,
     excluded_directories: Option<Vec<std::path::PathBuf>>,
+    excluded_files: Option<Vec<std::path::PathBuf>>,
 ) -> PyResult<String> {
-    py.detach(|| match excluded_directories {
-        Some(excluded) => super::source_identity::source_identity_excluding(&roots, &excluded),
-        None => super::source_identity::source_identity(&roots),
+    py.detach(|| {
+        let mut excluded = excluded_directories.unwrap_or_default();
+        if let Some(files) = excluded_files {
+            excluded.extend(files);
+        }
+        if excluded.is_empty() {
+            super::source_identity::source_identity(&roots)
+        } else {
+            super::source_identity::source_identity_excluding(&roots, &excluded)
+        }
     })
     .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn build_source_identity(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
+    let result = pyo3::types::PyDict::new(py);
+    result.set_item("helios", env!("FLARE_HELIOS_SOURCE_IDENTITY"))?;
+    result.set_item("heliopause", env!("FLARE_HELIOPAUSE_SOURCE_IDENTITY"))?;
+    Ok(result)
+}
+
+#[pyfunction]
+fn embedded_publishers() -> PyResult<String> {
+    let publishers = helios_core::runtime_core::embedded_publishers()
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    serde_json::to_string(&publishers).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 fn validate_sampling(value: &serde_json::Value) -> super::Result<()> {
@@ -761,109 +1245,10 @@ fn validate_sampling(value: &serde_json::Value) -> super::Result<()> {
 }
 
 pub(crate) fn validate_metadata(request: &CaptureRequest) -> super::Result<()> {
-    transport_descriptors(request)?;
     if let Some(server) = request.server.as_ref() {
         serving_metadata(&mut Default::default(), server)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod roce_descriptor_tests {
-    use super::*;
-    use prost::Message;
-
-    fn descriptor(base: u64, named: Option<(&str, Vec<u32>)>) -> serde_json::Value {
-        let world = named.as_ref().map_or(16, |(_,members)|members.len());
-        let mut value=serde_json::json!({"proxy_abi":14,"world_size":world,"rank":0,
-            "region":{"address":base,"nbytes":8192},
-            "counters":{"address":base+0x4000,"nbytes":4096},
-            "slot_bytes":16,"pipe_bytes":16,"ctrl_offset":4096,"varlen_bytes":0});
-        if let Some((id,members))=named {
-            value["communicator_id"]=id.into();
-            value["members"]=serde_json::json!(members);
-        }
-        value
-    }
-    fn request(transports: Vec<serde_json::Value>) -> CaptureRequest {
-        serde_json::from_value(serde_json::json!({"path":"unused","context":0,
-            "world_size":16,"rank":0,"graphs":[],"allocations":[],"transports":transports,
-            "execution":null,"server":null,"rebuild_weights":null,"core_data":null})).unwrap()
-    }
-
-    #[test]
-    fn finish_rank_binds_legacy_transport_into_the_rank_index() {
-        let request: super::super::CaptureRequest = serde_json::from_value(serde_json::json!({
-            "path":"unused", "context":0, "graphs":[], "allocations":[], "execution":null,
-            "server":null, "core_data":null, "rebuild_weights":null,
-            "world_size":16, "rank":0,
-            "transports":[{"proxy_abi":11,"world_size":16,"rank":0,
-                "region":{"address":0x10000,"nbytes":8192},
-                "counters":{"address":0x14000,"nbytes":4096},
-                "slot_bytes":16,"pipe_bytes":16,"ctrl_offset":4096,"varlen_bytes":150994944}]
-        })).unwrap();
-        let output = super::super::RankOutput {
-            hardware: None,
-            payload_leases: Default::default(),
-            index: super::super::wire::ModelIndex {
-                version: 4, ranks: vec![super::super::wire::BundleIndex {
-                    allocations: vec![super::super::wire::Allocation {
-                        name: "roce".into(), nbytes: 0x20000, alignment: 4096,
-                        address: Some(0x10000), memory: 1, // MappedHost
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            allocations: vec![],
-            payload: vec![], module_globals: vec![], external: vec![], staging: None,
-            weight_payload: None,
-        };
-        let mut bound = output;
-        finish_rank(&request, &mut bound).unwrap();
-        let roce = bound.index.ranks[0].roce.as_ref()
-            .expect("guard: finish_rank must bind the legacy transport into ranks[0].roce");
-        assert_eq!(roce.world, 16);
-        assert_eq!(roce.rank, 0);
-        assert_eq!(roce.proxy_abi, 11);
-    }
-
-    #[test]
-    fn legacy_and_named_descriptors_use_actual_codec_and_distinct_fields() {
-        let request=request(vec![descriptor(0x10000,None)]);
-        validate_metadata(&request).unwrap();
-        let (legacy,comms)=transport_descriptors(&request).unwrap();
-        assert!(comms.is_empty());
-        let value=legacy.unwrap();
-        let decoded=super::super::wire::RoceTransport::decode(value.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded,value);
-        assert_eq!(value.world,16);
-        assert_eq!(value.region_address,0x10000);
-        let request=self::request(vec![descriptor(0x10000,Some(("tp",(0..16).collect()))),
-            descriptor(0x20000,Some(("dcp-a",(0..8).collect())))]);
-        validate_metadata(&request).unwrap();
-        let (legacy,comms)=transport_descriptors(&request).unwrap();
-        assert!(legacy.is_none());
-        assert_eq!(comms.len(),2);
-        for value in comms {
-            let decoded=super::super::wire::RoceCommunicator::decode(value.encode_to_vec().as_slice()).unwrap();
-            assert_eq!(decoded,value);
-        }
-    }
-    #[test]
-    fn invalid_export_membership_aliasing_and_mixed_forms_fail_before_capture() {
-        let named=descriptor(0x10000,Some(("tp",(0..16).collect())));
-        for values in [
-            vec![descriptor(0x20000,None),named.clone()],
-            vec![named.clone(),named.clone()],
-            vec![descriptor(0x10000,Some(("",(0..16).collect())))],
-            vec![descriptor(0x10000,Some(("wrong",vec![1,0])))],
-            vec![named.clone(),descriptor(0x10000,Some(("other",(0..16).collect())))],
-        ] {
-            assert!(validate_metadata(&request(values)).is_err());
-        }
-    }
 }
 
 pub(crate) fn serving_metadata(
@@ -876,7 +1261,7 @@ pub(crate) fn serving_metadata(
         .ok_or_else(|| super::invalid("serving metadata must be an object"))?
         .clone();
     if server.contains_key("history_drafts") {
-        return Err(super::invalid("history_drafts is a runtime option and cannot be exported"));
+        return Err(super::invalid("history_drafts is unsupported and cannot be exported"));
     }
     let assets = server
         .remove("assets")
@@ -929,16 +1314,60 @@ pub(crate) fn serving_metadata(
         ));
     }
     index.frontend = Some(frontend);
-    if let Some(rebuild) = server.remove("rebuild_manifest") {
-        if rebuild.get("speculation").and_then(|s| s.get("history_drafts")).is_some() {
-            return Err(super::invalid("history_drafts is a runtime option and cannot be exported"));
+    let preparation = server.remove("preparation_manifest");
+    let rebuild = server.remove("rebuild_manifest");
+    if preparation.is_some() && rebuild.is_some() {
+        return Err(super::invalid(
+            "cannot specify both preparation_manifest and deprecated rebuild_manifest",
+        ));
+    }
+    if let Some(preparation) = preparation {
+        let manifest: super::wire::PreparationManifest =
+            message("PreparationManifest", &preparation)?;
+        if manifest
+            .parameters
+            .iter()
+            .any(|parameter| parameter.key == "speculation.history_drafts")
+        {
+            return Err(super::invalid(
+                "history_drafts is unsupported and cannot be exported",
+            ));
         }
-        index.rebuild = Some(message("RebuildManifest", &rebuild)?);
+        helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
+        index.preparation = Some(manifest);
+    }
+    if let Some(rebuild) = rebuild {
+        #[allow(deprecated)]
+        {
+            if rebuild
+                .get("speculation")
+                .and_then(|s| s.get("history_drafts"))
+                .is_some()
+            {
+                return Err(super::invalid(
+                    "history_drafts is unsupported and cannot be exported",
+                ));
+            }
+            let manifest: super::wire::RebuildManifest = message("RebuildManifest", &rebuild)?;
+            if manifest.reproduction_args.iter().any(|arg| arg.is_empty()) {
+                return Err(super::invalid("reproduction_args entries must be non-empty"));
+            }
+            index.rebuild = Some(manifest);
+        }
+    }
+    if let Some(source) = server.get("speculative_proposal_source")
+        && source.as_str() != Some("mtp")
+    {
+        return Err(super::invalid("speculative_proposal_source must be mtp"));
     }
     server
         .entry("speculative_proposal_source")
         .or_insert("mtp".into());
-    index.contract = Some(message("ServingContract", &server.into())?);
+    let contract: super::wire::ServingContract = message("ServingContract", &server.into())?;
+    if let Some(model_contract) = contract.model_contract.as_ref() {
+        helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
+    }
+    index.contract = Some(contract);
     Ok(assets.clone())
 }
 
@@ -979,6 +1408,221 @@ mod tests {
         assert_eq!(encoded.tuning_graphs[0].status_buffer, "status");
         assert_eq!(encoded.graphs[0].tuned_bindings[0].tuning_graph, "tune");
         assert_eq!(encoded.graphs[0].tuned_bindings[0].buffer, "winner");
+    }
+
+    #[test]
+    fn persistent_workers_export_resolves_stop_flag_and_rejects_invalid() {
+        let host_alloc = super::super::Allocation {
+            name: "host-0".into(),
+            address: 0x0c00_0000_0000,
+            nbytes: 4096,
+            alignment: 4096,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "mapped_host".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let dynamic_host_alloc = super::super::Allocation {
+            name: "host-dynamic".into(),
+            address: 0x0c00_0001_0000,
+            nbytes: 4096,
+            alignment: 4096,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "mapped_host".into(),
+            snapshot_spans: None,
+            sizing: Some(serde_json::json!({"capacity": "KV_PAGES", "unit_bytes": 4096, "maximum": 1})),
+        };
+        let dev_alloc = super::super::Allocation {
+            name: "device-0".into(),
+            address: 0x0800_0000_0000,
+            nbytes: 4096,
+            alignment: 4096,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let allocs = [host_alloc, dynamic_host_alloc, dev_alloc];
+        let value = serde_json::json!({
+            "abi_version": 6, "max_active": 1, "input_frame_bytes": 8,
+            "buffers": [
+                {"name": "worker_ctrl", "address": 0x0c00_0000_0040u64, "nbytes": 128,
+                 "dtype": "uint8", "shape": [128], "strides": [1]},
+                {"name": "dev_buf", "address": 0x0800_0000_0000u64, "nbytes": 64,
+                 "dtype": "uint8", "shape": [64], "strides": [1]}
+            ],
+            "graphs": [{"name": "decode", "kind": "decode", "handle": 11}],
+            "tuning_graphs": [{"name": "tune", "handle": 12, "outputs": ["out"], "status_buffer": "status"}],
+            "persistent_workers": [{
+                "worker_sm_count": 8,
+                "graph": "worker_launch",
+                "handle": 99,
+                "stop_flag": {"allocation": "worker_ctrl", "offset": 0}
+            }]
+        });
+        let encoded = execution(&value, &allocs).unwrap();
+        assert_eq!(encoded.persistent_workers.len(), 1);
+        let pw = &encoded.persistent_workers[0];
+        assert_eq!(pw.worker_sm_count, 8);
+        assert_eq!(pw.graph, "worker_launch");
+        let stop = pw.stop_flag.as_ref().expect("stop_flag present");
+        assert_eq!(stop.allocation, "host-0");
+        assert_eq!(stop.offset, 0x40);
+
+        let mut direct_alloc = value.clone();
+        direct_alloc["persistent_workers"][0]["stop_flag"] =
+            serde_json::json!({"allocation": "host-0", "offset": 16});
+        let direct = execution(&direct_alloc, &allocs).unwrap();
+        let direct_stop = direct.persistent_workers[0].stop_flag.as_ref().unwrap();
+        assert_eq!(direct_stop.allocation, "host-0");
+        assert_eq!(direct_stop.offset, 16);
+
+        let mut empty = value.clone();
+        empty["persistent_workers"] = serde_json::json!([]);
+        assert!(execution(&empty, &allocs).unwrap().persistent_workers.is_empty());
+
+        let mut too_many = value.clone();
+        let second = too_many["persistent_workers"][0].clone();
+        too_many["persistent_workers"].as_array_mut().unwrap().push(second);
+        let err = execution(&too_many, &allocs).unwrap_err().to_string();
+        assert!(err.contains("at most one persistent worker"), "{err}");
+
+        let mut bad_mem = value.clone();
+        bad_mem["persistent_workers"][0]["stop_flag"]["allocation"] = serde_json::json!("dev_buf");
+        assert!(execution(&bad_mem, &allocs).is_err());
+
+        let mut bad_sized = value.clone();
+        bad_sized["persistent_workers"][0]["stop_flag"]["allocation"] =
+            serde_json::json!("host-dynamic");
+        assert!(execution(&bad_sized, &allocs).is_err());
+
+        let mut bad_align = value.clone();
+        bad_align["persistent_workers"][0]["stop_flag"]["offset"] = serde_json::json!(2);
+        assert!(execution(&bad_align, &allocs).is_err());
+
+        let mut bad_oob = value.clone();
+        bad_oob["persistent_workers"][0]["stop_flag"]["offset"] = serde_json::json!(128);
+        assert!(execution(&bad_oob, &allocs).is_err());
+
+        let mut bad_missing = value.clone();
+        bad_missing["persistent_workers"][0]["stop_flag"]["allocation"] =
+            serde_json::json!("missing");
+        assert!(execution(&bad_missing, &allocs).is_err());
+
+        let mut bad_sm = value.clone();
+        bad_sm["persistent_workers"][0]["worker_sm_count"] = serde_json::json!(0);
+        assert!(execution(&bad_sm, &allocs).is_err());
+
+        let mut bad_serve_collision = value.clone();
+        bad_serve_collision["persistent_workers"][0]["graph"] = serde_json::json!("decode");
+        assert!(execution(&bad_serve_collision, &allocs).is_err());
+
+        let mut bad_tune_collision = value.clone();
+        bad_tune_collision["persistent_workers"][0]["graph"] = serde_json::json!("tune");
+        assert!(execution(&bad_tune_collision, &allocs).is_err());
+    }
+
+    #[test]
+    fn async_transfers_export_resolves_references_and_rejects_invalid() {
+        let allocs = vec![
+            super::super::Allocation {
+                name: "host-0".into(),
+                address: 0x10000,
+                nbytes: 16384,
+                alignment: 4096,
+                initialize: "zero".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "mapped_host".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+            super::super::Allocation {
+                name: "dev-pool".into(),
+                address: 0x200000,
+                nbytes: 0,
+                alignment: 2 << 20,
+                initialize: "zero".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: Some(serde_json::json!({
+                    "capacity": "DEVICE_POOL",
+                    "unit_bytes": 2 << 20,
+                    "maximum": 64
+                })),
+            },
+            super::super::Allocation {
+                name: "dev-fixed".into(),
+                address: 0x40000,
+                nbytes: 4096,
+                alignment: 256,
+                initialize: "zero".into(),
+                relocations: vec![],
+                preserve_address: false,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+        ];
+        let min_ctrl = helios_core::async_transfer::required_control_bytes(64, 32).unwrap();
+        let valid = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 16,
+            "buffers": [
+                {"name": "xfer_ctrl", "address": 0x10040, "nbytes": 8192, "dtype": "uint8", "shape": [8192], "strides": [1]},
+                {"name": "xfer_comp", "address": 0x40010, "nbytes": 512, "dtype": "uint64", "shape": [64], "strides": [1]}
+            ],
+            "graphs": [{"name": "decode", "kind": "decode", "batch_capacity": 1, "token_capacity": 1, "input_bindings": []}],
+            "async_transfers": [{
+                "name": "weights",
+                "device_pool": "dev-pool",
+                "control": {"allocation": "xfer_ctrl", "offset": 64},
+                "control_bytes": min_ctrl,
+                "device_completions": {"allocation": "xfer_comp", "offset": 16},
+                "completion_slots": 32,
+                "ring_capacity": 64,
+                "max_host_pool_bytes": 1 << 30,
+                "alignment": 4096
+            }]
+        });
+        let encoded = execution(&valid, &allocs).unwrap();
+        assert_eq!(encoded.async_transfers.len(), 1);
+        let ch = &encoded.async_transfers[0];
+        assert_eq!(ch.name, "weights");
+        assert_eq!(ch.device_pool, "dev-pool");
+        assert_eq!(ch.control.as_ref().unwrap().allocation, "host-0");
+        assert_eq!(ch.control.as_ref().unwrap().offset, 0x40 + 64);
+        assert_eq!(ch.device_completions.as_ref().unwrap().allocation, "dev-fixed");
+        assert_eq!(ch.device_completions.as_ref().unwrap().offset, 0x10 + 16);
+
+        // Non-DEVICE_POOL pool must be rejected.
+        let mut bad_pool = valid.clone();
+        bad_pool["async_transfers"][0]["device_pool"] = serde_json::json!("dev-fixed");
+        assert!(execution(&bad_pool, &allocs).is_err());
+
+        // Control on device memory must be rejected.
+        let mut bad_ctrl = valid.clone();
+        bad_ctrl["async_transfers"][0]["control"]["allocation"] = serde_json::json!("xfer_comp");
+        assert!(execution(&bad_ctrl, &allocs).is_err());
+
+        // Control bytes below header + ring + completion slots must be rejected.
+        let mut bad_size = valid.clone();
+        bad_size["async_transfers"][0]["control_bytes"] = serde_json::json!(min_ctrl - 8);
+        assert!(execution(&bad_size, &allocs).is_err());
+
+        // Unaligned device_completions offset must be rejected.
+        let mut bad_comp_align = valid.clone();
+        bad_comp_align["async_transfers"][0]["device_completions"]["offset"] = serde_json::json!(4);
+        assert!(execution(&bad_comp_align, &allocs).is_err());
     }
 
     fn rebuild_catalog() -> (super::super::wire::RebuildWeights, Vec<super::super::wire::Allocation>) {
@@ -1055,7 +1699,7 @@ mod tests {
             },
             allocations: vec![serde_json::from_value(serde_json::json!({"name":"weights","address":4096,"nbytes":64})).unwrap()],
             payload: vec![], module_globals: vec![], external: vec![], staging: None,
-            weight_payload: None,
+            weight_payload: None, external_extents: vec![], strided_initializers: vec![], deployment_id: None,
         };
         let mut valid = output.clone();
         finish_rank(&request, &mut valid).unwrap();
@@ -1124,13 +1768,104 @@ mod tests {
         );
     }
     #[test]
-    fn export_rejects_runtime_history_preferences() {
+    fn export_rejects_unsupported_history_and_copy_proposal_settings() {
         for enabled in [false, true] {
             let mut index = super::super::wire::ModelIndex::default();
             let error = serving_metadata(&mut index, &serde_json::json!({"history_drafts": enabled})).unwrap_err();
-            assert!(error.to_string().contains("runtime option and cannot be exported"));
+            assert!(error.to_string().contains("unsupported and cannot be exported"));
             assert!(index.contract.is_none());
         }
+        let mut index = super::super::wire::ModelIndex::default();
+        let error = serving_metadata(
+            &mut index,
+            &serde_json::json!({
+                "model_id": "test/model",
+                "frontend": {"eos_token_ids": [1]},
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 1.0, "top_k": -1, "top_p": 1.0,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "assets": {"chat_template": "t", "tokenizer": "k"},
+                "speculative_proposal_source": "copy"
+            }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("speculative_proposal_source must be mtp"));
+    }
+    #[test]
+    #[allow(deprecated)]
+    fn export_embeds_reproduction_arguments_and_rejects_empty_entries() {
+        let base = || {
+            serde_json::json!({
+                "model_id": "test/model",
+                "frontend": {"eos_token_ids": [1]},
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 1.0, "top_k": -1, "top_p": 1.0,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "assets": {"chat_template": "t", "tokenizer": "k"},
+                "preparation_manifest": {
+                    "version": 1,
+                    "recipe": "kimi31",
+                    "reproduction_args": [
+                        "ignition", "export", "moonshotai/Kimi-K3.1-Pro@d9e99b07",
+                        "--gpus", "0-15", "--online-mxfp8", "--online-mxfp8-scope", "kda-input"
+                    ],
+                    "parameters": [
+                        {"key": "autotune_effort", "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT", "value": {"string_value": "default"}},
+                        {"key": "lock_gpu_clocks", "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT", "value": {"bool_value": true}},
+                        {"key": "native_dense_activations", "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT", "value": {"bool_value": true}},
+                        {"key": "prompt_logprobs", "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT", "value": {"bool_value": true}}
+                    ]
+                }
+            })
+        };
+        let mut index = super::super::wire::ModelIndex::default();
+        serving_metadata(&mut index, &base()).unwrap();
+        assert!(index.rebuild.is_none());
+        let preparation = index.preparation.expect("preparation manifest embedded");
+        assert_eq!(preparation.recipe, "kimi31");
+        assert_eq!(preparation.parameters.len(), 4);
+        assert_eq!(
+            preparation.reproduction_args,
+            vec![
+                "ignition", "export", "moonshotai/Kimi-K3.1-Pro@d9e99b07",
+                "--gpus", "0-15", "--online-mxfp8", "--online-mxfp8-scope", "kda-input"
+            ]
+        );
+
+        let mut bad = base();
+        bad["preparation_manifest"]["reproduction_args"] = serde_json::json!(["ignition", ""]);
+        let mut index = super::super::wire::ModelIndex::default();
+        let error = serving_metadata(&mut index, &bad).unwrap_err();
+        assert!(error.to_string().contains("reproduction_args"));
+
+        let mut unsorted = base();
+        unsorted["preparation_manifest"]["parameters"] = serde_json::json!([
+            {"key": "z_param", "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT", "value": {"bool_value": true}},
+            {"key": "a_param", "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT", "value": {"bool_value": false}}
+        ]);
+        let mut index = super::super::wire::ModelIndex::default();
+        assert!(serving_metadata(&mut index, &unsorted).is_err());
+
+        let mut both = base();
+        both["rebuild_manifest"] = serde_json::json!({"version": 1, "recipe": "kimi31"});
+        let mut index = super::super::wire::ModelIndex::default();
+        assert!(serving_metadata(&mut index, &both).is_err());
+
+        let mut history = base();
+        history["preparation_manifest"]["parameters"] = serde_json::json!([
+            {"key": "speculation.history_drafts", "scope": "PREPARATION_PARAMETER_SCOPE_COMBINE", "value": {"bool_value": true}}
+        ]);
+        let mut index = super::super::wire::ModelIndex::default();
+        assert!(
+            serving_metadata(&mut index, &history)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported and cannot be exported")
+        );
     }
     #[test]
     fn execution_buffers_resolve_allocation_relative_offsets() {
@@ -1262,6 +1997,168 @@ mod asset_tests {
                 "invalid",
                 &serde_json::json!({"path":source,"sha256":"wrong"}),
                 1
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn serving_metadata_round_trips_and_validates_core_parameters() {
+        let base_server = |core_parameters: serde_json::Value| {
+            serde_json::json!({
+                "model_id": "test/model",
+                "identity": "test/model",
+                "max_sequence_tokens": 128,
+                "prefill_chunk_size": 64,
+                "pages": 4,
+                "state_rows": 4,
+                "page_tokens": 64,
+                "assets": {"tokenizer": {"path": "/tmp/tok.json", "sha256": "00"}},
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "frontend": {"prompt_encoder": 1, "eos_token_ids": [2]},
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 100,
+                    "input_vocabulary": 100,
+                    "core_parameters": core_parameters,
+                    "graphs": [{
+                        "graph": "decode",
+                        "kind": 5,
+                        "inputs": [{
+                            "buffer": "request_gain",
+                            "source": 43,
+                            "indexing": 3,
+                            "value_offset": 0,
+                            "padding": 0,
+                            "tensor": "",
+                            "parameter": "gain"
+                        }],
+                        "state_rows_per_request": 1
+                    }]
+                }
+            })
+        };
+        let mut index = super::super::wire::ModelIndex::default();
+        super::serving_metadata(
+            &mut index,
+            &base_server(serde_json::json!([
+                {"name": "gain", "default_value": 0.5, "range": {"min": 0.0, "max": 1.0}},
+                {"name": "offset", "default_value": 0.0}
+            ])),
+        )
+        .unwrap();
+        let contract = index.contract.unwrap().model_contract.unwrap();
+        assert_eq!(contract.core_parameters.len(), 2);
+        assert_eq!(contract.core_parameters[0].name, "gain");
+        assert_eq!(contract.core_parameters[0].default_value, Some(0.5));
+        assert_eq!(contract.core_parameters[1].range, None);
+        assert_eq!(contract.graphs[0].inputs[0].source, 43);
+        assert_eq!(contract.graphs[0].inputs[0].parameter, "gain");
+
+        for invalid in [
+            serde_json::json!([{"name": "gain"}]),
+            serde_json::json!([{"name": "", "default_value": 0.0}]),
+            serde_json::json!([{"name": "gain", "default_value": 2.0, "range": {"min": 0.0, "max": 1.0}}]),
+            serde_json::json!([
+                {"name": "gain", "default_value": 0.0},
+                {"name": "gain", "default_value": 0.5}
+            ]),
+        ] {
+            let mut bad = super::super::wire::ModelIndex::default();
+            assert!(super::serving_metadata(&mut bad, &base_server(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn persistent_worker_resolves_metrics_buffer_and_validates_alignment() {
+        let allocations = vec![super::super::Allocation {
+            name: "host-0".into(),
+            address: 0xc00_0000_0000,
+            nbytes: 4096,
+            alignment: 4096,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "mapped_host".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let base_execution = |metrics: serde_json::Value, metrics_count: serde_json::Value| {
+            serde_json::json!({
+                "buffers": [
+                    {
+                        "name": "worker_stop",
+                        "dtype": "uint32",
+                        "shape": [1],
+                        "strides": [1],
+                        "nbytes": 4,
+                        "reference": {"allocation": "host-0", "offset": 64}
+                    },
+                    {
+                        "name": "worker_metrics",
+                        "dtype": "uint64",
+                        "shape": [8],
+                        "strides": [1],
+                        "nbytes": 64,
+                        "reference": {"allocation": "host-0", "offset": 128}
+                    }
+                ],
+                "graphs": [],
+                "persistent_workers": [{
+                    "worker_sm_count": 2,
+                    "graph": "worker_loop",
+                    "stop_flag": {"allocation": "worker_stop", "offset": 0},
+                    "metrics": metrics,
+                    "metrics_count": metrics_count
+                }]
+            })
+        };
+        let resolved = super::execution(
+            &base_execution(
+                serde_json::json!({"allocation": "worker_metrics", "offset": 16}),
+                serde_json::json!(4),
+            ),
+            &allocations,
+        )
+        .unwrap();
+        let worker = &resolved.persistent_workers[0];
+        let stop = worker.stop_flag.as_ref().unwrap();
+        assert_eq!(stop.allocation, "host-0");
+        assert_eq!(stop.offset, 64);
+        let metrics = worker.metrics.as_ref().unwrap();
+        assert_eq!(metrics.allocation, "host-0");
+        assert_eq!(metrics.offset, 144);
+        assert_eq!(worker.metrics_count, 4);
+
+        // Unaligned metrics offset, missing count, or count without metrics must fail.
+        assert!(
+            super::execution(
+                &base_execution(
+                    serde_json::json!({"allocation": "worker_metrics", "offset": 4}),
+                    serde_json::json!(2),
+                ),
+                &allocations,
+            )
+            .is_err()
+        );
+        assert!(
+            super::execution(
+                &base_execution(
+                    serde_json::json!({"allocation": "worker_metrics", "offset": 0}),
+                    serde_json::json!(0),
+                ),
+                &allocations,
+            )
+            .is_err()
+        );
+        assert!(
+            super::execution(
+                &base_execution(serde_json::Value::Null, serde_json::json!(2)),
+                &allocations,
             )
             .is_err()
         );

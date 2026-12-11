@@ -21,6 +21,11 @@ use crate::{Error, Result};
 /// Alignment of every plane inside a record and of every direct-I/O transfer.
 pub const BLOCK_BYTES: u64 = 4096;
 
+/// Round `bytes` up to the next [`BLOCK_BYTES`] boundary, returning `None` on overflow.
+pub fn padded_bytes(bytes: u64) -> Option<u64> {
+    bytes.checked_next_multiple_of(BLOCK_BYTES)
+}
+
 /// One runtime-sized allocation addressed by unit index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plane {
@@ -32,12 +37,21 @@ pub struct Plane {
 impl Plane {
     /// Bytes one unit occupies inside a record.
     pub fn padded_bytes(&self) -> u64 {
-        self.unit_bytes.div_ceil(BLOCK_BYTES) * BLOCK_BYTES
+        padded_bytes(self.unit_bytes).expect("plane padded byte length overflow")
     }
 
     pub fn unit_address(&self, index: u64) -> u64 {
         self.address + index * self.unit_bytes
     }
+}
+
+/// Prepared transform for a byte interval within a named physical allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodecField {
+    pub buffer: String,
+    pub offset: u64,
+    pub length: u64,
+    pub encoding: u32,
 }
 
 /// One rank's checkpoint storage: the row plane and the page planes in name order.
@@ -51,9 +65,24 @@ pub struct CacheGeometry {
     /// KV ids sharing physical bytes with each snapshot row, excluding execution rows.
     /// Ownership of a snapshot excludes every page in its range through GPU retirement.
     pub snapshot_pages: Vec<std::ops::Range<u32>>,
+    pub codec_fields: Vec<CodecField>,
+    pub placement: crate::offload::KvCompression,
 }
 
 impl CacheGeometry {
+    #[cfg(feature = "codec")]
+    pub fn codec_profile(&self) -> Option<[u8; 32]> {
+        self.checked_codec_profile().ok()
+    }
+
+    #[cfg(feature = "codec")]
+    pub fn checked_codec_profile(&self) -> std::result::Result<[u8; 32], String> {
+        crate::shared::codec_layout::profile(
+            self,
+            crate::shared::codec_layout::revision_for(self.placement),
+        )
+    }
+
     /// Bytes a page occupies on the GPU across every plane.
     pub fn page_bytes(&self) -> u64 {
         self.planes.iter().map(|plane| plane.unit_bytes).sum()
@@ -92,6 +121,11 @@ impl CacheGeometry {
             return Err(invalid(
                 "cache geometry requires nonempty planes and capacities",
             ));
+        }
+        if padded_bytes(self.row.unit_bytes).is_none()
+            || self.planes.iter().any(|p| padded_bytes(p.unit_bytes).is_none())
+        {
+            return Err(invalid("cache geometry plane padded byte length overflow"));
         }
         Ok(())
     }
@@ -133,10 +167,14 @@ impl Layout {
                 return Err(invalid("ranks disagree on page token count"));
             }
             let mut plane_offsets = Vec::with_capacity(rank.planes.len());
-            let mut offset = 0;
+            let mut offset = 0u64;
             for plane in &rank.planes {
                 plane_offsets.push(offset);
-                offset += plane.padded_bytes();
+                let padded = padded_bytes(plane.unit_bytes)
+                    .ok_or_else(|| invalid("plane padded byte length overflow"))?;
+                offset = offset
+                    .checked_add(padded)
+                    .ok_or_else(|| invalid("rank page byte length overflow"))?;
             }
             ranks.push(RankLayout {
                 page_offset: page_record_bytes,
@@ -145,8 +183,14 @@ impl Layout {
                 row_bytes: rank.row.unit_bytes,
                 row_offset: row_record_bytes,
             });
-            page_record_bytes += offset;
-            row_record_bytes += rank.row_record_bytes();
+            page_record_bytes = page_record_bytes
+                .checked_add(offset)
+                .ok_or_else(|| invalid("page record byte length overflow"))?;
+            let rank_row = padded_bytes(rank.row.unit_bytes)
+                .ok_or_else(|| invalid("row padded byte length overflow"))?;
+            row_record_bytes = row_record_bytes
+                .checked_add(rank_row)
+                .ok_or_else(|| invalid("row record byte length overflow"))?;
         }
         Ok(Self {
             page_tokens: first.page_tokens,
@@ -183,7 +227,12 @@ impl Layout {
 
     /// Bytes a record with `pages` tail pages and a row occupies.
     pub fn record_bytes(&self, pages: u64) -> u64 {
-        pages * self.page_record_bytes + self.row_record_bytes
+        self.record_bytes_for(pages, true)
+    }
+
+    /// Bytes a record with `pages` tail pages and an optional continuation row occupies.
+    pub fn record_bytes_for(&self, pages: u64, row: bool) -> u64 {
+        pages * self.page_record_bytes + if row { self.row_record_bytes } else { 0 }
     }
 }
 

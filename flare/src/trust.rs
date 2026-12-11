@@ -14,7 +14,7 @@
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 
 use flare_helios::runtime_core::{AuthorizedCore, CoreClaim, Publisher, VerifiedCore};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,9 @@ fn unique_profiles(publishers: Vec<Publisher>) -> Result<Vec<Publisher>> {
 #[serde(deny_unknown_fields)]
 struct Store {
     trusted: Vec<Entry>,
+    /// Imported verification profiles do not grant execution acceptance or establish identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imported: Vec<Publisher>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,22 +130,35 @@ impl Entry {
         })
     }
 }
-/// Public profiles remembered in an explicit trust store. Entries without a
-/// stored key cannot verify signatures themselves and are omitted.
+/// Imported and accepted public profiles. Acceptance entries without a stored key are omitted.
 pub fn trusted_profiles(store: Option<&Path>) -> Result<Vec<Publisher>> {
     let store = load_store(&store_path(store)?)?;
-    Ok(store.trusted.iter().filter_map(Entry::profile).collect())
+    let mut profiles = store.imported;
+    for profile in store.trusted.iter().filter_map(Entry::profile) {
+        if !profiles.iter().any(|imported| {
+            imported.fingerprint() == profile.fingerprint()
+                && imported.namespace == profile.namespace
+        }) {
+            profiles.push(profile);
+        }
+    }
+    Ok(profiles)
 }
 
-/// The verification key remembered for the claim's signer and namespace when the store holds
-/// one, so a core accepted earlier verifies without a profile or a network request.
+/// A stored verification profile for the claim's signer and namespace, including imports
+/// that have not been accepted for execution.
 pub fn remembered_profile(claim: &CoreClaim, store: Option<&Path>) -> Result<Option<Publisher>> {
     let store = load_store(&store_path(store)?)?;
     Ok(store
         .trusted
         .iter()
         .find(|e| e.fingerprint == claim.signer && e.namespace == claim.namespace)
-        .and_then(Entry::profile))
+        .and_then(Entry::profile)
+        .or_else(|| {
+            store.imported.into_iter().find(|profile| {
+                profile.fingerprint() == claim.signer && profile.namespace == claim.namespace
+            })
+        }))
 }
 fn fingerprint_valid(value: &str) -> bool {
     value.len() == 64
@@ -185,6 +201,16 @@ fn load_store(path: &Path) -> Result<Store> {
         Err(error) => return Err(error.into()),
     };
     let store: Store = toml::from_str(&bytes)?;
+    if store.imported.len() > 256 {
+        return Err("the publisher-profile limit has been reached".into());
+    }
+    let mut imported = std::collections::HashSet::new();
+    for profile in &store.imported {
+        profile.validate()?;
+        if !imported.insert((profile.fingerprint(), &profile.namespace)) {
+            return Err("duplicate imported publisher profile".into());
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     for entry in &store.trusted {
         if !fingerprint_valid(&entry.fingerprint)
@@ -218,7 +244,7 @@ fn load_store(path: &Path) -> Result<Store> {
     }
     Ok(store)
 }
-fn modify(path: &Path, update: impl FnOnce(&mut Store)) -> Result<()> {
+fn modify(path: &Path, update: impl FnOnce(&mut Store) -> Result<()>) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -226,25 +252,10 @@ fn modify(path: &Path, update: impl FnOnce(&mut Store)) -> Result<()> {
     fs::create_dir_all(parent)?;
     let mut lock_name = path.as_os_str().to_owned();
     lock_name.push(".lock");
-    #[cfg(windows)]
-    let lock = crate::windows::private_file(Path::new(&lock_name), false)?;
-    #[cfg(unix)]
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(PathBuf::from(lock_name))?;
     // The lock serializes read/modify/rename across concurrent startup processes.
-    #[cfg(unix)]
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    #[cfg(windows)]
-    crate::windows::lock(&lock)?;
+    let _lock = crate::file_lock::FileLock::exclusive(Path::new(&lock_name))?;
     let mut store = load_store(path)?;
-    update(&mut store);
+    update(&mut store)?;
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = PathBuf::from(temporary);
@@ -273,6 +284,21 @@ fn modify(path: &Path, update: impl FnOnce(&mut Store)) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+pub(crate) fn import_profile(profile: &Publisher, given: Option<&Path>) -> Result<()> {
+    profile.validate()?;
+    modify(&store_path(given)?, |store| {
+        store.imported.retain(|previous| {
+            previous.fingerprint() != profile.fingerprint()
+                || previous.namespace != profile.namespace
+        });
+        if store.imported.len() >= 256 {
+            return Err("the publisher-profile limit has been reached".into());
+        }
+        store.imported.push(profile.clone());
+        Ok(())
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -346,6 +372,14 @@ pub fn resolve_identity_for_claim(
     )?;
     profiles.extend(supplied.iter().cloned());
     let mut profiles = unique_profiles(profiles)?;
+    for profile in &store.imported {
+        if !profiles.iter().any(|existing| {
+            existing.fingerprint() == profile.fingerprint()
+                && existing.namespace == profile.namespace
+        }) {
+            profiles.push(profile.clone());
+        }
+    }
     // The publisher's repository is consulted on every load that is not offline, so a key the
     // publisher removed from publisher.json stops loading everywhere, remembered or not. When it
     // cannot be consulted, a previously confirmed identity stands.
@@ -396,6 +430,7 @@ pub struct Review {
     core: VerifiedCore,
     resolved: ResolvedIdentity,
     pub disclosure: Disclosure,
+    pub selected_deployment: Option<flare_helios::runtime_core::SelectedDeployment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,6 +453,8 @@ pub struct ReviewOptions {
     pub trust_store: Option<PathBuf>,
     pub rank: Option<usize>,
     pub tensor_parallel: Option<u32>,
+    pub deployment_id: Option<String>,
+    pub capability_selection: Option<flare_helios::runtime_core::CapabilitySelection>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -427,12 +464,10 @@ pub struct Acceptance {
 }
 
 /// Authenticate signed metadata and disclose identity without accepting terms or reading stdin.
-/// Authenticate signed metadata and disclose identity without accepting terms or reading stdin.
 pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result<Disclosure> {
-    use flare_helios::core::{container, protection, reader};
-    if reader::declared_format(root)?.as_deref() != Some(container::PAYLOAD_FORMAT) {
-        return Ok(review(root, options)?.disclosure);
-    }
+    use flare_helios::core::{protection, reader};
+    use flare_helios::runtime_core::{CoreFormat, NativeResources, verify_legacy_metadata};
+    let format = NativeResources::core_format(root)?;
     let resolved = resolve_identity_with(
         root,
         &options.publisher_keys,
@@ -440,52 +475,122 @@ pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result
         &options.hub,
         options.trust_store.as_deref(),
     )?;
-    let metadata = reader::Metadata::open(root)?;
-    let verified = protection::verify(
-        &metadata.envelope,
-        &resolved.profiles,
-        protection::Selection::Catalog,
-    )?;
-    let publisher = verified
-        .core()
-        .publisher
-        .as_ref()
-        .ok_or("core has no publisher metadata")?;
-    Ok(Disclosure {
-        fingerprint: verified.publisher().fingerprint(),
-        namespace: publisher.namespace.clone(),
-        publisher: verified.publisher().name.clone(),
-        official_source: publisher.official_source.clone(),
-        license_name: (!publisher.license_name.is_empty()).then(|| publisher.license_name.clone()),
-        license_url: (!publisher.license_link.is_empty()).then(|| publisher.license_link.clone()),
-        identity: resolved.identity,
-        remembered: resolved.remembered.is_some(),
-    })
+    match format {
+        CoreFormat::Payload => {
+            let metadata = reader::Metadata::open(root)?;
+            let verified = protection::verify_metadata(
+                &metadata,
+                &resolved.profiles,
+                protection::Selection::Catalog,
+            )?;
+            let publisher = verified
+                .core()
+                .publisher
+                .as_ref()
+                .ok_or("core has no publisher metadata")?;
+            Ok(Disclosure {
+                fingerprint: verified.publisher().fingerprint(),
+                namespace: publisher.namespace.clone(),
+                publisher: verified.publisher().name.clone(),
+                official_source: publisher.official_source.clone(),
+                license_name: (!publisher.license_name.is_empty())
+                    .then(|| publisher.license_name.clone()),
+                license_url: (!publisher.license_link.is_empty())
+                    .then(|| publisher.license_link.clone()),
+                identity: resolved.identity,
+                remembered: resolved.remembered.is_some(),
+            })
+        }
+        CoreFormat::Legacy => {
+            let verified = verify_legacy_metadata(root, &resolved.profiles, options.rank)?;
+            Ok(Disclosure {
+                fingerprint: verified.publisher.fingerprint(),
+                namespace: verified.publisher.namespace.clone(),
+                publisher: verified.publisher.name,
+                official_source: verified.official_source,
+                license_name: verified
+                    .license
+                    .as_ref()
+                    .and_then(|license| (!license.name.is_empty()).then(|| license.name.clone())),
+                license_url: verified
+                    .license
+                    .as_ref()
+                    .and_then(|license| (!license.link.is_empty()).then(|| license.link.clone())),
+                identity: resolved.identity,
+                remembered: resolved.remembered.is_some(),
+            })
+        }
+    }
 }
 
-pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
-    let resolved = resolve_identity(
+/// Read the authenticated model ID and serving aliases from a core's catalog before
+/// selecting a deployment so model-scoped configuration defaults can apply first.
+pub fn catalog_model_names(root: &Path, options: &ReviewOptions) -> Result<Vec<String>> {
+    let resolved = resolve_identity_with(
         root,
         &options.publisher_keys,
+        &options.profiles,
         &options.hub,
         options.trust_store.as_deref(),
     )?;
-    let core = match options.tensor_parallel {
-        Some(size)
-            if matches!(
-                flare_helios::runtime_core::NativeResources::core_format(root),
-                Ok(flare_helios::runtime_core::CoreFormat::Payload)
-            ) =>
-        {
-            let rank = options
-                .rank
-                .map(u32::try_from)
-                .transpose()
-                .map_err(|_| "rank exceeds the core rank domain")?;
-            VerifiedCore::open_tensor_parallel(root, &resolved.profiles, size, rank)
+    VerifiedCore::catalog_model_names(root, &resolved.profiles).map_err(|e| e.to_string().into())
+}
+
+/// Authenticate the selected core, retaining its resource owners until consent.
+pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
+    let resolved = resolve_identity_with(
+        root,
+        &options.publisher_keys,
+        &options.profiles,
+        &options.hub,
+        options.trust_store.as_deref(),
+    )?;
+    let is_payload = matches!(
+        flare_helios::runtime_core::NativeResources::core_format(root),
+        Ok(flare_helios::runtime_core::CoreFormat::Payload)
+    );
+    let rank_u32 = options
+        .rank
+        .map(u32::try_from)
+        .transpose()
+        .map_err(|_| "rank exceeds the core rank domain")?;
+    let (core, selected_deployment) = if let Some(deployment_id) = &options.deployment_id {
+        if !is_payload {
+            return Err("--deployment applies only to payload-format cores".into());
         }
-        _ => VerifiedCore::open(root, &resolved.profiles, options.rank),
-    }?;
+        let verified =
+            VerifiedCore::open_deployment_id(root, &resolved.profiles, deployment_id, rank_u32)?;
+        if let Some(expected_tp) = options.tensor_parallel {
+            let actual_tp = verified
+                .identity()
+                .map_err(|e| e.to_string())?
+                .tensor_parallel;
+            if actual_tp > 0 && actual_tp != expected_tp {
+                return Err(format!(
+                    "deployment {deployment_id:?} has tensor-parallel size {actual_tp}, but --tensor-parallel requested {expected_tp}"
+                )
+                .into());
+            }
+        }
+        (verified, None)
+    } else if let Some(selection) = &options.capability_selection {
+        VerifiedCore::open_for_capabilities(
+            root,
+            &resolved.profiles,
+            selection,
+            options.tensor_parallel,
+            options.rank,
+        )?
+    } else if let Some(size) = options.tensor_parallel
+        && is_payload
+    {
+        (
+            VerifiedCore::open_tensor_parallel(root, &resolved.profiles, size, rank_u32)?,
+            None,
+        )
+    } else {
+        (VerifiedCore::open(root, &resolved.profiles, options.rank)?, None)
+    };
     let disclosure = Disclosure {
         fingerprint: resolved.claim.signer.clone(),
         namespace: resolved.claim.namespace.clone(),
@@ -500,6 +605,7 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         core,
         resolved,
         disclosure,
+        selected_deployment,
     })
 }
 
@@ -553,6 +659,7 @@ impl Review {
                         && previous.namespace == entry.namespace)
                 });
                 store.trusted.push(entry);
+                Ok(())
             })?;
         }
         Ok((authorized, publisher))
@@ -566,7 +673,11 @@ pub fn revoke(fingerprint: &str, given: Option<&Path>) -> Result<()> {
     modify(&store_path(given)?, |store| {
         store
             .trusted
-            .retain(|entry| entry.fingerprint != fingerprint)
+            .retain(|entry| entry.fingerprint != fingerprint);
+        store
+            .imported
+            .retain(|profile| profile.fingerprint() != fingerprint);
+        Ok(())
     })?;
     Ok(())
 }
@@ -582,6 +693,58 @@ mod tests {
             public_key: [7; 32],
             development: true,
         }
+    }
+
+    #[test]
+    fn imported_profiles_are_deduplicated_and_revoked_without_accepting_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.toml");
+        let publisher = development_publisher();
+        fs::write(&path, "trusted = []\n").unwrap();
+        assert!(trusted_profiles(Some(&path)).unwrap().is_empty());
+        import_profile(&publisher, Some(&path)).unwrap();
+        import_profile(&publisher, Some(&path)).unwrap();
+        let store = load_store(&path).unwrap();
+        assert!(store.trusted.is_empty());
+        assert_eq!(store.imported, vec![publisher.clone()]);
+        assert_eq!(
+            trusted_profiles(Some(&path)).unwrap(),
+            vec![publisher.clone()]
+        );
+        revoke(&publisher.fingerprint(), Some(&path)).unwrap();
+        assert!(trusted_profiles(Some(&path)).unwrap().is_empty());
+        assert!(load_store(&path).unwrap().trusted.is_empty());
+    }
+
+    #[test]
+    fn supplied_profiles_take_precedence_over_imported_display_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trust.toml");
+        let publisher = development_publisher();
+        import_profile(&publisher, Some(&path)).unwrap();
+        let empty = directory.path().join("empty.json");
+        fs::write(&empty, "[]").unwrap();
+        let claim = CoreClaim {
+            signer: publisher.fingerprint(),
+            namespace: publisher.namespace.clone(),
+            official_source: "local-development".into(),
+            development: true,
+        };
+        let mut supplied = publisher;
+        supplied.name = "Preparation host signer".into();
+        let resolved = resolve_identity_for_claim(
+            claim,
+            &[empty],
+            std::slice::from_ref(&supplied),
+            &crate::options::HubOptions {
+                offline: true,
+                ..Default::default()
+            },
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(resolved.profiles, vec![supplied]);
+        assert!(resolved.remembered.is_none());
     }
 
     #[test]
@@ -708,6 +871,34 @@ mod tests {
             .to_string();
         assert!(error.contains("conflicting identities"), "{error}");
     }
+
+    #[test]
+    fn review_key_profile_rejects_unknown_container_format() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("model.safetensors");
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "unknown-format"},
+            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+        }))
+        .unwrap();
+        header.resize(4088, b' ');
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        let options = ReviewOptions {
+            trust_store: Some(dir.path().join("trust.toml")),
+            ..Default::default()
+        };
+        for root in [file_path.as_path(), dir.path()] {
+            let err = review_key_profile(root, &options).unwrap_err();
+            assert!(
+                err.to_string().contains("not a Flare safetensors core"),
+                "{err}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -730,14 +921,19 @@ mod windows_tests {
                             public_key: None,
                             name: None,
                             identity: None,
-                        })
+                        });
+                        Ok(())
                     })
                     .unwrap()
                 });
             }
         });
         assert_eq!(load_store(&path).unwrap().trusted.len(), 8);
-        modify(&path, |store| store.trusted.clear()).unwrap();
+        modify(&path, |store| {
+            store.trusted.clear();
+            Ok(())
+        })
+        .unwrap();
         assert!(load_store(&path).unwrap().trusted.is_empty());
         fs::remove_dir_all(directory).unwrap();
     }

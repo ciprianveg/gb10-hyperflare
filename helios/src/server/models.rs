@@ -30,6 +30,14 @@ struct ModelCatalog {
     ollama_info: Value,
 }
 
+pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
+    served_names
+        .iter()
+        .find(|name| !name.is_empty())
+        .map(String::as_str)
+        .unwrap_or(&model.model_id)
+}
+
 impl ModelCatalog {
     fn new(
         model: &ModelConfig,
@@ -41,10 +49,7 @@ impl ModelCatalog {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let id = served_names
-            .iter()
-            .find(|name| !name.is_empty())
-            .unwrap_or(&model.model_id);
+        let id = response_name(model, served_names);
         let names = std::iter::once(&model.model_id)
             .chain(served_names)
             .filter(|name| !name.is_empty())
@@ -64,6 +69,24 @@ impl ModelCatalog {
                 .ok()
             })
             .flatten();
+        let core_parameters: Vec<_> = model
+            .contract
+            .core_parameters
+            .iter()
+            .map(|parameter| {
+                let range = parameter.range.map(|range| {
+                    crate::model::contract::CoreParameterRange {
+                        min: crate::model::contract::canonical_core_parameter(range.min),
+                        max: crate::model::contract::canonical_core_parameter(range.max),
+                    }
+                });
+                json!({
+                    "name": &parameter.name,
+                    "default": crate::model::contract::canonical_core_parameter(parameter.default_value),
+                    "range": range,
+                })
+            })
+            .collect();
         // Match vLLM's ModelCard / ModelPermission wire fields while
         // advertising only features supported by this server.
         let card = json!({
@@ -97,6 +120,7 @@ impl ModelCatalog {
                 "sampling_defaults": model.sampling_defaults,
                 "thinking_token_budget": thinking_token_budget,
                 "sampling_ranges": model.sampling_ranges,
+                "core_parameters": core_parameters,
                 "max_images_per_prompt": limits.map_or(0, |l| l.max_images),
                 "max_image_tokens_per_prompt": limits.map_or(0, |l| l.max_image_tokens_per_prompt()),
                 "image_feature_window_tokens": model.contract.vision.features_per_request,
@@ -294,8 +318,6 @@ mod tests {
             speculative_fixed_width: None,
             speculative_token_capacity: 512,
             decode_weight_bytes: 0,
-            history_drafts: false,
-            speculative_proposal_source: Default::default(),
         }
     }
 
@@ -316,6 +338,37 @@ mod tests {
         assert_eq!(
             text["flare"]["sampling_ranges"],
             json!(model.sampling_ranges)
+        );
+        assert_eq!(text["flare"]["core_parameters"], json!([]));
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "gain".into(),
+                default_value: -0.,
+                range: Some(crate::model::contract::CoreParameterRange {
+                    min: -0.,
+                    max: 1.,
+                }),
+            },
+            crate::model::contract::CoreParameter {
+                name: "residual_gain".into(),
+                default_value: 0.25,
+                range: None,
+            },
+        ];
+        let parameter_card = ModelCatalog::new(&model, &[], None).card;
+        assert_eq!(
+            parameter_card["flare"]["core_parameters"],
+            json!([
+                {"name":"gain","default":0.,"range":{"min":0.,"max":1.}},
+                {"name":"residual_gain","default":0.25,"range":null},
+            ])
+        );
+        assert_eq!(
+            parameter_card["flare"]["core_parameters"][0]["default"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            0.0f64.to_bits()
         );
         assert_eq!(text["flare"]["input_modalities"], json!(["text"]));
         assert_eq!(text["flare"]["output_modalities"], json!(["text"]));
@@ -434,6 +487,8 @@ mod tests {
                         kind: ToolParserKind::QwenCoder,
                         wrapping_newlines: 0,
                         tag_separator: String::new(),
+                        open: String::new(),
+                        close: String::new(),
                     });
                     model.contract.frontend.reasoning = thinking.then(|| ReasoningParser {
                         kind: ReasoningParserKind::ThinkTags,

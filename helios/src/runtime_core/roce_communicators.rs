@@ -301,10 +301,63 @@ mod tests {
             assert_eq!(old_deployment.cluster.unwrap().world,16);
             assert_eq!(old_rank.deployment_id,old_deployment.deployment_id);
             assert_eq!(require_cluster_transport(old_rank.roce.as_ref()).is_ok(),!repeated);
-            let current=core::RankBody::decode(rank.encode_to_vec().as_slice()).unwrap();
+            let current=crate::core::schema::decode_rank_body(rank.encode_to_vec().as_slice()).unwrap();
             assert_eq!(normalize(current.roce,current.roce_communicators,Some(&cluster(0))).unwrap()[0]
                 .transport.as_ref().unwrap(),&t);
         }
+    }
+
+    #[test]
+    fn payload_legacy_and_current_communicator_tags_coexist_with_external_extents() {
+        use crate::core::schema::{decode_rank_body, wire as core};
+
+        let rank = core::RankBody {
+            rank: 0,
+            deployment_id: "dep".into(),
+            roce_communicators: vec![
+                comm("tp", (0..16).collect(), 0, 0x10000),
+                comm("dcp-a", (0..8).collect(), 0, 0x20000),
+            ],
+            ..Default::default()
+        };
+        let encoded = rank.encode_to_vec();
+        let current = decode_rank_body(&encoded).unwrap();
+        assert_eq!(current.roce_communicators.len(), 2);
+
+        let mut legacy = encoded;
+        let keys = legacy
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, bytes)| (bytes == [0xa2, 0x01]).then_some(index))
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            legacy[key] = 0x92;
+        }
+        let old = decode_rank_body(&legacy).unwrap();
+        assert_eq!(old.roce_communicators.len(), 2);
+        assert!(old.external_extents.is_empty());
+
+        let extent = core::ExternalExtentTable {
+            channel: "weights".into(),
+            segments: vec![],
+            directory: Some(core::PayloadUse {
+                slice: Some(core::PayloadSlice {
+                    payload_id: vec![7; 32],
+                    offset: 0,
+                    nbytes: 24,
+                }),
+                role: core::PayloadRole::Weights as i32,
+            }),
+        };
+        let upstream = core::RankBody {
+            external_extents: vec![extent],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded = decode_rank_body(&upstream).unwrap();
+        assert_eq!(decoded.external_extents.len(), 1);
+        assert!(decoded.roce_communicators.is_empty());
     }
 
     #[test]

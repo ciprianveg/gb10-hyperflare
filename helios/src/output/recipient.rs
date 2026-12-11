@@ -127,6 +127,9 @@ impl RecipientOutput {
             match self.state {
                 State::Header => {
                     let Some(at) = self.buffer.find(MESSAGE) else {
+                        if self.buffer.len() + self.header.len() > 1 << 20 {
+                            return Err("recipient header exceeds the 1 MiB parser bound".into());
+                        }
                         break;
                     };
                     if self.buffer.starts_with(START) {
@@ -168,6 +171,9 @@ impl RecipientOutput {
                         .filter_map(|m| self.buffer.find(m).map(|at| (at, m)))
                         .min_by_key(|(at, _)| *at);
                     if matches!(self.state, State::Tool) {
+                        if self.buffer.len() > 1 << 20 {
+                            return Err("recipient tool call exceeds the 1 MiB parser bound".into());
+                        }
                         let Some((at, marker)) = boundary else { break };
                         let body = unescape(&self.buffer[..at]);
                         for (name, arguments) in self.parse_calls(&body)? {
@@ -328,9 +334,11 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             .iter()
             .filter_map(|t| t.get("function"))
             .find(|f| f["name"] == name);
-        let properties = function
-            .and_then(|f| f.get("parameters"))
-            .and_then(|p| p.get("properties"));
+        let parameters = function.and_then(|f| f.get("parameters"));
+        let properties = parameters.and_then(|p| p.get("properties"));
+        let additional_properties = parameters
+            .and_then(|p| p.get("additionalProperties"))
+            .filter(|v| v.is_object() || v.as_bool() == Some(true));
         let mut args = Map::new();
         loop {
             rest = rest.trim_start();
@@ -351,10 +359,10 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             let (raw, tail) = tail
                 .split_once("</atem:parameter>")
                 .ok_or("unterminated ATEM parameter")?;
-            args.insert(
-                key.clone(),
-                super::chatml::parameter_value(raw, properties.and_then(|p| p.get(&key)))?,
-            );
+            let schema = properties
+                .and_then(|p| p.get(&key))
+                .or(additional_properties);
+            args.insert(key.clone(), super::chatml::parameter_value(raw, schema)?);
             rest = tail;
         }
         calls.push((
@@ -606,5 +614,78 @@ mod tests {
         parser.push(Input::Token(2)).unwrap();
         parser.push(Input::Text("<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>")).unwrap();
         assert!(parser.finish(Termination::Eos).is_err());
+    }
+
+    #[test]
+    fn header_and_tool_buffers_enforce_one_mib_bound() {
+        let oversized = "x".repeat((1 << 20) + 1);
+        let mut header_parser = parser();
+        let error = header_parser
+            .push(Input::Text(&oversized))
+            .err()
+            .expect("oversized recipient header must fail");
+        assert!(error.to_string().contains("1 MiB"), "{error}");
+
+        let mut tool_parser = parser();
+        tool_parser.push(Input::Text(" to=tool")).unwrap();
+        tool_parser.push(Input::Token(2)).unwrap();
+        tool_parser.push(Input::Text("<|message|>")).unwrap();
+        let error = tool_parser
+            .push(Input::Text(&oversized))
+            .err()
+            .expect("oversized recipient tool call must fail");
+        assert!(error.to_string().contains("1 MiB"), "{error}");
+    }
+
+    #[test]
+    fn atem_unconstrained_schemas_preserve_nested_and_top_level_json_values() {
+        let tools = [json!({
+            "type": "function",
+            "function": {
+                "name": "apply_filters",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": {"type": "string"},
+                                    "value": {}
+                                }
+                            }
+                        },
+                        "payload": {},
+                        "label": {"type": "string"}
+                    },
+                    "additionalProperties": true
+                }
+            }
+        })];
+        let body = concat!(
+            "<atem:function_calls><atem:invoke name=\"apply_filters\">",
+            "<atem:parameter name=\"filters\">",
+            r#"[{"column":"name","value":["user_input"]},{"column":"type","value":["SPAN"]}]"#,
+            "</atem:parameter>",
+            "<atem:parameter name=\"payload\">[\"x\"]</atem:parameter>",
+            "<atem:parameter name=\"label\">[\"keep_string\"]</atem:parameter>",
+            "<atem:parameter name=\"extra\">plain text</atem:parameter>",
+            "</atem:invoke></atem:function_calls>"
+        );
+        let calls = parse_atem(body, &tools).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1).unwrap(),
+            json!({
+                "filters": [
+                    {"column": "name", "value": ["user_input"]},
+                    {"column": "type", "value": ["SPAN"]}
+                ],
+                "payload": ["x"],
+                "label": "[\"keep_string\"]",
+                "extra": "plain text"
+            })
+        );
     }
 }

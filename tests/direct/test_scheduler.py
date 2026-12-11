@@ -41,9 +41,8 @@ def layout(**overrides):
             source, name = b["source"], b["buffer"]
             width = {p.SAMPLING_PARAMETERS: 6, p.EOS_TOKEN_IDS: 8, p.LIVE_STATE_ROWS: 8,
                      p.PROMPT_HISTOGRAM: values["vocabulary"], p.GRAMMAR_MASK: -(-values["vocabulary"] // 32),
-                     p.PAGE_TABLE: values["table_width"], p.COPY_TOKEN_IDS: 7,
-                     p.COPY_GRAMMAR_MASK: 8 * -(-values["vocabulary"] // 32), p.PROMPT_POSITION: 3}.get(source, 1)
-            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or name.startswith("copy_") and source in (p.COPY_TOKEN_IDS, p.COPY_CONSUMED_TOKENS, p.COPY_GENERATION) or source == p.PROMPT_POSITION else np.int32
+                     p.PAGE_TABLE: values["table_width"], p.PROMPT_POSITION: 3}.get(source, 1)
+            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or source == p.PROMPT_POSITION else np.int32
             rows = values["prefill_chunk"] if b["indexing"] == p.PACKED_TOKEN else values["capacity"]
             shape = (1,) if b["indexing"] == p.SCALAR else (rows, width) if width > 1 else (rows,)
             if name not in specs or np.prod(shape) > np.prod(specs[name][1]):
@@ -596,9 +595,9 @@ def test_layout_reads_complete_catalog_and_retains_all_c32_p128_shapes():
                             for name, bindings in fixture.bindings.items()]))
     actual = Layout.of(SimpleNamespace(server_config=config, buffers=buffers,
                                        signatures=signatures, max_active=32))
-    assert actual.graphs == graphs and len(actual.packed_shapes) == 34
+    assert actual.graphs == graphs and len(actual.packed_shapes) == len(shapes) == 40
     assert all(lag == 1 for lag in actual.completion_cursors.values())
-    assert len(actual.confidence_widths) == 28
+    assert len(actual.confidence_widths) == 33
     scheduler = Scheduler(actual, prefix_cache=False)
     requests = [request(i, [10, 11], limit=20) for i in range(32)]
     for current in requests:
@@ -660,3 +659,366 @@ def test_core_token_capacity_bounds_packed_upload_and_publication(width):
     assert requests[1].generated == [42] + tokens[:9] and requests[1].done
     assert requests[0].acceptance.expected(width) == width
     assert len(requests[0].acceptance.expectations(width)) == width + 1
+
+
+def test_terminal_prefill_selects_last_chunk_and_tail_window_with_fallback():
+    base = layout()
+    # Without terminal_prefill graphs, all chunks fall back to normal prefill.
+    assert base.terminal_prefill_window == 0
+    assert base.prefill_kind(0, 512, 512) == "prefill"
+
+    graphs = dict(base.graphs)
+    graphs[("terminal_prefill", 1, 256)] = "terminal_prefill256"
+    graphs[("terminal_prefill", 1, 512)] = "terminal_prefill512"
+    with_terminal = layout(graphs=graphs)
+    assert with_terminal.terminal_prefill_window == 128
+    # 1536 = 3 * 512: chunks 0 and 1 are prefill, chunk 2 is terminal_prefill.
+    assert with_terminal.prefill_kind(0, 512, 1536) == "prefill"
+    assert with_terminal.prefill_kind(512, 512, 1536) == "prefill"
+    assert with_terminal.prefill_kind(1024, 512, 1536) == "terminal_prefill"
+    # 640 = 512 + 128: chunk 0 leaves 128 <= window -> terminal_prefill; chunk 1 falls back to prefill128.
+    assert with_terminal.prefill_kind(0, 512, 640) == "terminal_prefill"
+    assert with_terminal.prefill_kind(512, 128, 640) == "prefill"
+    # 641 = 512 + 129: chunk 0 leaves 129 > window -> prefill; chunk 1 uses terminal_prefill256.
+    assert with_terminal.prefill_kind(0, 512, 641) == "prefill"
+    assert with_terminal.prefill_kind(512, 129, 641) == "terminal_prefill"
+
+    scheduler = Scheduler(with_terminal, prefix_cache=False)
+    req = request(1, [i % VOCABULARY for i in range(1536)], limit=2, seed=1)
+    scheduler.submit(req)
+    init = scheduler.plan()
+    scheduler.complete(init, records(scheduler, init, {req: (1, 0, [], 0)}))
+    observed = []
+    for consumed, emitted in ((512, []), (1024, []), (1536, [42])):
+        step = scheduler.plan()
+        observed.append((step.kind, step.graph, step.lanes[0].tokens, uploads(scheduler, step)["sample_enabled"][0][0]))
+        scheduler.complete(step, records(scheduler, step, {req: (1, consumed, emitted, 0)}))
+    assert observed == [
+        ("prefill", "prefill512", 512, 0),
+        ("prefill", "prefill512", 512, 0),
+        ("terminal_prefill", "terminal_prefill512", 512, 1),
+    ]
+    assert req.phase == "decode" and req.generated == [42]
+
+
+def test_terminal_prefill_contract_and_signature():
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+    from ignition.preparation.execution import GraphSignature
+
+    sig = GraphSignature("terminal_prefill", 1, 256, ("token_ids", "sample_enabled", "query_lengths"))
+    assert sig.kind == "terminal_prefill"
+    inputs = {"terminal_prefill": c.text_inputs("terminal_prefill")}
+    contracts = c.graph_contracts(
+        {"terminal_prefill256": sig},
+        inputs,
+        continuation=c.state_view("state_pool", 64),
+        pending=c.state_view("request_pending_token", 8),
+        embedding_tables=(0, 1),
+    )
+    assert len(contracts) == 1
+    assert contracts[0]["kind"] == p.TERMINAL_PREFILL == 14
+    assert contracts[0]["embedding_tables"] == [0, 1]
+    assert contracts[0]["pending_token"] is not None
+
+
+def _core_parameter_layout(
+    *,
+    default=0.0,
+    minimum=None,
+    maximum=None,
+    indexing=None,
+    rows=None,
+    column=False,
+    contiguity=True,
+    tensor="",
+    omit_graph=None,
+    extra_graph_kind=None,
+):
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+
+    base = layout()
+    indexing = p.REQUEST_ROW if indexing is None else indexing
+    param = c.core_parameter("alpha", default, minimum=minimum, maximum=maximum)
+    bindings = {name: list(fields) for name, fields in base.bindings.items()}
+    graph_kinds = {name: key[0] for key, name in base.graphs.items()}
+    text_forward = {"prefill", "terminal_prefill", "scored_prefill", "resume", "decode", "speculative", "mixed"}
+    param_binding = c.binding("request_alpha", p.CORE_PARAMETER, indexing, tensor=tensor, parameter="alpha")
+    for name in bindings:
+        if graph_kinds.get(name) in text_forward and name != omit_graph:
+            bindings[name].append(param_binding)
+        elif extra_graph_kind is not None and graph_kinds.get(name) == extra_graph_kind:
+            bindings[name].append(param_binding)
+    specs = dict(base.buffer_specs)
+    row_count = base.capacity if rows is None else rows
+    specs["request_alpha"] = (np.dtype(np.float32), (row_count, 1) if column else (row_count,))
+    return Layout(
+        capacity=base.capacity,
+        max_active=base.max_active,
+        context=base.context,
+        page_tokens=base.page_tokens,
+        table_width=base.table_width,
+        pages=base.pages,
+        snapshots=base.snapshots,
+        prefill_chunk=base.prefill_chunk,
+        vocabulary=base.vocabulary,
+        eos=base.eos,
+        graphs=base.graphs,
+        bindings=bindings,
+        buffer_specs=specs,
+        page_views=base.page_views,
+        widths=base.widths,
+        fixed_width=base.fixed_width,
+        state_rows_per_request=base.state_rows_per_request,
+        draft_pages=base.draft_pages,
+        record_fields=base.record_fields,
+        confidence_widths=base.confidence_widths,
+        completion_cursors=base.completion_cursors,
+        buffer_contiguity={"request_alpha": contiguity},
+        core_parameters=(param,),
+    )
+
+
+def test_layout_constructor_preserves_positional_fields_and_keeps_extensions_keyword_only():
+    import inspect
+
+    parameters = inspect.signature(Layout).parameters
+    assert parameters["buffer_contiguity"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameters["core_parameters"].kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_core_parameter_helper_validates_and_reaches_wire_contract():
+    from google.protobuf import json_format
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+
+    assert p.CORE_PARAMETER == 43
+    param = c.core_parameter("gain", -0.0, minimum=-0.0, maximum=1.5)
+    assert param == {"name": "gain", "default_value": 0.0, "range": {"min": 0.0, "max": 1.5}}
+    assert np.float32(param["default_value"]).view(np.uint32) == 0
+
+    unbounded = c.core_parameter("offset", 0.25)
+    assert unbounded == {"name": "offset", "default_value": 0.25}
+
+    param_binding = c.binding("request_gain", p.CORE_PARAMETER, p.REQUEST_ROW, parameter="gain")
+    plain_binding = c.binding("row_slot_ids", p.REQUEST_SLOT)
+    assert "parameter" not in plain_binding
+    declaring = c.model_contract(
+        vocabulary=100,
+        page_tokens=64,
+        page_tables=[],
+        regions=[],
+        graphs=[{"graph": "decode1", "kind": p.DECODE, "inputs": [param_binding], "state": [], "state_rows_per_request": 1}],
+        frontend=c.frontend(tools=p.QWEN_CODER, assistant_marker="<assistant>", message_end_markers=[], prefix_boundary=None),
+        core_parameters=[param, unbounded],
+    )
+    wire = json_format.ParseDict(declaring, p.ModelContract())
+    assert [(a.name, a.default_value, a.HasField("range")) for a in wire.core_parameters] == [
+        ("gain", 0.0, True),
+        ("offset", 0.25, False),
+    ]
+    assert wire.graphs[0].inputs[0].source == p.CORE_PARAMETER
+    assert wire.graphs[0].inputs[0].parameter == "gain"
+
+    plain = c.model_contract(
+        vocabulary=100,
+        page_tokens=64,
+        page_tables=[],
+        regions=[],
+        graphs=[{"graph": "decode1", "kind": p.DECODE, "inputs": [plain_binding], "state": [], "state_rows_per_request": 1}],
+        frontend=c.frontend(tools=p.QWEN_CODER, assistant_marker="<assistant>", message_end_markers=[], prefix_boundary=None),
+    )
+    assert "core_parameters" not in plain
+    plain_wire = json_format.ParseDict(plain, p.ModelContract())
+    assert list(plain_wire.core_parameters) == []
+    assert plain_wire.graphs[0].inputs[0].parameter == ""
+
+    for bad in [
+        lambda: c.core_parameter("", 0.0),
+        lambda: c.core_parameter("gain", True),
+        lambda: c.core_parameter("gain", float("nan")),
+        lambda: c.core_parameter("gain", float("inf")),
+        lambda: c.core_parameter("gain", 1e-100),
+        lambda: c.core_parameter("gain", 0.5, minimum=0.0),
+        lambda: c.core_parameter("gain", 2.0, minimum=0.0, maximum=1.0),
+        lambda: c.core_parameter("gain", 0.5, minimum=1.0, maximum=0.0),
+    ]:
+        with pytest.raises(ValueError):
+            bad()
+
+
+def test_direct_core_parameter_bindings_require_every_text_forward_graph_and_forbid_maintenance_graphs():
+    _core_parameter_layout()
+    with pytest.raises(ValueError, match="every selected text forward graph"):
+        _core_parameter_layout(omit_graph="prefill128")
+    for forbidden in ("init", "restore", "snapshot"):
+        with pytest.raises(ValueError, match="text forward graphs"):
+            _core_parameter_layout(extra_graph_kind=forbidden)
+
+
+def test_direct_packing_and_checkpoint_isolation_for_core_parameters():
+    from ignition.preparation import runtime_core_pb2 as p
+
+    for indexing in (p.SUBMISSION_ROW, p.ACTIVE_ROW, p.REQUEST_ROW):
+        lay = _core_parameter_layout(default=0.25, minimum=0.0, maximum=1.0, indexing=indexing)
+        sched = Scheduler(lay)
+        req = Request(1, [1, 2, 3, 4], 4, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 2.0})
+        sched.submit(req)
+        assert req.core_parameters["alpha"] == 1.0
+        with pytest.raises(TypeError):
+            req.core_parameters["alpha"] = 0.0
+
+        init = sched.plan()
+        assert init.kind == "init"
+        assert "request_alpha" not in {name for name, _, _ in sched.pack(init)}
+        sched.complete(init, respond(sched, init))
+
+        prefill = sched.plan()
+        assert prefill.kind == "prefill"
+        packed = {
+            name: np.frombuffer(data, dtype=np.float32).tolist()
+            for name, _, data in sched.pack(prefill)
+            if name == "request_alpha"
+        }
+        expected = [1.0, 0.0, 0.0, 0.0] if indexing == p.SUBMISSION_ROW else [1.0]
+        assert packed["request_alpha"] == expected
+
+    # Two requests with different core-parameter values do not reuse each other's checkpoints or coalesce captures.
+    lay = _core_parameter_layout(default=0.25, minimum=0.0, maximum=1.0)
+    sched = Scheduler(lay)
+    prompt = [10] * 300
+    r1 = Request(1, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.25})
+    r2 = Request(2, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.75})
+    sched.submit(r1)
+    sched.submit(r2)
+    while not (r1.phase == "decode" and r2.phase == "decode"):
+        step = sched.plan()
+        assert step is not None
+        sched.complete(step, respond(sched, step))
+    assert len(sched.cache) == 2
+
+    # A third request matching r2's parameter hits r2's checkpoint; a fourth with 0.5 misses both.
+    r3 = Request(3, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.75})
+    r4 = Request(4, prompt, 64, SamplingParameters(temperature=1.0, top_p=0.95), core_parameters={"alpha": 0.5})
+    sched.submit(r3)
+    sched.submit(r4)
+    sched._admit()
+    assert r3.reused == len(prompt)
+    assert r4.reused == 0
+
+
+def test_direct_server_core_parameters_and_model_card():
+    from ignition.direct.server import _core_parameters
+
+    lay = _core_parameter_layout(default=0.25, minimum=0.0, maximum=1.0)
+    body = {"messages": [{"role": "user", "content": "hi"}], "core_parameters": {"alpha": 2.0}}
+    before = dict(body)
+    assert _core_parameters(body, lay) == {"alpha": 1.0}
+    assert body == before
+    assert _core_parameters({"core_parameters": None}, lay) == {"alpha": 0.25}
+    assert _core_parameters({}, lay) == {"alpha": 0.25}
+    assert _core_parameters({"core_parameters": {"alpha": -0.0}}, lay)["alpha"] == 0.0
+    for invalid in [
+        {"core_parameters": []},
+        {"core_parameters": {"unknown": 0.5}},
+        {"core_parameters": {"alpha": True}},
+        {"core_parameters": {"alpha": "0.5"}},
+        {"core_parameters": {"alpha": 1e100}},
+        {"core_parameters": {"alpha": 1e-100}},
+    ]:
+        with pytest.raises(AdmissionError):
+            _core_parameters(invalid, lay)
+
+
+def test_direct_core_parameter_destination_buffer_validation():
+    from types import SimpleNamespace
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+    from ignition.preparation.execution import GraphSignature
+
+    _core_parameter_layout(column=True)
+    with pytest.raises(ValueError):
+        _core_parameter_layout(tensor="some_tensor")
+    with pytest.raises(ValueError):
+        _core_parameter_layout(rows=1)
+    with pytest.raises(ValueError):
+        _core_parameter_layout(column=True, contiguity=False)
+    with pytest.raises(ValueError):
+        _core_parameter_layout(column=True, contiguity=None)
+
+    lay = layout()
+    param = c.core_parameter("alpha", 0.0)
+    first_graph = "prefill128"
+    param_binding = c.binding("request_alpha", p.CORE_PARAMETER, p.REQUEST_ROW, parameter="alpha")
+    inputs_with = list(lay.bindings[first_graph]) + [param_binding]
+    inputs_plain = list(lay.bindings[first_graph])
+
+    class FakeTensor:
+        def __init__(self, arr):
+            self.arr, self.shape, self.dtype = arr, arr.shape, "torch.float32"
+
+        def numel(self):
+            return self.arr.size
+
+    def model(buffer, declared):
+        return SimpleNamespace(
+            server_config={
+                "max_sequence_tokens": 4096,
+                "pages": 64,
+                "snapshots": 2,
+                "prefill_chunk_size": 512,
+                "model_contract": {
+                    "vocabulary": 1000,
+                    "cache": {"page_tokens": 256, "page_tables": [{"buffer": "page_tables", "page_offset": 0}]},
+                    "graphs": [{"graph": first_graph, "inputs": inputs_with if declared else inputs_plain, "state_rows_per_request": 1}],
+                    "core_parameters": [param] if declared else [],
+                },
+                "frontend": {"eos_token_ids": [7]},
+            },
+            buffers={
+                "row_slot_ids": FakeTensor(np.zeros(4, dtype=np.int32)),
+                "page_tables": np.zeros((64, 16), dtype=np.int32),
+                "completion_records": np.zeros((4, 32), dtype=np.int64),
+                "request_alpha": buffer,
+            },
+            signatures={first_graph: GraphSignature("prefill", 1, 128)},
+            max_active=4,
+        )
+
+    backing = np.zeros(19, dtype=np.uint8)
+    column = backing[:16].view(np.float32).reshape(4, 1)
+    assert Layout.of(model(column, True)).buffer_contiguity["request_alpha"] is True
+    strided = np.lib.stride_tricks.as_strided(column, shape=(4, 1), strides=(5, 4))
+    with pytest.raises(ValueError, match="one named FP32 value per request row"):
+        Layout.of(model(strided, True))
+    opaque = FakeTensor(np.zeros(4, dtype=np.float32))
+    with pytest.raises(ValueError, match="one named FP32 value per request row"):
+        Layout.of(model(opaque, True))
+    assert "request_alpha" not in Layout.of(model(opaque, False)).buffer_contiguity
+
+
+def test_wire_fp32_binary32_boundaries_and_type_gate():
+    import math
+
+    from ignition.preparation.contract import wire_fp32
+
+    f32_max = float(np.finfo(np.float32).max)
+    assert math.copysign(1.0, wire_fp32(-0.0)) == 1.0
+    assert wire_fp32(f32_max) == f32_max
+    assert wire_fp32(2**-149) == float(np.float32(2**-149))
+    assert wire_fp32(-(2**-149)) == float(np.float32(-(2**-149)))
+    assert wire_fp32(3 * 2**-150) == float(np.float32(3 * 2**-150))
+    assert wire_fp32(1.0 + 2**-24) == float(np.float32(1.0 + 2**-24))
+    assert wire_fp32(np.float64(0.5)) == 0.5
+    for invalid in (
+        True,
+        False,
+        np.float32(0.5),
+        np.int64(1),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        math.nextafter(f32_max, math.inf),
+        10**400,
+        2**-150,
+        -(2**-150),
+    ):
+        with pytest.raises(ValueError):
+            wire_fp32(invalid)

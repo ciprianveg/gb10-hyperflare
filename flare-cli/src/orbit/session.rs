@@ -251,6 +251,7 @@ impl Session {
     pub fn initiate(mut stream: TcpStream, key: &Key) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let rng = ring::rand::SystemRandom::new();
         let ephemeral = EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| "no entropy")?;
         let mine = ephemeral
@@ -282,6 +283,7 @@ impl Session {
         let record3 = send.seal(&proof(key, &transcript, b"initiator"))?;
         write_record(&mut stream, &record3)?;
         stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
         Ok(Self {
             stream,
             send,
@@ -296,13 +298,24 @@ impl Session {
     }
 
     /// Complete the handshake on an accepted connection as the responder.
+    ///
+    /// Leaves the handshake read/write timeouts armed until the caller authorizes the peer and
+    /// calls [`Session::clear_timeouts`], so unauthenticated clients cannot hold agent threads
+    /// open indefinitely before `HELLO` or authorization.
     pub fn accept(mut stream: TcpStream, key: &Key) -> Result<Self, Failure> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let message1 = read_exact(&mut stream, 8 + 4 + 32)?;
-        if &message1[..8] != MAGIC {
+        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        // Read the 8-byte magic first so short non-Orbit LAN probes fail immediately instead of
+        // waiting for the full 44-byte ClientHello.
+        let magic = read_exact(&mut stream, MAGIC.len())?;
+        if magic.as_slice() != MAGIC {
             return Err("not a flare orbit connection".into());
         }
+        let rest = read_exact(&mut stream, 4 + 32)?;
+        let mut message1 = Vec::with_capacity(MAGIC.len() + rest.len());
+        message1.extend_from_slice(&magic);
+        message1.extend_from_slice(&rest);
         let version = u32::from_le_bytes(message1[8..12].try_into().unwrap());
         if version != PROTOCOL_VERSION {
             return Err(format!(
@@ -333,7 +346,6 @@ impl Session {
         let transcript = transcript_hash(&[&message1, mine.as_ref(), &record2]);
         let record3 = read_record(&mut stream)?;
         let remote = verify_proof(&receive.open(record3.clone())?, &transcript, b"initiator")?;
-        stream.set_read_timeout(None)?;
         Ok(Self {
             stream,
             send,
@@ -345,6 +357,13 @@ impl Session {
             remaining: 0,
             incomplete_write: false,
         })
+    }
+
+    /// Clear handshake read/write timeouts after the peer has been authorized.
+    pub fn clear_timeouts(&self) -> Result<(), Failure> {
+        self.stream.set_read_timeout(None)?;
+        self.stream.set_write_timeout(None)?;
+        Ok(())
     }
 
     /// The authenticated identity on the other side.
@@ -672,22 +691,27 @@ mod tests {
 
     #[test]
     fn tampered_records_and_wrong_versions_are_refused() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            Session::accept(stream, &Key::from_seed(&[1; 32]).unwrap())
-                .err()
-                .unwrap()
-                .to_string()
-        });
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.write_all(MAGIC).unwrap();
-        stream
-            .write_all(&(PROTOCOL_VERSION + 1).to_le_bytes())
-            .unwrap();
-        stream.write_all(&[0; 32]).unwrap();
-        assert!(server.join().unwrap().contains("protocol"));
+        // A peer one protocol behind (a build without five-field RoCE endpoint records) or ahead.
+        for version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                Session::accept(stream, &Key::from_seed(&[1; 32]).unwrap())
+                    .err()
+                    .unwrap()
+                    .to_string()
+            });
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.write_all(MAGIC).unwrap();
+            stream.write_all(&version.to_le_bytes()).unwrap();
+            stream.write_all(&[0; 32]).unwrap();
+            let error = server.join().unwrap();
+            assert!(
+                error.contains(&format!("peer speaks agent protocol {version}")),
+                "{error}"
+            );
+        }
 
         let (mut client, mut server) = pair();
         client.write_frame(frame::OK, b"fine").unwrap();
@@ -699,5 +723,30 @@ mod tests {
         corrupted[0] ^= 1;
         write_record(&mut raw, &corrupted).unwrap();
         assert!(server.read_frame().is_err());
+    }
+
+    #[test]
+    fn short_non_orbit_probe_fails_immediately_without_waiting_handshake_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let started = std::time::Instant::now();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            Session::accept(stream, &Key::from_seed(&[2; 32]).unwrap())
+                .err()
+                .unwrap()
+                .to_string()
+        });
+        let mut probe = TcpStream::connect(address).unwrap();
+        // Send only 8 non-magic bytes and hold the socket open; accept must reject immediately.
+        probe.write_all(b"GET / HT").unwrap();
+        let error = server.join().unwrap();
+        assert!(error.contains("not a flare orbit connection"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "probe rejection stalled for {:?}",
+            started.elapsed()
+        );
+        drop(probe);
     }
 }

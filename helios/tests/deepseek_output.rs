@@ -308,24 +308,76 @@ async fn json_literals_keep_markup_as_content_and_tool_blocks_end_output() {
 }
 
 #[test]
-fn complete_calls_validate_nonempty_names_and_json_arguments() {
+fn complete_calls_reject_empty_names_and_retain_values_that_are_not_json() {
     for spaced in [false, true] {
         let (open, body, close) = block(spaced);
-        for invalid in [
-            body.replace("name=\"lookup\"", "name=\"\""),
-            body.replace(">3</", ">not-json</"),
+        // Fed whole when `whole` is set, and one character at a time otherwise.
+        let feed = |body: String, whole: bool| {
+            let text = format!("{open}{body}{close}");
+            let chunks: Vec<_> = if whole {
+                vec![text.as_str()]
+            } else {
+                text.char_indices()
+                    .map(|(i, c)| &text[i..i + c.len_utf8()])
+                    .collect()
+            };
+            actual(
+                &chunks,
+                spaced,
+                OutputStart::Content,
+                false,
+                Termination::Eos,
+            )
+        };
+        let run = |body: String| feed(body, true);
+        assert!(run(body.replace("name=\"lookup\"", "name=\"\"")).is_err());
+        // A `string="false"` value is JSON the model wrote. Text that does not
+        // parse stays in the call as a string.
+        for (raw, whole) in ["not-json", r#"["grep '\.' a"]"#, r#""open"#, "", "1, 2"]
+            .into_iter()
+            .flat_map(|raw| [(raw, true), (raw, false)])
+        {
+            let parsed = feed(body.replace(">3</", &format!(">{raw}</")), whole).unwrap();
+            assert_eq!(parsed.calls.len(), 2);
+            let arguments: Value = serde_json::from_str(&parsed.calls[0].1).unwrap();
+            assert_eq!(arguments["city"], "東京🙂\\\nquoted \"value\"");
+            assert_eq!(arguments["limit"], json!(raw));
+            let arguments: Value = serde_json::from_str(&parsed.calls[1].1).unwrap();
+            assert_eq!(arguments, json!({"items": [true, null, {"x": 2}]}));
+        }
+    }
+}
+
+#[test]
+fn malformed_untyped_parameter_tag_does_not_absorb_the_typed_tag() {
+    for spaced in [false, true] {
+        let (open, _, close) = block(spaced);
+        let s = if spaced { " " } else { "" };
+        let text = format!(
+            "{open}\n<｜DSML｜{s}invoke name=\"lookup\">\n\
+             <｜DSML｜{s}parameter name=\"keys\">\n\
+             <｜DSML｜{s}parameter name=\"keys\" string=\"true\">h</｜DSML｜{s}parameter>\n\
+             <｜DSML｜{s}parameter name=\"paneId\" string=\"true\">%23</｜DSML｜{s}parameter>\n\
+             <｜DSML｜{s}parameter name=\"enter\" string=\"false\">false</｜DSML｜{s}parameter>\n\
+             </｜DSML｜{s}invoke>{close}"
+        );
+        for chunks in [
+            vec![text.as_str()],
+            text.char_indices()
+                .map(|(i, c)| &text[i..i + c.len_utf8()])
+                .collect(),
         ] {
-            let text = format!("{open}{invalid}{close}");
-            assert!(
-                actual(
-                    &[&text],
-                    spaced,
-                    OutputStart::Content,
-                    false,
-                    Termination::Eos
-                )
-                .is_err(),
-                "{text}"
+            let parsed = actual(
+                &chunks,
+                spaced,
+                OutputStart::Content,
+                false,
+                Termination::Eos,
+            )
+            .unwrap();
+            assert_eq!(
+                parsed.arguments(),
+                vec![json!({"keys": "h", "paneId": "%23", "enter": false})]
             );
         }
     }
@@ -444,11 +496,15 @@ fn empty_and_duplicate_top_level_parameter_names_are_rejected() {
                     .collect(),
             ] {
                 let mut output = pipeline(spaced, OutputStart::Content, false);
-                let mut published = vec![];
+                let mut parsed = Parsed::default();
                 let mut error = None;
                 for chunk in chunks {
                     match output.push(Input::Text(chunk)) {
-                        Ok(events) => published.extend(events),
+                        Ok(events) => {
+                            for event in events {
+                                parsed.event(event);
+                            }
+                        }
                         Err(failure) => {
                             error = Some(failure);
                             break;
@@ -456,7 +512,7 @@ fn empty_and_duplicate_top_level_parameter_names_are_rejected() {
                     }
                 }
                 assert!(error.unwrap().to_string().contains("nonempty and unique"));
-                assert!(published.is_empty());
+                assert_eq!(parsed.ended, 0, "a rejected call reported an end");
             }
         }
         let nested = parameter("object", "{\"x\":1,\"x\":2}");
@@ -509,6 +565,79 @@ fn tool_call_buffers_are_bounded_without_limiting_plain_content() {
             .err()
             .unwrap();
             assert!(error.to_string().contains("1 MiB"), "{error}");
+        }
+    }
+}
+
+fn parse_literal_parameters(
+    spaced: bool,
+    parameters: &[(&str, &str)],
+) -> flare_helios::Result<Parsed> {
+    let (open, _, close) = block(spaced);
+    let s = if spaced { " " } else { "" };
+    let mut output = pipeline(spaced, OutputStart::Content, false);
+    let mut parsed = Parsed::default();
+    let header = format!("{open}<｜DSML｜{s}invoke name=\"lookup\">");
+    for event in output.push(Input::Text(&header))? {
+        parsed.event(event);
+    }
+    for (name, value) in parameters {
+        let parameter = format!(
+            "<｜DSML｜{s}parameter name=\"{name}\" string=\"false\">{value}</｜DSML｜{s}parameter>"
+        );
+        for event in output.push(Input::Text(&parameter))? {
+            parsed.event(event);
+        }
+    }
+    let end = format!("</｜DSML｜{s}invoke>{close}");
+    for event in output.push(Input::Text(&end))? {
+        parsed.event(event);
+    }
+    for event in output.finish(Termination::Eos)? {
+        parsed.event(event);
+    }
+    assert_eq!(parsed.ended, 1);
+    Ok(parsed)
+}
+
+#[test]
+fn tool_call_size_includes_retained_strings_and_closing_brace_in_either_order() {
+    const LIMIT: usize = 1024 * 1024;
+    let overhead = "lookup".len() + r#"{"note": "\t", "n": 1}"#.len();
+    for spaced in [false, true] {
+        for size in [LIMIT, LIMIT + 1, LIMIT + 2] {
+            let note = format!("{}\t", "x".repeat(size - overhead));
+            for parameters in [
+                [("note", note.as_str()), ("n", "1")],
+                [("n", "1"), ("note", note.as_str())],
+            ] {
+                let result = parse_literal_parameters(spaced, &parameters);
+                if size == LIMIT {
+                    let parsed = result.unwrap();
+                    let (name, arguments) = &parsed.calls[0];
+                    assert_eq!(name.len() + arguments.len(), LIMIT);
+                    assert_eq!(parsed.arguments(), [json!({"note": note, "n": 1})]);
+                } else {
+                    let error = result.err().expect("oversized tool call was published");
+                    assert!(error.to_string().contains("1 MiB"), "{error}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_nesting_includes_the_enclosing_argument_object() {
+    for spaced in [false, true] {
+        for depth in [126, 127, 128] {
+            let value = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            let parsed = parse_literal_parameters(spaced, &[("x", &value)]).unwrap();
+            let expected = if depth == 126 {
+                serde_json::from_str(&value).unwrap()
+            } else {
+                Value::String(value)
+            };
+            assert_eq!(parsed.arguments(), [json!({"x": expected})]);
         }
     }
 }

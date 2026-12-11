@@ -32,18 +32,19 @@ import struct
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import timedelta
 from pathlib import Path
 
 from .source_identity import source_identity
 
-PROTOCOL = 5
+PROTOCOL = 6
+MAX_WORLD = 16
 # Peers wait here while rank zero compiles the complete serving catalog.
 _PREPARATION_TIMEOUT = timedelta(hours=2)
 _HANDSHAKE_SECONDS = 30
 _MAX_MESSAGE = 1 << 30
-_SHUTDOWN_SECONDS = 600
+_SHUTDOWN_SECONDS = 120
 _JSON, _PICKLE = b"J", b"P"
 
 
@@ -128,7 +129,8 @@ def local_topology(gpu):
     return {"host": socket.gethostname(),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "gpu": {"name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
-                    "free_bytes": gpu.free_bytes, "capability": list(gpu.capability)},
+                    "free_bytes": gpu.free_bytes, "capability": list(gpu.capability),
+                    "integrated": gpu.integrated},
             "rdma": _rdma_devices()}
 
 
@@ -137,7 +139,7 @@ def topology_gpu(topology, index):
 
     gpu = topology["gpu"]
     return Gpu(index, gpu["name"], gpu["uuid"], gpu["total_bytes"], gpu["free_bytes"],
-               tuple(gpu["capability"]))
+               tuple(gpu["capability"]), integrated=bool(gpu["integrated"]))
 
 
 def interface_of(address):
@@ -198,17 +200,39 @@ class _Peer:
     executor: socket.socket | None = None
 
 
+def _validate_b12x_environment(environment):
+    if not environment:
+        return {}
+    resolved = dict(environment)
+    if any(not isinstance(name, str) or not name.startswith("B12X_")
+           or name == "B12X_COMPILE_CACHE_DIR" or not isinstance(value, str)
+           for name, value in resolved.items()):
+        raise ValueError("b12x environment settings must map non-cache B12X_ names to string values")
+    return resolved
+
+
+def _remap_peer_config(config, *, kernel_cache):
+    if config is None or kernel_cache is None or not hasattr(config, "kernel_cache"):
+        return config
+    local_cache = Path(kernel_cache)
+    if is_dataclass(config) and not isinstance(config, type):
+        return replace(config, kernel_cache=local_cache)
+    setattr(config, "kernel_cache", local_cache)
+    return config
+
+
 class HostRendezvous:
     """Rank zero's listener: admits one process per peer rank, each on its own host."""
 
     def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
-                 checkpoint_fabric=None):
-        if not 2 <= world <= 16:
-            raise ValueError("multi-host tensor parallelism requires between two and sixteen ranks")
+                 checkpoint_fabric=None, b12x_environment=()):
+        if type(world) is not int or not 2 <= world <= MAX_WORLD:
+            raise ValueError(f"multi-host tensor parallelism requires between 2 and {MAX_WORLD} ranks")
         self.address, self.world = parse_address(address), world
         self.identity, self.topology = identity, topology
         self.checkpoint_token_file = checkpoint_token_file
         self.checkpoint_fabric = checkpoint_fabric
+        self.b12x_environment = _validate_b12x_environment(b12x_environment)
         self.session = secrets.token_hex(16)
         self.listener = socket.create_server(self.address, reuse_port=False)
         self.peers = {}
@@ -272,7 +296,8 @@ class HostRendezvous:
             if rank in self.peers:
                 reject(f"rank {rank} has already joined")
             self.peers[rank] = _Peer(rank, hello["topology"], sock)
-            send_json(sock, {"accepted": True, "session": self.session})
+            send_json(sock, {"accepted": True, "session": self.session,
+                             "b12x_environment": self.b12x_environment})
             sock.settimeout(None)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if report is not None:
@@ -345,8 +370,11 @@ class HostRendezvous:
                 # Peers connect only after receiving the store's port, so rank zero does not wait for them here.
                 self.store = dist.TCPStore(self.address[0], 0, self.world, True, timeout=_PREPARATION_TIMEOUT,
                                            wait_for_workers=False)
+                from .core_snapshot import _OPTIONS
+
+                active_options = _OPTIONS.get()
                 assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": prepare,
-                              "exporting": core_storage is not None}
+                              "exporting": core_storage is not None, "export_options": active_options}
                 for control in controls:
                     send_object(control, assignment)
                 dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
@@ -441,7 +469,7 @@ class HostRankGroup:
         """Combine rank manifests, receiving only content absent from the coordinator cache."""
         import flare_heliopause
         from ignition.progress import phase
-        from .core_snapshot import _OPTIONS, export_options
+        from .core_snapshot import _OPTIONS, bind_export_options
         from .core_file import combine
         from .runtime_core import export_model
         from .memory_inventory import print_inventory
@@ -455,7 +483,7 @@ class HostRankGroup:
         # Export always needs the configured core cache; fail before creating a
         # workspace or commanding peers rather than degrading to an unusable path.
         settings = _OPTIONS.get()
-        if settings is None:
+        if settings is None or settings.cache is None:
             raise RuntimeError("export requires the configured core cache")
         cache_only = path is None
         native_stage = flare_heliopause.NativeExportStage(
@@ -465,13 +493,13 @@ class HostRankGroup:
                      for rank in range(self.rendezvous.world)]
             for control in self.controls:
                 send_object(control, ("export", options, settings))
-            with export_options(settings.cache, no_weights=settings.no_weights, reuse_weights=settings.reuse_weights):
+            with bind_export_options(settings):
                 core = export_model(self.model, images, storage, roots[0], options=options,
                                        progress=progress, sources=True)
                 channels = [[self.checkpoint_fabric.readers[rank, stream].channel
                              for stream in range(self.checkpoint_fabric.streams)]
                             for rank in range(1, self.rendezvous.world)]
-                requests = [dict(rank=rank, control_fd=control.fileno(), channels=_export_channels(rank_channels),
+                requests = [dict(control_fd=control.fileno(), channels=_export_channels(rank_channels),
                                  destination=str(roots[rank]))
                             for rank, (control, rank_channels) in enumerate(zip(self.controls, channels, strict=True), 1)]
                 try:
@@ -562,7 +590,11 @@ class HostRankGroup:
 
 
 def knock(address, rank, world, *, identity, topology, timeout=600.0, report=None):
-    """Join rank zero's rendezvous, retrying until it listens; returns the control and executor sockets."""
+    """Join rank zero's rendezvous, retrying until it listens.
+
+    Returns the control socket, executor socket, and validated recipe
+    `b12x_environment` mapping sent during admission.
+    """
     host, port = parse_address(address)
     deadline = time.monotonic() + timeout
 
@@ -586,22 +618,23 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
 
     control, reply = connect({"protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
                               "identity": identity, "topology": topology})
-    executor, _ = connect({"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
-                           "session": reply["session"]})
+    try:
+        b12x_environment = _validate_b12x_environment(reply.get("b12x_environment"))
+        executor, _ = connect({"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
+                               "session": reply["session"]})
+    except BaseException:
+        control.close()
+        raise
     if report is not None:
         report(f"joined rank zero at {host}:{port} as rank {rank} of {world}")
-    return control, executor
+    return control, executor, b12x_environment
 
 
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
-               core_cache=None,
-               checkpoint_token_file="~/.config/flare/agent.token", identity=None, local_checkpoint=None):
+               core_cache=None, kernel_cache=None,
+               checkpoint_token_file="~/.config/flare/agent.token", identity=None):
     """Prepare one peer from owned checkpoint metadata and requested source ranges, report
     memory, and serve until coordinated drain.
-
-    `local_checkpoint` ("require" or "prefer") reads tensor ranges from this host's copy of rank
-    zero's snapshot: the same hub-cache revision, or the same absolute directory. "require" fails
-    unless every tensor file matches rank zero's; "prefer" requests mismatched files from rank zero.
 
     Any failure exits the process; rank zero then ends the group.
     """
@@ -629,59 +662,59 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         if not (isinstance(command, tuple) and command[0] == "checkpoint-source"):
             raise RuntimeError(f"rank zero sent {command!r} before its checkpoint")
         _, checkpoint = command
-        local = None
-        if local_checkpoint is not None:
-            from ignition.recipes import snapshot_directory
-
-            local = snapshot_directory(hub_cache, checkpoint)
-            if not local.is_dir():
-                if local_checkpoint == "require":
-                    raise ValueError(f"--local-checkpoint: this host has no snapshot {local}")
-                if progress is not None:
-                    progress(f"local checkpoint: no snapshot {local}; all ranges come from rank zero")
-                local = None
         source = RemoteSource(control, token(checkpoint_token_file), rank,
                               source_identity() if identity is None else identity, checkpoint,
-                              directory=export_staging, on_created=owned_sources.append, fabric=fabric,
-                              local=local, require_local=local_checkpoint == "require")
-        if local is not None and progress is not None:
-            tensors = len(source.local) + len(source.local_refused)
-            progress(f"local checkpoint: {len(source.local)} of {tensors} tensor files from {local}")
-            for name, reason in sorted(source.local_refused.items()):
-                progress(f"local checkpoint: {name} comes from rank zero: {reason}")
+                              directory=export_staging, on_created=owned_sources.append, fabric=fabric)
         source_scope = source.activate()
         snapshot = source_scope.__enter__()
         assignment = receive_object(control)
-        config, prepare = assignment["config"], assignment["prepare"]
+        config = _remap_peer_config(assignment["config"], kernel_cache=kernel_cache)
+        prepare = assignment["prepare"]
         store_host, store_port = assignment["store"]
         _use_interface(control.getsockname()[0])
         import torch.distributed as dist
 
         store = dist.TCPStore(store_host, store_port, world, False, timeout=_PREPARATION_TIMEOUT)
         dist.init_process_group("gloo", store=store, rank=rank, world_size=world, timeout=_PREPARATION_TIMEOUT)
+        from .core_snapshot import export_options as bind_peer_export_options
+
         recorder = storage = None
-        if assignment.get("exporting"):
-            import torch
+        prep_options = assignment.get("export_options")
+        prep_lcm_shards = assignment.get("lcm_shards") if prep_options is None else prep_options.lcm_shards
+        prep_context = (
+            bind_peer_export_options(
+                core_cache,
+                no_weights=False if prep_options is None else prep_options.no_weights,
+                reuse_weights=None if prep_options is None else prep_options.reuse_weights,
+                kernel_cache=kernel_cache,
+                remote_cache=True if prep_options is None else prep_options.remote_cache,
+                lcm_atom_dir=None if prep_options is None else prep_options.lcm_atom_dir,
+                lcm_shards=prep_lcm_shards,
+            )
+            if (prep_options is not None or prep_lcm_shards is not None)
+            else contextlib.nullcontext()
+        )
+        with prep_context:
+            if assignment.get("exporting"):
+                import torch
 
-            from .module_images import ModuleImages
-            from .core_storage import CoreStorage
+                from .module_images import ModuleImages
+                from .core_storage import CoreStorage
 
-            recorder = ModuleImages()
-            with recorder:
-                torch.cuda.set_device(0)
-                storage = CoreStorage(rank=rank, world=world, device=0, local_ranks=1)
-                with storage:
-                    model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress,
-                                    core_storage=storage)
-        else:
-            model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress)
+                recorder = ModuleImages()
+                with recorder:
+                    torch.cuda.set_device(0)
+                    storage = CoreStorage(rank=rank, world=world, device=0, local_ranks=1)
+                    with storage:
+                        model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress,
+                                        core_storage=storage)
+            else:
+                model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, progress=progress)
         source.finish(keep_transport=bool(assignment.get("exporting")))
         model.memory_report["checkpoint_source"] = source.report()
         if progress is not None:
             report = source.report()
-            received = source.stats["payload_bytes"] + report.get("local_bytes", 0)
-            local_share = f" ({report['local_bytes'] / (1 << 30):.2f} GiB local)" if "local_bytes" in report else ""
-            progress(f"received {received / (1 << 30):.2f} GiB of checkpoint ranges{local_share} "
+            progress(f"received {source.stats['payload_bytes'] / (1 << 30):.2f} GiB of checkpoint ranges "
                      f"via {report['transport']} ({source.streams} streams, "
                      f"{report['payload_seconds']:.2f}s, {report['payload_gbps']:.2f} Gbit/s)")
         if getattr(config, "retain_graphs", False):
@@ -698,12 +731,24 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             _, options, settings = command
             native_stage = flare_heliopause.NativeExportStage(
                 None, export_staging, core_cache)
+            core = None
             try:
                 path = Path(native_stage.rank_path(rank))
+                # Peer hosts never commit a local model entry; capture transient blobs inside the
+                # export stage so `native_stage.close()` reclaims them immediately post-transfer,
+                # and defer `--no-weights` cache verification to rank zero's coordinator cache.
+                peer_cache = Path(native_stage.path) / "peer-cache"
                 if progress is not None:
                     progress(f"exporting rank {rank}")
-                context = export_options(core_cache, no_weights=settings.no_weights,
-                    reuse_weights=settings.reuse_weights) if core_cache is not None else contextlib.nullcontext()
+                context = export_options(
+                    peer_cache,
+                    no_weights=settings.no_weights,
+                    reuse_weights=settings.reuse_weights,
+                    remote_cache=True,
+                    kernel_cache=kernel_cache,
+                    lcm_atom_dir=settings.lcm_atom_dir,
+                    lcm_shards=settings.lcm_shards,
+                )
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
                                            bundle_only=True, sources=True)
@@ -711,6 +756,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                                     channels=[channel for channel, _ in source.channel_stats])
                 source.close_transport()
             finally:
+                core = None
                 native_stage.close()
             command = receive_object(control)
         source.close_transport()
@@ -747,8 +793,6 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         control.close()
     except BaseException:  # noqa: BLE001 - Never unwind CUDA resources around a stranded collective.
         traceback.print_exc()
-        if fabric is not None:
-            fabric.dump_log()
         if source_scope is not None:
             source_scope.__exit__(None, None, None)
         if source is not None:

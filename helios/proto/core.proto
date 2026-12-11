@@ -47,12 +47,23 @@ message PayloadUse {
   PayloadRole role = 2;
 }
 
+// Unsigned hint pointing to a pinned Hugging Face repository/commit on the same Hub endpoint
+// that hosts companion payloads authenticated by signed `PayloadDescriptor` SHA-256 digests.
+// An empty `repository` names the same repository as the core at another commit SHA.
+message ExternalRepositoryHint {
+  uint32 id = 1;
+  string repository = 2;
+  string commit_sha = 3;
+}
+
 // Unsigned physical placement: which container file holds which payload. Empty `file` names the
 // primary. Names are locators, never identities, and are validated before use.
 message PayloadLocation {
   bytes payload_id = 1;
   string file = 2;
   string tensor = 3;
+  // Optional reference into `LocationSet.external_repositories` (`0` = same repo and commit).
+  uint32 external_repository_id = 4;
 }
 
 message LocationSet {
@@ -60,6 +71,7 @@ message LocationSet {
   repeated PayloadLocation locations = 2;
   // Hints only. Selection comes from the caller; readiness re-validates the closure.
   repeated string available_deployments = 3;
+  repeated ExternalRepositoryHint external_repositories = 4;
 }
 
 // Unsigned acquisition hints for signed targets. Every completed output must match the signed
@@ -145,10 +157,13 @@ message DeploymentBody {
   uint32 tensor_parallel = 3;
   flare.runtime.ServingContract contract = 4;
   flare.runtime.Cluster cluster = 5;
-  flare.runtime.RebuildManifest rebuild = 6;
+  // Deprecated preparation metadata retained to decode legacy cores.
+  flare.runtime.RebuildManifest rebuild = 6 [deprecated = true];
   Engram engram = 7;
   repeated PayloadDescriptor payloads = 8; // deployment-scoped payload lengths.
   repeated RankCommitment ranks = 9;
+  // Preparation provenance and Ignition-owned options. Serving ignores this field.
+  flare.runtime.PreparationManifest preparation = 10;
 }
 
 // One native rank of one deployment: placement, initialization, and execution geometry.
@@ -170,8 +185,20 @@ message RankBody {
   flare.runtime.RoceTransport roce = 15;
   PreparedWeightCatalog prepared_weights = 16;
   CompressedPreparedWeightCatalog compressed_prepared_weights = 17;
+  // Authenticated read-only byte extents addressed by index through `Execution.async_transfers`.
+  repeated ExternalExtentTable external_extents = 18;
+  // Fixed-stride records scattered from authenticated payloads into destination allocations.
+  repeated StridedInitializer strided_initializers = 19;
   // Explicit independently owned communicators; mutually exclusive with roce.
-  repeated flare.runtime.RoceCommunicator roce_communicators = 18;
+  repeated flare.runtime.RoceCommunicator roce_communicators = 20;
+}
+
+// Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
+// Each directory entry is 24 little-endian bytes: `[u32 segment_index, u32 reserved, u64 offset, u64 nbytes]`.
+message ExternalExtentTable {
+  string channel = 1;
+  repeated PayloadUse segments = 2;
+  PayloadUse directory = 3;
 }
 
 message Allocation {
@@ -190,6 +217,32 @@ message Initializer {
   string allocation = 1;
   uint64 destination_offset = 2;
   PayloadUse source = 3;
+}
+
+// One contiguous (or 2D inner-strided) slice extracted from each fixed-stride record of a
+// StridedInitializer source and written into a target allocation.
+message StridedField {
+  string allocation = 1;
+  uint64 destination_offset = 2;
+  uint64 destination_stride = 3;
+  uint64 source_offset = 4;
+  uint64 nbytes = 5;
+  // Optional inner repeat count (`0` or `1` means a single contiguous run per record).
+  uint64 inner_count = 6;
+  // Source byte stride between consecutive inner runs when `inner_count > 1`.
+  uint64 inner_source_stride = 7;
+  // Destination byte stride between consecutive inner runs when `inner_count > 1`.
+  uint64 inner_destination_stride = 8;
+}
+
+// Streams `record_count` contiguous fixed-stride records from `source` and scatters each
+// record's declared fields into destination allocations. Destination spans across all
+// initializers and strided initializers must be pairwise disjoint and in bounds.
+message StridedInitializer {
+  PayloadUse source = 1;
+  uint64 record_stride = 2;
+  uint64 record_count = 3;
+  repeated StridedField fields = 4;
 }
 
 enum ExecutableKind {
@@ -237,6 +290,10 @@ message Graph {
   uint64 node_count = 4;
   uint64 edge_count = 5;
   repeated uint64 functions = 6;
+  // Minimum compute SMs required for resident execution of this graph; 0 means unspecified.
+  uint32 min_compute_sms = 7;
+  // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
+  uint32 max_cluster_size = 8;
 }
 
 // ---------------------------------------------------------------- engine tables
@@ -253,7 +310,9 @@ message Engram {
 }
 
 message EngramTable {
-  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; }
+  // BF16 stores raw bfloat16 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`, `global_scale == 0`).
+  // FP8_E4M3_GLOBAL stores raw FP8 E4M3 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`) and a finite positive `global_scale`.
+  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; FP8_E4M3_GLOBAL = 4; }
   uint32 layer = 1;
   uint64 rows = 2;
   uint32 embedding_width = 3;
@@ -273,6 +332,9 @@ message EngramTable {
   // Disjoint row partitions owned by individual TP ranks. Empty retains the shared
   // weights/scales planes above. Partitioned tables publish partition-local row IDs.
   repeated EngramTableShard shards = 15;
+  // Optional mapped host int64 advisory row IDs followed by active row count and
+  // release-published submission sequence, used to warm host row caches ahead of the next step.
+  string prefetch_buffer = 16;
 }
 
 message EngramTableShard {
@@ -284,11 +346,13 @@ message EngramTableShard {
 }
 
 message EngramHash {
-  enum Method { UNSPECIFIED = 0; XOR_MODULO = 1; EOS_XOR_MODULO = 2; }
+  // IDENTITY selects 1-head direct indexing without token_map: requires `request_buffer`, empty
+  // hash arrays, and `compressed_vocabulary == rows`; mailboxes publish row IDs in `[0, stored_rows)` or `-1`.
+  enum Method { UNSPECIFIED = 0; XOR_MODULO = 1; EOS_XOR_MODULO = 2; IDENTITY = 3; }
   Method method = 1;
-  // One order, modulus, and row offset per lookup head, in output-column order.
+  // One order, modulus, and row offset per lookup head, in output-column order (empty for IDENTITY).
   repeated uint32 orders = 2;
-  // Multipliers by lag: current token first, then preceding tokens. Missing history uses pad_token_id.
+  // Multipliers by lag: current token first, then preceding tokens. Missing history uses pad_token_id (empty for IDENTITY).
   repeated uint64 multipliers = 3;
   repeated uint64 primes = 4;
   repeated uint64 offsets = 5;
@@ -389,10 +453,22 @@ message ProtectedCore {
   repeated SignedRank ranks = 7;
 }
 
+// A single zstd frame storing one serialized DeploymentBody or RankBody outside
+// `flare.manifest`. Stored as a U8 tensor in the primary container named
+// `flare.body.<lowercase hex of sha256>`. The digest authenticates the
+// compressed frame bytes before decompression; the parent commitment and
+// Ed25519 signature authenticate the exact decoded body bytes.
+message ExternalBody {
+  bytes sha256 = 1;
+  uint64 stored_nbytes = 2;
+  uint64 decoded_nbytes = 3;
+}
+
 message SignedDeployment {
   uint32 index = 1; // position in CoreBody.deployments
   bytes body = 2;
   bytes signature = 3;
+  ExternalBody external_body = 4;
 }
 
 message SignedRank {
@@ -400,4 +476,5 @@ message SignedRank {
   uint32 rank = 2;       // rank id inside that deployment
   bytes body = 3;
   bytes signature = 4;
+  ExternalBody external_body = 5;
 }

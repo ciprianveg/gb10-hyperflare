@@ -9,9 +9,13 @@ from flashinfer import sampling
 from flashinfer.utils import device_support_pdl
 
 
+def probability_filter_workspace_size(rows, vocabulary):
+    return sampling._top_p_renorm_workspace_size(rows, vocabulary, True)
+
+
 def probability_filter_workspace(rows, vocabulary, device):
     """Reserve FlashInfer's deterministic top-p workspace before graph capture."""
-    return torch.empty(sampling._top_p_renorm_workspace_size(rows, vocabulary, True),
+    return torch.empty(probability_filter_workspace_size(rows, vocabulary),
                        dtype=torch.uint8, device=device)
 
 
@@ -31,6 +35,15 @@ def filter_probabilities_out(logits, top_k, top_p, row_states, softmax_workspace
 def sample_probabilities(probabilities, seed, offset, return_valid=False):
     return sampling.sampling_from_probs(probabilities, seed=seed, offset=offset,
                                        deterministic=True, check_nan=False, return_valid=return_valid)
+
+
+@torch.compiler.allow_in_graph
+def sample_probabilities_out(probabilities, samples, valid, seed, offset, *, row_independent_rng=False):
+    """Sample every row in one launch directly into caller-owned output buffers."""
+    sampling.get_sampling_module()
+    torch.ops.flashinfer.sampling_from_probs_out(
+        probabilities, samples, valid, None, True, seed, 0, offset, 0, row_independent_rng
+    )
 
 
 @torch.compiler.allow_in_graph

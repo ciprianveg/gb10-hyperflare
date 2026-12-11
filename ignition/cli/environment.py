@@ -19,6 +19,7 @@ from pathlib import Path
 from ignition import runtime_patches
 
 _DLL_DIRECTORIES = []
+_DEFAULT_LINUX_CUDA = Path("/usr/local/cuda")
 
 
 def flashinfer_workspace(kernel_cache: Path) -> Path:
@@ -40,7 +41,9 @@ def apply(configuration, gpus, b12x=()) -> None:
     os.environ.update({
         # Preserve explicitly selected dependency roots in Inductor subprocesses.
         "TORCH_CUSTOM_PYTHONPATH": os.pathsep.join(sys.path),
-        "CUDA_VISIBLE_DEVICES": ",".join(gpu.uuid for gpu in gpus),
+        "CUDA_VISIBLE_DEVICES": ",".join(
+            gpu.uuid if gpu.uuid.startswith("GPU-") else str(gpu.index) for gpu in gpus
+        ),
         "HF_HUB_CACHE": str(configuration.directory("hub_cache")),
         "B12X_COMPILE_CACHE_DIR": str(kernel_cache / "b12x"),
         "FLASHINFER_WORKSPACE_BASE": str(flashinfer_workspace(kernel_cache)),
@@ -49,7 +52,16 @@ def apply(configuration, gpus, b12x=()) -> None:
         **dict(b12x),
     })
     # cuTile discovers its compiler bundle independently of the native toolkit.
+    # Non-Windows CUDA toolkit precedence is specified in docs/cli-design.md.
     cuda = configuration.directory("cuda")
+    if cuda is None and os.name != "nt":
+        inherited_cuda = os.environ.get("CUDA_HOME", "").strip()
+        if inherited_cuda:
+            cuda = Path(inherited_cuda)
+        elif _DEFAULT_LINUX_CUDA.is_dir():
+            cuda = _DEFAULT_LINUX_CUDA
+        else:
+            os.environ.pop("CUDA_HOME", None)
     if cuda is not None:
         os.environ["CUDA_HOME"] = str(cuda)
         if os.name == "nt":
@@ -58,4 +70,13 @@ def apply(configuration, gpus, b12x=()) -> None:
             for path in (cuda / "bin", cuda / "bin/x64", cuda / "lib/x64"):
                 if path.is_dir():
                     _DLL_DIRECTORIES.append(os.add_dll_directory(str(path)))
+        else:
+            ptxas = cuda / "bin/ptxas"
+            if ptxas.is_file() and "TRITON_PTXAS_PATH" not in os.environ:
+                os.environ["TRITON_PTXAS_PATH"] = str(ptxas)
+            include = cuda / "include"
+            if include.is_dir():
+                cpath = os.environ.get("CPATH", "")
+                if str(include) not in cpath.split(os.pathsep):
+                    os.environ["CPATH"] = f"{include}{os.pathsep}{cpath}" if cpath else str(include)
     runtime_patches.apply()

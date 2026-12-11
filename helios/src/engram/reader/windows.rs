@@ -6,7 +6,7 @@
 
 //! Windows disk readers share a fixed staging and queue budget across workers.
 
-use super::{Aligned, CHUNK, DEPTH, DiskTimings, Fragment, Read, Stats};
+use super::{Aligned, CHUNK, DEPTH, DiskTimings, Fragment, Read, Stats, lane_fanout};
 use crate::{Result, os::ioring::ReadRing};
 use std::{
     fs::File,
@@ -86,14 +86,13 @@ impl Readers {
             address: output.as_mut_ptr() as usize,
             len: output.len(),
         };
-        // Small gathers stay on the existing delivery thread. Large gathers use
-        // scoped helpers; their startup cost is included in measured gather time.
-        if self.lanes.len() == 1 || reads.len() <= DEPTH {
+        // Small gathers that fit inside one lane's queue depth stay on the delivery thread.
+        // Larger gathers fan out across only as many helper lanes as needed.
+        let Some((active_lanes, chunk)) = lane_fanout(reads.len(), self.lanes.len()) else {
             return self.lanes[0].gather(reads, fragments, output, stats);
-        }
-        let chunk = reads.len().div_ceil(self.lanes.len());
+        };
         std::thread::scope(|scope| {
-            let (local, helpers) = self.lanes.split_first_mut().unwrap();
+            let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
             let mut jobs = reads.chunks(chunk);
             let first = jobs.next().unwrap();
             let mut joins = Vec::with_capacity(helpers.len());
@@ -208,6 +207,7 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Planes;
 
     #[test]
     fn parallel_gathers_preserve_rows_and_recover_after_truncation() {
@@ -224,20 +224,10 @@ mod tests {
                 .map(|i| (i * 13 + i / 257) as u8)
                 .collect();
             std::fs::write(&path, &bytes).unwrap();
-            let planes = [
-                Plane {
-                    file: 0,
-                    offset: first as u64,
-                    nbytes: rows * width,
-                    row_bytes: width,
-                },
-                Plane {
-                    file: 0,
-                    offset: second as u64,
-                    nbytes: rows * scale,
-                    row_bytes: scale,
-                },
-            ];
+            let planes = Planes::two(
+                Plane::single(0, first as u64, rows * width, width),
+                Plane::single(0, second as u64, rows * scale, scale),
+            );
             let ids: Vec<i64> = (0..1025)
                 .map(|i| {
                     if i % 17 == 0 {
@@ -267,12 +257,12 @@ mod tests {
                 drop(file);
                 let check = |reader: &mut Reader, ids: &[i64]| {
                     let mut expected = Vec::new();
-                    for plane in planes {
+                    for plane in planes.iter() {
                         for &id in ids {
                             if id < 0 {
                                 expected.extend(std::iter::repeat_n(0, plane.row_bytes));
                             } else {
-                                let begin = plane.offset as usize + id as usize * plane.row_bytes;
+                                let begin = plane.segments[0].offset as usize + id as usize * plane.row_bytes;
                                 expected.extend_from_slice(&bytes[begin..begin + plane.row_bytes]);
                             }
                         }
@@ -319,12 +309,10 @@ mod tests {
         let rows = 2048;
         let width = 4109;
         let offset = 4093;
-        let planes = std::array::from_fn(|file| Plane {
-            file,
-            offset: offset as u64,
-            nbytes: rows * width,
-            row_bytes: width,
-        });
+        let planes = Planes::two(
+            Plane::single(0, offset as u64, rows * width, width),
+            Plane::single(1, offset as u64, rows * width, width),
+        );
         let paths: Vec<_> = (0..2)
             .map(|file| {
                 std::env::temp_dir().join(format!(
@@ -363,13 +351,13 @@ mod tests {
             drop(files);
             let check = |reader: &mut Reader, ids: &[i64]| {
                 let mut expected = Vec::new();
-                for plane in planes {
+                for plane in planes.iter() {
                     for &id in ids {
                         if id < 0 {
                             expected.extend(std::iter::repeat_n(0, width));
                         } else {
                             let start = offset + id as usize * width;
-                            expected.extend_from_slice(&bytes[plane.file][start..start + width]);
+                            expected.extend_from_slice(&bytes[plane.segments[0].file][start..start + width]);
                         }
                     }
                 }

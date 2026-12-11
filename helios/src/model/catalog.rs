@@ -8,9 +8,7 @@
 
 use crate::{
     Result,
-    execution::{
-        BATCH_CAPACITIES, ExecutionManifest, GraphKind, SamplingMode,
-    },
+    execution::{ExecutionManifest, GraphKind, SamplingMode},
     model::ModelConfig,
     scheduler::speculation,
 };
@@ -85,38 +83,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             "speculative_fixed_width must belong to the prepared speculative_widths".into(),
         );
     }
-    if config.speculative_widths.is_empty() {
-        if config.speculative_proposal_source == speculation::ProposalSource::Copy {
-            return Err("copy proposal source requires speculative graphs".into());
-        }
-    }
     for graph in &manifest.graphs {
-        if matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
-            && graph.token_capacity > 1
-            && (config.history_drafts
-                || config.speculative_proposal_source == speculation::ProposalSource::Copy)
-        {
-            use super::contract::ValueSource::*;
-            let inputs = &config.contract.graph(&graph.name)?.inputs;
-            let mut required = vec![
-                CopyTokenIds,
-                CopyTokenCount,
-                CopyConsumedTokens,
-                CopyGeneration,
-            ];
-            if config.speculative_proposal_source == speculation::ProposalSource::Copy {
-                required.extend([CopyGrammarMask, CopyGrammarCount]);
-            }
-            if required
-                .iter()
-                .any(|source| !inputs.iter().any(|input| input.source == *source))
-            {
-                return Err(
-                    "copied proposals require prepared token, generation, cursor, and mask inputs"
-                        .into(),
-                );
-            }
-        }
         select_shape_with_drafts(
             config,
             manifest,
@@ -129,18 +96,66 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             graph.sampling_mode,
         )?;
     }
-    for kind in [
-        GraphKind::Init,
-        GraphKind::Restore,
-        GraphKind::Snapshot,
-        GraphKind::Resume,
-        GraphKind::Decode,
-    ] {
-        if kind == GraphKind::Decode && !config.speculative_widths.is_empty() {
-            continue;
-        }
-        for batch in batches(config) {
+    let lifecycle_batches: std::collections::BTreeSet<usize> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| {
+            matches!(
+                graph.kind,
+                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Resume
+            ) && graph.token_capacity == 1
+                && graph.prefill_capacity == 0
+                && graph.sampling_mode == SamplingMode::General
+        })
+        .map(|graph| graph.batch_capacity)
+        .collect();
+    if lifecycle_batches.is_empty() {
+        return Err("prepared model lacks lifecycle graphs".into());
+    }
+    let generation_batches: std::collections::BTreeSet<usize> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| {
+            if config.speculative_widths.is_empty() {
+                graph.kind == GraphKind::Decode
+                    && graph.token_capacity == 1
+                    && graph.prefill_capacity == 0
+                    && graph.sampling_mode == SamplingMode::General
+            } else {
+                graph.kind == GraphKind::Speculative
+            }
+        })
+        .map(|graph| graph.batch_capacity)
+        .collect();
+    if generation_batches.is_empty() {
+        let missing = if config.speculative_widths.is_empty() {
+            "Decode"
+        } else {
+            "speculative"
+        };
+        return Err(format!("prepared model lacks {missing} graph").into());
+    }
+    let required_batches: std::collections::BTreeSet<usize> =
+        lifecycle_batches.union(&generation_batches).copied().collect();
+    for &batch in &required_batches {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+        ] {
             select(config, manifest, kind, batch, 1, 0, SamplingMode::General)?;
+        }
+        if config.speculative_widths.is_empty() {
+            select(
+                config,
+                manifest,
+                GraphKind::Decode,
+                batch,
+                1,
+                0,
+                SamplingMode::General,
+            )?;
         }
     }
     select(
@@ -164,15 +179,29 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         )?;
     }
     if !config.speculative_widths.is_empty() {
-        for batch in batches(config) {
-            if !manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Speculative
-                && graph.batch_capacity == batch && graph.token_capacity == 1) {
-                return Err(format!("prepared model lacks width-one speculative graph for batch {batch}").into());
+        let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
+        for &batch in &required_batches {
+            if !manifest.graphs.iter().any(|graph| {
+                graph.kind == GraphKind::Speculative
+                    && graph.batch_capacity == batch
+                    && graph.token_capacity == 1
+            }) {
+                return Err(format!(
+                    "prepared model lacks width-one speculative graph for batch {batch}"
+                )
+                .into());
             }
-            if batch * 2 <= config.speculative_token_capacity
-                && !manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Speculative
-                    && graph.batch_capacity == batch && graph.token_capacity > 1) {
-                return Err(format!("prepared model lacks speculative graph for batch {batch}").into());
+            if has_wider_width
+                && batch * 2 <= config.speculative_token_capacity
+                && !manifest.graphs.iter().any(|graph| {
+                    graph.kind == GraphKind::Speculative
+                        && graph.batch_capacity == batch
+                        && graph.token_capacity > 1
+                })
+            {
+                return Err(
+                    format!("prepared model lacks speculative graph for batch {batch}").into(),
+                );
             }
         }
     }
@@ -180,17 +209,11 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
 }
 
 fn speculative_shape(config: &ModelConfig, batch: usize, tokens: usize) -> bool {
-    batches(config).any(|capacity| capacity == batch)
+    (1..=config.limits.request_slots).contains(&batch)
         && config.speculative_widths.contains(&tokens)
         && (tokens == 1 || (batch * tokens <= config.speculative_token_capacity && config
             .speculative_fixed_width
             .is_none_or(|width| width == tokens)))
-}
-
-fn batches(config: &ModelConfig) -> impl Iterator<Item = usize> {
-    BATCH_CAPACITIES
-        .into_iter()
-        .filter(|batch| *batch <= config.limits.max_active.next_power_of_two())
 }
 
 pub fn select(
@@ -227,7 +250,7 @@ pub fn select_shape_with_drafts(
     config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
 ) -> Result<usize> {
-    let declared = batches(config).any(|capacity| capacity == batch)
+    let declared = (1..=config.limits.request_slots).contains(&batch)
         && match kind {
             GraphKind::Mixed => {
                 batch >= 2
@@ -240,8 +263,25 @@ pub fn select_shape_with_drafts(
                         speculative_shape(config, batch, tokens)
                     }
             }
-            GraphKind::Prefill | GraphKind::ScoredPrefill => {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                if batch == 1 {
+                    packed == 0
+                        && tokens > 0
+                        && tokens <= config.limits.prefill_chunk_size
+                        && tokens.is_multiple_of(64)
+                } else {
+                    crate::execution::valid_packed_prefill_geometry(
+                        batch,
+                        tokens,
+                        packed,
+                        usize::MAX,
+                        Some(config.limits.prefill_chunk_size),
+                    )
+                }
+            }
+            GraphKind::ScoredPrefill => {
                 batch == 1
+                    && packed == 0
                     && tokens > 0
                     && tokens <= config.limits.prefill_chunk_size
                     && tokens.is_multiple_of(64)

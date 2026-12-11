@@ -26,6 +26,7 @@ pub fn binding(
         value_offset,
         padding,
         tensor: String::new(),
+        parameter: String::new(),
     }
 }
 
@@ -180,9 +181,13 @@ pub fn metadata() -> PreparedContract {
                     inputs.extend([
                         binding("token_ids", PromptToken, PackedToken, 0, 0),
                         binding("prefill_positions", PromptPosition, PackedToken, 0, 0),
-                        binding("vision_token_indices", ImageFeatureIndex, PackedToken, 0, 0),
-                        binding("vision_feature_slot", ImageFeatureSlot, Scalar, 0, -1),
                     ]);
+                    if batch == 1 {
+                        inputs.extend([
+                            binding("vision_token_indices", ImageFeatureIndex, PackedToken, 0, 0),
+                            binding("vision_feature_slot", ImageFeatureSlot, Scalar, 0, -1),
+                        ]);
+                    }
                 }
                 graphs.push(GraphContract { tuned_bindings: vec![],
                     graph: format!("{kind:?}-{batch}-{width}"),
@@ -216,6 +221,7 @@ pub fn metadata() -> PreparedContract {
         input_vocabulary: 248320,
         vision: VisionCapabilities::disabled(),
         cache: CacheContract {
+            codec_layout: None,
             page_tokens: 64,
             regions: vec![],
             page_tables: vec![PageTableView {
@@ -236,6 +242,7 @@ pub fn metadata() -> PreparedContract {
             prefix_boundary: None,
             image_tokens: None,
         },
+        core_parameters: vec![],
     }
 }
 
@@ -274,11 +281,12 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 }
             };
             let dtype = match b.source {
-                SamplingParameters => Dtype::Float32,
+                SamplingParameters | CoreParameter => Dtype::Float32,
                 RequestSlot if b.buffer == "row_slot_ids" || b.buffer == "admission_slots" => {
                     Dtype::Int32
                 }
-                CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength | LiveRows
+                CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength
+                | PromptLookaheadLength | LiveRows
                 | SampleEnabled | SamplingTopK | EosCount | PromptHistogram | GrammarMask
                 | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,
                 Constant
@@ -346,22 +354,34 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 GraphOperation::Restore => GraphKind::Restore,
                 GraphOperation::Snapshot => GraphKind::Snapshot,
                 GraphOperation::Prefill => GraphKind::Prefill,
+                GraphOperation::TerminalPrefill => GraphKind::TerminalPrefill,
                 GraphOperation::ScoredPrefill => GraphKind::ScoredPrefill,
                 GraphOperation::Decode => GraphKind::Decode,
                 GraphOperation::Resume => GraphKind::Resume,
                 GraphOperation::Speculative => GraphKind::Speculative,
                 _ => unreachable!(),
             };
-            GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { fields[2].parse::<usize>().unwrap() - 1 } else { 0 }, packed_token_capacity: if kind == GraphKind::Speculative { fields[1].parse::<usize>().unwrap() * fields[2].parse::<usize>().unwrap() } else { 0 },
+            let batch_capacity: usize = fields[1].parse().unwrap();
+            let width: usize = fields[2].parse().unwrap();
+            let packed_token_capacity = if kind == GraphKind::Speculative {
+                batch_capacity * width
+            } else if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && batch_capacity >= 2
+            {
+                config.limits.prefill_chunk_size
+            } else {
+                0
+            };
+            GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { width - 1 } else { 0 }, packed_token_capacity,
                 name: g.graph.clone(),
                 kind,
                 sampling_mode: SamplingMode::General,
                 handle: 1,
-                batch_capacity: fields[1].parse().unwrap(),
+                batch_capacity,
                 token_capacity: if kind == GraphKind::Prefill {
                     config.limits.prefill_chunk_size
                 } else {
-                    fields[2].parse().unwrap()
+                    width
                 },
                 prefill_capacity: 0,
                 estimated_duration_ns: 1000,
@@ -380,6 +400,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
     ExecutionManifest {
         completion_token_capacity: config.completion_token_capacity,
         tuning_graphs: vec![],
+        persistent_workers: vec![],
         abi_version: 6,
         context: 1,
         device: 0,
@@ -387,6 +408,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         input_frame_bytes: host,
         buffers,
         graphs,
+        peer_copy_graphs: vec![],
         cache: None,
         collectives: None,
         engram: None,

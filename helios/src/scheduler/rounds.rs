@@ -5,31 +5,450 @@
 
 //! Completed speculative forecasts and unified captured generation rounds.
 
-use super::{policy::{Candidate, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
+use super::{policy::{Candidate, CurveCache, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
 
-const POPULATION_WEIGHT: f32 = 1.0 / 64.0;
+#[cfg(test)]
+thread_local! {
+    /// Powered speculative curve evaluations on this thread, for tests that bound planning work.
+    pub(super) static CURVE_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const POPULATION_PRIOR_WEIGHT: f32 = 4.0;
+const POPULATION_MAX_WEIGHT: f32 = 64.0;
+const CALIBRATION_PRIOR_WEIGHT: f64 = 4.0;
+const POPULATION_CALIBRATION_MAX_WEIGHT: f64 = 64.0;
+const CALIBRATION_FACTOR_MAX: f64 = 4.0;
+const REQUEST_CALIBRATION_PRIOR_WEIGHT: f64 = 2.0;
+const REQUEST_CALIBRATION_MAX_WEIGHT: f64 = 32.0;
+const REQUEST_CALIBRATION_HALF_LIFE: f64 = 128.0;
+const REQUEST_CALIBRATION_ANCHOR_FLOOR: f64 = 0.05;
+const SURPLUS_HISTORY_CAPACITY: usize = 256;
+const SURPLUS_MIN_SAMPLES: usize = 4;
+const SURPLUS_FACTOR_MAX: f64 = 2.0;
+
+#[derive(Clone, Copy)]
+struct DepthCalibration {
+    realized: f64,
+    predicted: f64,
+    weight: f64,
+    observed: bool,
+}
+
+impl DepthCalibration {
+    fn new(prior: f64) -> Self {
+        Self { realized: prior, predicted: prior, weight: CALIBRATION_PRIOR_WEIGHT, observed: false }
+    }
+
+    fn observe_weighted(&mut self, realized: f64, predicted: f64, sample_weight: f64) {
+        debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
+        debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
+        self.weight = (self.weight + sample_weight).min(POPULATION_CALIBRATION_MAX_WEIGHT);
+        let alpha = sample_weight / self.weight;
+        self.realized += alpha * (realized - self.realized);
+        self.predicted += alpha * (predicted - self.predicted);
+        self.observed = true;
+    }
+
+    fn factor(self) -> f64 {
+        if self.predicted > 1e-6 {
+            (self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Request-local aged per-step verification calibration shrunk toward the global prior.
+#[derive(Clone, Copy)]
+struct RequestCalibration {
+    realized: f64,
+    predicted: f64,
+    weight: f64,
+    observed_at: u32,
+}
+
+impl RequestCalibration {
+    fn new(generated: u32) -> Self {
+        Self { realized: 0.0, predicted: 0.0, weight: 0.0, observed_at: generated }
+    }
+
+    fn decay(generated: u32, observed_at: u32) -> f64 {
+        (-f64::from(generated.saturating_sub(observed_at)) / REQUEST_CALIBRATION_HALF_LIFE).exp2()
+    }
+
+    fn weight_at(self, generated: u32) -> f64 {
+        self.weight * Self::decay(generated, self.observed_at)
+    }
+
+    fn information_at(self, generated: u32) -> f64 {
+        let base = if self.weight > 0.0 { self.weight } else { REQUEST_CALIBRATION_PRIOR_WEIGHT };
+        base * Self::decay(generated, self.observed_at)
+    }
+
+    fn local_factor(self) -> Option<f64> {
+        if self.weight == 0.0 {
+            None
+        } else if self.predicted > 1e-6 {
+            Some((self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX))
+        } else {
+            Some(1.0)
+        }
+    }
+
+    fn observe(&mut self, realized: f64, predicted: f64, sample_weight: f64, generated: u32, prior_factor: f64) {
+        debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
+        debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
+        let aged = if self.weight == 0.0 {
+            let anchor = predicted.max(REQUEST_CALIBRATION_ANCHOR_FLOOR);
+            self.predicted = anchor;
+            self.realized = (anchor * prior_factor).clamp(0.0, 1.0);
+            REQUEST_CALIBRATION_PRIOR_WEIGHT * Self::decay(generated, self.observed_at)
+        } else {
+            self.weight_at(generated)
+        };
+        self.weight = (aged + sample_weight).min(REQUEST_CALIBRATION_MAX_WEIGHT);
+        let alpha = sample_weight / self.weight;
+        self.realized += alpha * (realized - self.realized);
+        self.predicted += alpha * (predicted - self.predicted);
+        self.observed_at = generated;
+    }
+}
+
+/// Rolling windows of paired `(actual, pre-step forecast)` calibrated prefix curves
+/// for estimating the GPU causal prefix allocator's cross-lane order-statistic surplus.
+/// Depth-1 (`width = 2`) pairs are stored in a dedicated 256-entry ring so sustained
+/// `W=2` rounds keep depth-1 surplus fresh without evicting deeper (`depth >= 2`) curves.
+struct SurplusHistory {
+    deep: Vec<(Vec<f32>, Vec<f32>)>,
+    deep_next: usize,
+    depth_one: Vec<(f32, f32)>,
+    depth_one_next: usize,
+}
+
+impl SurplusHistory {
+    fn new() -> Self {
+        Self {
+            deep: Vec::with_capacity(SURPLUS_HISTORY_CAPACITY),
+            deep_next: 0,
+            depth_one: Vec::with_capacity(SURPLUS_HISTORY_CAPACITY),
+            depth_one_next: 0,
+        }
+    }
+
+    fn push(&mut self, actual: Vec<f32>, forecast: Vec<f32>) {
+        debug_assert_eq!(actual.len(), forecast.len());
+        if let (Some(&a0), Some(&f0)) = (actual.first(), forecast.first()) {
+            if self.depth_one.len() < SURPLUS_HISTORY_CAPACITY {
+                self.depth_one.push((a0, f0));
+            } else {
+                self.depth_one[self.depth_one_next] = (a0, f0);
+                self.depth_one_next = (self.depth_one_next + 1) % SURPLUS_HISTORY_CAPACITY;
+            }
+        }
+        if actual.len() >= 2 {
+            if self.deep.len() < SURPLUS_HISTORY_CAPACITY {
+                self.deep.push((actual, forecast));
+            } else {
+                self.deep[self.deep_next] = (actual, forecast);
+                self.deep_next = (self.deep_next + 1) % SURPLUS_HISTORY_CAPACITY;
+            }
+        }
+    }
+
+    fn build_from_values(depth: usize, samples: usize, mut actual_vals: Vec<f64>, mut forecast_vals: Vec<f64>) -> SurplusTable {
+        actual_vals.sort_unstable_by(|a, b| b.total_cmp(a));
+        forecast_vals.sort_unstable_by(|a, b| b.total_cmp(a));
+        let mut actual_prefix = Vec::with_capacity(actual_vals.len() + 1);
+        let mut forecast_prefix = Vec::with_capacity(forecast_vals.len() + 1);
+        actual_prefix.push(0.0);
+        forecast_prefix.push(0.0);
+        let (mut a_sum, mut f_sum) = (0.0, 0.0);
+        for (a, f) in actual_vals.into_iter().zip(forecast_vals) {
+            a_sum += a;
+            f_sum += f;
+            actual_prefix.push(a_sum);
+            forecast_prefix.push(f_sum);
+        }
+        SurplusTable { depth, samples, actual_prefix, forecast_prefix }
+    }
+
+    fn build_depth_one(&self) -> Option<SurplusTable> {
+        let samples = self.depth_one.len();
+        if samples < SURPLUS_MIN_SAMPLES {
+            return None;
+        }
+        let mut actual_vals = Vec::with_capacity(samples);
+        let mut forecast_vals = Vec::with_capacity(samples);
+        for &(a0, f0) in &self.depth_one {
+            actual_vals.push(f64::from(a0).clamp(0.0, 1.0));
+            forecast_vals.push(f64::from(f0).clamp(0.0, 1.0));
+        }
+        Some(Self::build_from_values(1, samples, actual_vals, forecast_vals))
+    }
+
+    fn build_table(&self, depth: usize) -> Option<SurplusTable> {
+        if depth == 0 {
+            return None;
+        }
+        if depth == 1 {
+            return self.build_depth_one();
+        }
+        // Choose the deepest effective depth in 2..=depth with at least SURPLUS_MIN_SAMPLES
+        // entries in `deep`, falling back conservatively to `depth_one` (eff_depth=1) only
+        // when no deeper history exists yet, without extrapolating past observed depths.
+        if self.deep.len() >= SURPLUS_MIN_SAMPLES {
+            let mut counts = vec![0usize; depth];
+            for (actual, _) in &self.deep {
+                let capped = actual.len().min(depth);
+                if capped >= 2 {
+                    counts[capped - 1] += 1;
+                }
+            }
+            let mut samples = 0usize;
+            let mut eff_depth = 0usize;
+            for d in (2..=depth).rev() {
+                samples += counts[d - 1];
+                if samples >= SURPLUS_MIN_SAMPLES {
+                    eff_depth = d;
+                    break;
+                }
+            }
+            if eff_depth >= 2 {
+                let mut actual_vals = Vec::with_capacity(samples * eff_depth);
+                let mut forecast_vals = Vec::with_capacity(samples * eff_depth);
+                for (actual, forecast) in &self.deep {
+                    if actual.len() < eff_depth {
+                        continue;
+                    }
+                    for d in 0..eff_depth {
+                        actual_vals.push(f64::from(actual[d]).clamp(0.0, 1.0));
+                        forecast_vals.push(f64::from(forecast[d]).clamp(0.0, 1.0));
+                    }
+                }
+                return Some(Self::build_from_values(eff_depth, samples, actual_vals, forecast_vals));
+            }
+        }
+        self.build_depth_one()
+    }
+}
+
+pub(super) struct SurplusTable {
+    depth: usize,
+    samples: usize,
+    actual_prefix: Vec<f64>,
+    forecast_prefix: Vec<f64>,
+}
+
+impl SurplusTable {
+    pub(super) fn factor(&self, lanes: usize, draft_budget: usize, alpha: f64) -> f64 {
+        if lanes < 2 || draft_budget == 0 || draft_budget >= lanes * self.depth {
+            return 1.0;
+        }
+        let quota = draft_budget as f64 / lanes as f64;
+        let pos = (quota * self.samples as f64).clamp(0.0, (self.samples * self.depth) as f64);
+        let actual = interp_prefix(&self.actual_prefix, pos);
+        let forecast = interp_prefix(&self.forecast_prefix, pos);
+        let actual_total = *self.actual_prefix.last().unwrap_or(&0.0);
+        let forecast_total = *self.forecast_prefix.last().unwrap_or(&0.0);
+        if forecast <= 1e-9 || actual_total <= 1e-9 || forecast_total <= 1e-9 {
+            return 1.0;
+        }
+        // Normalized Lorenz concentration ratio over linear calibrated survival:
+        // identically 1.0 at full quota, under pure mean shifts, and under pure
+        // between-request heterogeneity. Dampen smoothly when alpha < 1.0 already
+        // applies a concave boost to prefix survival.
+        let raw_ratio = (actual * forecast_total) / (forecast * actual_total);
+        let cohort_scale = (1.0 - 1.0 / lanes as f64) * alpha.min(1.0);
+        (1.0 + cohort_scale * (raw_ratio - 1.0)).clamp(1.0, SURPLUS_FACTOR_MAX)
+    }
+}
+
+fn interp_prefix(prefix: &[f64], pos: f64) -> f64 {
+    let lo = (pos.floor() as usize).min(prefix.len() - 1);
+    let hi = (lo + 1).min(prefix.len() - 1);
+    let frac = pos - lo as f64;
+    prefix[lo] + frac * (prefix[hi] - prefix[lo])
+}
 
 #[derive(Clone)]
 struct Forecast {
     request: RequestHandle,
     prefixes: Vec<speculation::PrefixEstimate>,
+    calibration: Vec<RequestCalibration>,
 }
 
 impl Forecast {
     fn new(request: RequestHandle, prior: &[f32], generated: u32) -> Self {
-        Self { request, prefixes: prior.iter().map(|&p| speculation::PrefixEstimate::new(f64::from(p), generated)).collect() }
+        Self {
+            request,
+            prefixes: prior.iter().map(|&p| speculation::PrefixEstimate::new(f64::from(p), generated)).collect(),
+            calibration: vec![RequestCalibration::new(generated); prior.len()],
+        }
+    }
+
+    fn prior_calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
+        if let Some(entry) = global.get(depth).filter(|entry| entry.observed) {
+            return entry.factor();
+        }
+        // Unobserved deeper prefixes inherit the deepest verified step's calibration
+        // rather than defaulting to unity, preventing upward drift when shallow shapes run.
+        for prev in (0..depth).rev() {
+            if let Some(factor) = self.calibration.get(prev).and_then(|entry| entry.local_factor()) {
+                return factor;
+            }
+            if let Some(entry) = global.get(prev).filter(|entry| entry.observed) {
+                return entry.factor();
+            }
+        }
+        global.get(depth).map_or(1.0, |entry| entry.factor())
+    }
+
+    fn calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
+        if let Some(factor) = self.calibration.get(depth).and_then(|entry| entry.local_factor()) {
+            return factor;
+        }
+        self.prior_calibration_factor(depth, global)
+    }
+
+    fn calibration_information(&self, depth: usize, generated: u32) -> f64 {
+        self.calibration.get(depth).map_or(REQUEST_CALIBRATION_PRIOR_WEIGHT, |entry| entry.information_at(generated))
+    }
+
+    fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64, sample_weight: f64, generated: u32, global: &[DepthCalibration]) {
+        let prior = self.prior_calibration_factor(depth, global);
+        if let Some(entry) = self.calibration.get_mut(depth) {
+            entry.observe(realized, predicted, sample_weight, generated, prior);
+        }
     }
 }
 
 pub(super) struct Forecasts {
     requests: [Option<Forecast>; REQUEST_LANES],
     pub(super) population: Vec<f32>,
+    population_weight: Vec<f32>,
+    calibration: Vec<DepthCalibration>,
+    surplus: SurplusHistory,
 }
 
 impl Forecasts {
     pub(super) fn new(token_capacity: usize) -> Self {
-        Self { requests: std::array::from_fn(|_| None), population: (0..token_capacity - 1)
-            .map(|i| 0.5f32.powi(i as i32 + 1)).collect() }
+        let depths = token_capacity - 1;
+        let population: Vec<f32> = (0..depths)
+            .map(|i| 0.5f32.powi(i as i32 + 1)).collect();
+        let population_weight = vec![POPULATION_PRIOR_WEIGHT; depths];
+        let calibration = vec![DepthCalibration::new(0.5); depths];
+        Self {
+            requests: std::array::from_fn(|_| None),
+            population,
+            population_weight,
+            calibration,
+            surplus: SurplusHistory::new(),
+        }
+    }
+
+    /// Moves the mean survival of the prefix at `depth` toward one observed value,
+    /// warming up from `POPULATION_PRIOR_WEIGHT` to `POPULATION_MAX_WEIGHT`.
+    pub(super) fn observe_population(&mut self, depth: usize, prefix: f32) {
+        debug_assert!(prefix.is_finite() && (0.0..=1.0).contains(&prefix));
+        let weight = (self.population_weight[depth] + 1.0).min(POPULATION_MAX_WEIGHT);
+        self.population_weight[depth] = weight;
+        self.population[depth] += (prefix - self.population[depth]) / weight;
+    }
+
+    /// Updates the host population prior along the conditional per-step chain rule from
+    /// one lane's observed cumulative prefix survivals, keeping deeper unobserved prefixes
+    /// proportional to observed shallower acceptance.
+    pub(super) fn observe_population_row(&mut self, observed: &[(usize, f64)]) {
+        if observed.is_empty() {
+            return;
+        }
+        let len = self.population.len();
+        let mut conditional = Vec::with_capacity(len);
+        let mut prev_pop = 1.0f64;
+        for &p in &self.population {
+            let target = f64::from(p).clamp(0.0, prev_pop);
+            conditional.push(if prev_pop > 1e-6 { (target / prev_pop).clamp(0.0, 1.0) } else { 0.0 });
+            prev_pop = target;
+        }
+        let mut prev_realized = 1.0f64;
+        for &(depth, realized) in observed {
+            let sample_weight = prev_realized.clamp(0.0, 1.0);
+            if sample_weight > 1e-6 {
+                let cond = (realized / sample_weight).clamp(0.0, 1.0);
+                let weight = (f64::from(self.population_weight[depth]) + sample_weight)
+                    .min(f64::from(POPULATION_MAX_WEIGHT));
+                self.population_weight[depth] = weight as f32;
+                conditional[depth] += sample_weight * (cond - conditional[depth]) / weight;
+            }
+            prev_realized = realized.clamp(0.0, prev_realized);
+        }
+        let mut survival = 1.0f64;
+        for (dst, cond) in self.population.iter_mut().zip(conditional) {
+            survival *= cond.clamp(0.0, 1.0);
+            *dst = survival as f32;
+        }
+    }
+
+    /// Calibrates raw per-step GPU confidence against realized conditional survival at `depth`.
+    #[cfg(test)]
+    pub(super) fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64) {
+        self.observe_calibration_weighted(depth, realized, predicted, 1.0);
+    }
+
+    pub(super) fn observe_calibration_weighted(&mut self, depth: usize, realized: f64, predicted: f64, sample_weight: f64) {
+        if let Some(entry) = self.calibration.get_mut(depth) {
+            entry.observe_weighted(realized, predicted, sample_weight);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn calibration_factor(&self, depth: usize) -> f64 {
+        if let Some(entry) = self.calibration.get(depth).filter(|entry| entry.observed) {
+            return entry.factor();
+        }
+        for prev in (0..depth).rev() {
+            if let Some(entry) = self.calibration.get(prev).filter(|entry| entry.observed) {
+                return entry.factor();
+            }
+        }
+        self.calibration.get(depth).map_or(1.0, |entry| entry.factor())
+    }
+
+    #[cfg(test)]
+    pub(super) fn request_calibration_factor(&self, request: RequestHandle, depth: usize) -> f64 {
+        self.requests[request.slot as usize]
+            .as_ref()
+            .filter(|forecast| forecast.request == request)
+            .map_or_else(
+                || self.calibration_factor(depth),
+                |forecast| forecast.calibration_factor(depth, &self.calibration),
+            )
+    }
+
+    pub(super) fn observe_surplus(&mut self, actual: Vec<f32>, forecast: Vec<f32>) {
+        self.surplus.push(actual, forecast);
+    }
+
+    pub(super) fn surplus_table(&self, depth: usize) -> Option<SurplusTable> {
+        self.surplus.build_table(depth)
+    }
+
+    #[cfg(test)]
+    pub(super) fn surplus_deep_entries(&self) -> usize {
+        self.surplus.deep.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn surplus_depth_one_entries(&self) -> usize {
+        self.surplus.depth_one.len()
     }
 }
 
@@ -72,27 +491,34 @@ impl RequestScheduler {
             .map(|lane| submission.lane_advance_ceiling(lane)).sum::<usize>()).sum()
     }
 
-    /// Learned proposals of a catalog with device prefix allocation are priced
-    /// from confidence forecasts; every other catalog is priced from verified
-    /// acceptance.
-    pub(super) fn confidence_forecasts(&self) -> bool {
-        self.proposal_source == speculation::ProposalSource::Mtp
-            && self.capabilities.speculative_allocations.iter().any(|shape| shape.4 == crate::execution::PrefixAllocation::Gpu)
-    }
-
     pub(super) fn speculative_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
-        if self.confidence_forecasts() {
+        if self.gpu_confidence() {
             let forecast = self.forecasts.requests[request.handle.slot as usize].as_ref()
                 .filter(|forecast| forecast.request == request.handle)
                 .cloned().unwrap_or_else(|| Forecast::new(request.handle, &self.forecasts.population, request.generated_tokens));
+            let mut cumulative_factor = 1.0f64;
             let mut bound = 1.0f64;
-            forecast.prefixes.iter().map(|estimate| {
-                bound = bound.min(if optimistic { estimate.upper(request.generated_tokens) } else { estimate.mean() });
+            forecast.prefixes.iter().enumerate().map(|(depth, estimate)| {
+                cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                let calibrated = estimate.mean() * cumulative_factor;
+                let value = if optimistic {
+                    let info = estimate.weight_at(request.generated_tokens)
+                        .min(forecast.calibration_information(depth, request.generated_tokens));
+                    calibrated + (20.0f64.ln() / (2.0 * info.max(1e-9))).sqrt()
+                } else {
+                    calibrated
+                };
+                bound = bound.min(value.clamp(0.0, 1.0));
                 bound
             }).collect()
         } else {
-            request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
+            request.acceptance.curve(request.generated_tokens, optimistic)
         }
+    }
+
+    /// Whether the model reports per-depth confidence on the GPU rather than leaving it to host estimates.
+    pub(super) fn gpu_confidence(&self) -> bool {
+        self.capabilities.speculative_allocations.iter().any(|shape| shape.4 == crate::execution::PrefixAllocation::Gpu)
     }
 
     pub(super) fn gpu_prefix_allocation(&self, batch: usize, drafts: usize, width: usize, packed: usize) -> bool {
@@ -141,8 +567,14 @@ impl RequestScheduler {
             if mask & (1 << slot) == 0 { return Vec::new(); }
             let request = self.slots[slot].request.as_ref().unwrap();
             if gpu { self.speculative_curve(request, optimistic) }
-            else { request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
-                .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha) * values[slot].output_token).collect() }
+            else {
+                let alpha = self.policy.adaptive_verification_alpha;
+                request.acceptance.curve(request.generated_tokens, optimistic)
+                    .into_iter().map(|probability| {
+                        let powered = if alpha == 1.0 { probability } else { probability.powf(alpha) };
+                        powered * values[slot].output_token
+                    }).collect()
+            }
         });
         let mut positions = Vec::new();
         for slot in bits(mask) {
@@ -164,8 +596,13 @@ impl RequestScheduler {
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
             let limit = self.speculative_tokens(request, width.min(drafts + 1));
-            probabilities[slot] = request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
-                .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha)).collect();
+            let alpha = self.policy.adaptive_verification_alpha;
+            let curve = request.acceptance.curve(request.generated_tokens, optimistic);
+            probabilities[slot] = if alpha == 1.0 {
+                curve
+            } else {
+                curve.into_iter().map(|probability| probability.powf(alpha)).collect()
+            };
             for position in 0..limit.saturating_sub(1) {
                 scores.push((probabilities[slot][position] * values[slot].output_token, position, slot));
             }
@@ -182,21 +619,40 @@ impl RequestScheduler {
 
     pub(super) fn speculative_information(&self, request: &LiveRequest, depth: usize) -> f64 {
         self.forecasts.requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
-            .map_or_else(|| request.acceptance.information(self.proposal_source, depth, request.generated_tokens),
-                |forecast| forecast.prefixes[depth].weight_at(request.generated_tokens))
+            .map_or_else(|| request.acceptance.information(depth, request.generated_tokens),
+                |forecast| {
+                    let info = forecast.prefixes[depth].weight_at(request.generated_tokens);
+                    if self.gpu_confidence() {
+                        info.min(forecast.calibration_information(depth, request.generated_tokens))
+                    } else {
+                        info
+                    }
+                })
     }
 
     pub(super) fn expected_speculative_tokens(&self, request: &LiveRequest, width: usize) -> f64 {
         self.proposal_forecast_tokens(request, width, false)
     }
 
-    fn proposal_forecast_tokens(&self, request: &LiveRequest, width: usize, optimistic: bool) -> f64 {
+    pub(super) fn proposal_forecast_tokens(&self, request: &LiveRequest, width: usize, optimistic: bool) -> f64 {
+        if width <= 1 {
+            return f64::from(width != 0);
+        }
         forecast_tokens(&self.powered_curve(request, optimistic), width)
     }
 
     /// Prefix survival raised to the adaptive verification exponent.
     pub(super) fn powered_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
-        self.speculative_curve(request, optimistic).into_iter().map(|p| p.powf(self.policy.adaptive_verification_alpha)).collect()
+        #[cfg(test)]
+        CURVE_EVALUATIONS.set(CURVE_EVALUATIONS.get() + 1);
+        let curve = self.speculative_curve(request, optimistic);
+        if self.policy.adaptive_verification_alpha == 1.0 {
+            return curve;
+        }
+        curve
+            .into_iter()
+            .map(|p| p.powf(self.policy.adaptive_verification_alpha))
+            .collect()
     }
 
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
@@ -211,8 +667,25 @@ impl RequestScheduler {
     }
 
     pub(super) fn observe_packed_forecasts(&mut self, step: &ScheduledStep,
-        records: &[CompletionRecord], confidence: &[Vec<f32>]) {
+        records: &[CompletionRecord], confidence: &[Vec<f32>],
+        observed_realized: &[(usize, usize, f64)]) {
+        // A model that does not report GPU confidence feeds the population from host estimates instead.
+        let gpu_confidence = self.gpu_confidence();
+        let mut round_cal = if gpu_confidence {
+            vec![(0.0f64, 0.0f64, 0.0f64, 0usize); self.forecasts.calibration.len()]
+        } else {
+            Vec::new()
+        };
+        let mut cursor = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
+            while cursor < observed_realized.len() && observed_realized[cursor].0 < row {
+                cursor += 1;
+            }
+            let row_start = cursor;
+            while cursor < observed_realized.len() && observed_realized[cursor].0 == row {
+                cursor += 1;
+            }
+            let row_realized = &observed_realized[row_start..cursor];
             let record = &records[lane.request.slot as usize];
             let Some(vector) = record.vector.as_ref() else { continue; };
             if !matches!(record.status, 1 | 2) || vector.emitted_count == 0
@@ -221,13 +694,90 @@ impl RequestScheduler {
             let mut forecast = self.forecasts.requests[lane.request.slot as usize].take()
                 .filter(|forecast| forecast.request == lane.request)
                 .unwrap_or_else(|| Forecast::new(lane.request, &self.forecasts.population, generated));
+            let depth_limit = lane.tokens.saturating_sub(1).min(step.draft_tokens);
+            let cal_factors = if gpu_confidence && depth_limit >= 1 {
+                let mut cumulative_factor = 1.0f64;
+                (0..depth_limit)
+                    .map(|depth| {
+                        cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                        cumulative_factor
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let mut host_pred = if !cal_factors.is_empty() {
+                let mut bound = 1.0f64;
+                (0..depth_limit).map(|depth| {
+                    let calibrated = forecast.prefixes[depth].mean() * cal_factors[depth];
+                    bound = bound.min(calibrated.clamp(0.0, 1.0));
+                    bound as f32
+                }).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let mut actual_cal = if !host_pred.is_empty() {
+                Vec::with_capacity(depth_limit)
+            } else {
+                Vec::new()
+            };
+            let mut step_confidences = Vec::with_capacity(depth_limit);
             let mut prefix = 1.0f32;
-            for depth in 0..lane.tokens.saturating_sub(1).min(step.draft_tokens) {
-                prefix *= confidence[row][depth];
+            let mut actual_bound = 1.0f64;
+            for depth in 0..depth_limit {
+                let step_c = confidence[row][depth];
+                step_confidences.push(step_c);
+                prefix *= step_c;
+                if !host_pred.is_empty() {
+                    let calibrated = f64::from(prefix) * cal_factors[depth];
+                    actual_bound = actual_bound.min(calibrated.clamp(0.0, 1.0));
+                    actual_cal.push(actual_bound as f32);
+                }
                 forecast.prefixes[depth].observe(f64::from(prefix), generated);
-                self.forecasts.population[depth] += POPULATION_WEIGHT * (prefix - self.forecasts.population[depth]);
+                if gpu_confidence { self.forecasts.observe_population(depth, prefix); }
+            }
+            if !host_pred.is_empty() {
+                self.forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
+            }
+            if gpu_confidence {
+                let mut prev_realized = 1.0f64;
+                for &(_, depth, realized) in row_realized {
+                    if let Some(&step_c) = step_confidences.get(depth) {
+                        let sample_weight = prev_realized.clamp(0.0, 1.0);
+                        if sample_weight > 1e-6 {
+                            let cond_realized = (realized / sample_weight).clamp(0.0, 1.0);
+                            let cond_pred = f64::from(step_c).clamp(0.0, 1.0);
+                            forecast.observe_calibration(
+                                depth, cond_realized, cond_pred, sample_weight, generated, &self.forecasts.calibration,
+                            );
+                            if let Some(acc) = round_cal.get_mut(depth) {
+                                acc.0 += sample_weight * cond_realized;
+                                acc.1 += sample_weight * cond_pred;
+                                acc.2 += sample_weight;
+                                acc.3 += 1;
+                            }
+                        }
+                        prev_realized = realized;
+                    }
+                }
             }
             self.forecasts.requests[lane.request.slot as usize] = Some(forecast);
+        }
+        // Update the global calibration prior once per completed round using the round's
+        // survival-weighted conditional realized and predicted probabilities across contributing
+        // lanes, so a single correlated large-batch dip cannot overwrite the prior in one step.
+        if gpu_confidence {
+            for (depth, (sum_real, sum_pred, sum_w, count)) in round_cal.into_iter().enumerate() {
+                if count > 0 && sum_w > 1e-6 {
+                    let round_w = (sum_w / count as f64).clamp(0.0, 1.0);
+                    self.forecasts.observe_calibration_weighted(
+                        depth,
+                        (sum_real / sum_w).clamp(0.0, 1.0),
+                        (sum_pred / sum_w).clamp(0.0, 1.0),
+                        round_w,
+                    );
+                }
+            }
         }
     }
 }
@@ -297,11 +847,19 @@ impl RequestScheduler {
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
             prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
-            rate: ValueRate::new(shape.nanos, value, age), feedback: false })
+            rate: ValueRate::new(shape.nanos, value, age), feedback: false, cold_seed_prefill: false })
     }
 
+    #[cfg(test)]
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
+        let mut curves = CurveCache::new(optimistic);
+        self.packed_round_candidates_with_curves(output, values, age, optimistic, &mut curves);
+    }
+
+    /// Price packed speculative rounds while reusing per-lane powered curves for the same `optimistic` mode.
+    pub(super) fn packed_round_candidates_with_curves(&self, output: &mut Vec<Candidate>,
+        values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool, curves: &mut CurveCache) {
         let available: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, entry)| {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
@@ -309,13 +867,11 @@ impl RequestScheduler {
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
-        // Lane forecasts stay fixed while shapes compete; evaluate each at most once.
-        let mut curves: [Option<Vec<f64>>; REQUEST_LANES] = std::array::from_fn(|_| None);
         let mut order = Vec::with_capacity(available.len());
         let mut frontier = std::collections::BinaryHeap::new();
         for shape in self.costs.packed_round_shapes() {
-            if shape.batch > self.limits.max_active.next_power_of_two()
-                || !self.speculative_catalog[shape.batch.ilog2() as usize].contains(&shape.width) { continue; }
+            if shape.batch > self.limits.request_slots
+                || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
             if self.speculative_fixed_width.is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
                 let prefixes = fixed_prefixes.entry((shape.drafts, shape.width)).or_insert_with(|| {
@@ -323,7 +879,7 @@ impl RequestScheduler {
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let length = self.speculative_tokens(request, shape.width.min(shape.drafts + 1));
                         let expected = f64::from(length != 0) + request.acceptance.curve(
-                            self.proposal_source, request.generated_tokens, false)[..length.saturating_sub(1)]
+                            request.generated_tokens, false)[..length.saturating_sub(1)]
                             .iter().map(|&probability| {
                                 if self.policy.adaptive_verification_alpha == 1.0 { probability }
                                 else { probability.powf(self.policy.adaptive_verification_alpha) }
@@ -338,12 +894,17 @@ impl RequestScheduler {
             }
             // Speculative positions ranked by marginal forecast tokens; shapes with equal
             // draft and width bounds share the ranking.
+            let gpu_alloc = self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens);
+            let depth_cap = shape.drafts.min(shape.width.saturating_sub(1));
             let forecast = forecasts.entry((shape.drafts, shape.width)).or_insert_with(|| {
                 let mut scores = Vec::new();
                 for &slot in &available {
                     let request = self.slots[slot].request.as_ref().unwrap();
                     let limit = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
-                    let curve = curves[slot].get_or_insert_with(|| self.powered_curve(request, optimistic));
+                    if limit <= 1 {
+                        continue;
+                    }
+                    let curve = curves.get_or_insert_with(slot, optimistic, || self.powered_curve(request, optimistic));
                     let mut before = 1.0;
                     for position in 0..limit.saturating_sub(1) {
                         let total = forecast_tokens(curve, position + 2);
@@ -355,12 +916,19 @@ impl RequestScheduler {
                     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
                 let gains: Vec<_> = scores.iter().map(|&(score, _, slot)|
                     score * values[slot].output_token).collect();
+                let slot_prices: Vec<_> = scores.iter().map(|&(_, _, slot)|
+                    values[slot].output_token).collect();
                 let mut ranks: [Vec<usize>; REQUEST_LANES] = std::array::from_fn(|_| Vec::new());
                 for (rank, &(_, _, slot)) in scores.iter().enumerate() { ranks[slot].push(rank); }
-                (gains, ranks)
+                let surplus = if self.gpu_confidence() {
+                    self.forecasts.surplus_table(depth_cap)
+                } else {
+                    None
+                };
+                (gains, slot_prices, ranks, surplus)
             });
-            let (gains, ranks) = (&forecast.0, &forecast.1);
-            let host_ranking = if self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
+            let (gains, slot_prices, ranks, surplus_table) = (&forecast.0, &forecast.1, &forecast.2, &forecast.3);
+            let host_ranking = if gpu_alloc {
                 None
             } else {
                 Some(host_rankings.entry((shape.drafts, shape.width)).or_insert_with(||
@@ -397,7 +965,8 @@ impl RequestScheduler {
                 let mut host_lengths = [0; REQUEST_LANES];
                 // A lane's value changes only when its host prefix length does.
                 let mut lane_terms = [(0, 0.0); REQUEST_LANES];
-                let (mut mask, mut pending_value, mut draft_value) = (0u64, 0., 0.);
+                let (mut mask, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
+                    (0u64, 0., 0., 0., 0usize);
                 for (count, &(slot, _)) in order.iter().take(shape.batch.min(shape.tokens)).enumerate() {
                     mask |= 1 << slot;
                     pending_value += base[slot];
@@ -418,11 +987,24 @@ impl RequestScheduler {
                         for &rank in &ranks[slot] {
                             frontier.push(rank);
                             draft_value += gains[rank];
+                            draft_cap += slot_prices[rank];
                         }
-                        while frontier.len() > shape.tokens - count - 1 {
-                            draft_value -= gains[frontier.pop().unwrap()];
+                        total_ceiling_drafts += ranks[slot].len();
+                        let lanes = count + 1;
+                        let draft_budget = shape.tokens - lanes;
+                        while frontier.len() > draft_budget {
+                            let evicted = frontier.pop().unwrap();
+                            draft_value -= gains[evicted];
+                            draft_cap -= slot_prices[evicted];
                         }
-                        pending_value + draft_value
+                        let effective_draft = if lanes >= 2 && draft_budget > 0 && draft_budget < total_ceiling_drafts {
+                            let surplus = surplus_table.as_ref().map_or(1.0, |t|
+                                t.factor(lanes, draft_budget, self.policy.adaptive_verification_alpha));
+                            (draft_value * surplus).min(draft_cap)
+                        } else {
+                            draft_value
+                        };
+                        pending_value + effective_draft
                     };
                     if best.is_none_or(|(old_mask, old_value, _)|
                         value > old_value || (value == old_value &&
@@ -436,7 +1018,7 @@ impl RequestScheduler {
                 output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                     prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
-                    rate: ValueRate::new(nanos, value, age), feedback: false,
+                    rate: ValueRate::new(nanos, value, age), feedback: false, cold_seed_prefill: false,
                     });
             }
         }

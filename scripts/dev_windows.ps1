@@ -99,7 +99,7 @@ switch ($Action) {
     'Test' {
         if (-not (Test-Path -LiteralPath $templates)) { throw 'Run scripts/setup_windows.ps1 to prepare frontend test fixtures.' }
         $failed = @()
-        foreach ($crate in @('eos', 'selene', 'helios', 'flare', 'flare-cli')) {
+        foreach ($crate in @('eos', 'selene', 'helios', 'flare', 'flare-winui/bridge', 'flare-cli')) {
             $cargoArguments = @('test', '--locked', '--release', '--manifest-path', "$crate/Cargo.toml")
             if ($crate -eq 'helios') { $cargoArguments += @('--features', 'runtime-core,server') }
             & cargo @cargoArguments

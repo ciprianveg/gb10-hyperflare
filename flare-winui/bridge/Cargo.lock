@@ -557,7 +557,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "deepseek-recipe"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270#6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -579,7 +579,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-core"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270#6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
 dependencies = [
  "deepseek-recipe-macros",
  "serde",
@@ -589,7 +589,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-encoding"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270#6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
 dependencies = [
  "aho-corasick",
  "deepseek-recipe-core",
@@ -603,7 +603,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-macros"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270#6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -694,7 +694,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -765,7 +765,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -830,20 +830,32 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 name = "flare"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "flare-helios",
  "hf-hub 0.5.0",
+ "http",
+ "http-body-util",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "libc",
  "libloading",
  "log",
+ "mdns-sd",
  "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "toml",
+ "tower-service",
  "ureq 3.4.2",
  "url",
+ "webpki-roots 1.0.9",
  "windows-sys 0.61.2",
 ]
 
@@ -873,6 +885,7 @@ dependencies = [
  "flare-selene",
  "flate2",
  "futures-util",
+ "gif",
  "httpdate",
  "image-webp",
  "io-uring",
@@ -883,6 +896,7 @@ dependencies = [
  "prost",
  "prost-build",
  "ratatui",
+ "rayon",
  "ring",
  "ryu",
  "serde",
@@ -902,11 +916,14 @@ name = "flare-selene"
 version = "0.1.0"
 dependencies = [
  "blake2",
+ "cc",
+ "crc32fast",
  "flare-eos",
  "hyper-util",
  "io-uring",
  "libc",
  "prost",
+ "rayon",
  "rustls",
  "tokio",
  "tokio-rustls",
@@ -917,11 +934,12 @@ dependencies = [
  "tower",
  "twox-hash",
  "windows-sys 0.61.2",
+ "zstd-safe",
 ]
 
 [[package]]
 name = "flare-winui-bridge"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "flare",
  "tempfile",
@@ -958,6 +976,15 @@ dependencies = [
  "borrow-or-share",
  "ref-cast",
  "serde",
+]
+
+[[package]]
+name = "flume"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
+dependencies = [
+ "spin",
 ]
 
 [[package]]
@@ -1108,6 +1135,15 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
+]
+
+[[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "weezl",
 ]
 
 [[package]]
@@ -1402,6 +1438,16 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1725,6 +1771,20 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "mdns-sd"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9aaf7ecb589a3bb5e9642c3e5f79e1e54a8ea8c1c48bc9975c39d77fa640764c"
+dependencies = [
+ "fastrand",
+ "flume",
+ "if-addrs",
+ "mio",
+ "socket-pktinfo",
+ "socket2",
+]
 
 [[package]]
 name = "memchr"
@@ -2136,7 +2196,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "petgraph",
@@ -2157,7 +2217,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2436,7 +2496,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2639,13 +2699,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e"
 
 [[package]]
+name = "socket-pktinfo"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "512f5c35377cf69f350b106df2366c3a1df6bd01b047a7a58c8390b70d28838d"
+dependencies = [
+ "libc",
+ "socket2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2664,6 +2735,9 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
+dependencies = [
+ "lock_api",
+]
 
 [[package]]
 name = "spm_precompiled"
@@ -2790,10 +2864,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3476,6 +3550,12 @@ checksum = "7dcd9d09a39985f5344844e66b0c530a33843579125f23e21e9f0f220850f22a"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "weezl"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "winapi"

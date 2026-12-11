@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Caller-owned byte storage for serialized planned operators."""
+"""Preparation workspace and typed invocation-local scratch views."""
 
 from __future__ import annotations
 
@@ -49,22 +49,34 @@ def scratch_views(backing, shapes):
     return tuple(views)
 
 
-class ScratchArena:
-    """Grow during preparation, then retain one address for graph capture.
+def _validate_reserve_sms(value, name="reserve_sms"):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
 
-    With ``overlap`` false, recipes compose every branch on the main stream:
-    the arena then creates no auxiliary stream and accepts no concurrent plans.
+
+class ScratchArena:
+    """Share tuning workspace and retire declaration storage before compilation.
+
+    With ``overlap`` false, preparation creates no auxiliary stream and accepts
+    no concurrent plans. Serving forwards allocate their own temporary tensors.
     """
 
-    def __init__(self, device, *, overlap=True, allocation_pool=None):
+    def __init__(self, device, *, overlap=True, allocation_pool=None, min_reserve_sms=0):
         if type(overlap) is not bool:
             raise TypeError("overlap must be a boolean")
+        _validate_reserve_sms(min_reserve_sms, "min_reserve_sms")
         self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
         self.allocation_pool = allocation_pool
         self.overlap = overlap
         self.frozen = False
+        self._released = False
         self._finalizers = []
+        self._preparation_releases = []
         self._parallel_plans = []
+        self._min_reserve_sms = min_reserve_sms
+        self._max_parallel_reserve_sms = 0
+        self._parallel_reserve_sms = {}
+        self._cooperative_plans = {}
         self._auxiliary_stream = None
         self._recorded_views = None
         self._binding_views = None
@@ -79,14 +91,22 @@ class ScratchArena:
 
     @property
     def auxiliary_stream(self):
+        self._require_active()
         if not self.overlap:
             raise RuntimeError("stream overlap is disabled; compose this branch on the main stream")
         if self._auxiliary_stream is None:
             from cuda.bindings import driver as cuda
 
             # PyTorch's round-robin stream pool can alias a later capture stream.
+            # Highest stream priority lets small collective kernels preempt main-stream GEMMs.
             with torch.cuda.device(self.device):
-                status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+                pstatus, _least, greatest = cuda.cuCtxGetStreamPriorityRange()
+                if pstatus == cuda.CUresult.CUDA_SUCCESS and greatest < 0:
+                    status, handle = cuda.cuStreamCreateWithPriority(
+                        cuda.CUstream_flags.CU_STREAM_NON_BLOCKING, greatest
+                    )
+                else:
+                    status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
                 if status != cuda.CUresult.CUDA_SUCCESS:
                     raise RuntimeError(f"cannot create overlap stream: {status}")
                 stream = torch.cuda.ExternalStream(int(handle), device=self.device)
@@ -94,22 +114,76 @@ class ScratchArena:
             self._auxiliary_stream = stream
         return self._auxiliary_stream
 
-    def register_parallel(self, *plans):
-        """Declare plans whose workspaces must coexist within a captured fork."""
+    @property
+    def reserve_sms_floor(self) -> int:
+        """Minimum SMs cooperative kernels on this arena must leave unscheduled."""
+        if not self.overlap:
+            return 0
+        return max(self._min_reserve_sms, self._max_parallel_reserve_sms)
+
+    def require_reserve_sms(self, count: int) -> None:
+        """Raise the arena-wide cooperative SM reservation floor."""
+        _validate_reserve_sms(count)
+        if count == 0:
+            return
+        if not self.overlap:
+            raise RuntimeError("stream overlap is disabled; cooperative SM reservation requires overlap")
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        for declared in self._cooperative_plans.values():
+            if declared < count:
+                raise ValueError(
+                    f"cooperative plan registered with reserve_sms={declared}, below required floor {count}"
+                )
+        self._min_reserve_sms = max(self._min_reserve_sms, count)
+
+    def resolve_reserve_sms(self, requested: int = 0) -> int:
+        """Return at least ``requested`` and any active overlap SM floor."""
+        _validate_reserve_sms(requested)
+        if not self.overlap:
+            return requested
+        return max(requested, self.reserve_sms_floor)
+
+    def register_cooperative_plan(self, plan, *, reserve_sms: int) -> None:
+        """Record a cooperative plan's reserved SM count and verify overlap floors."""
+        _validate_reserve_sms(reserve_sms)
+        if plan is None:
+            return
+        if self.frozen:
+            raise RuntimeError("scratch declarations are frozen")
+        key = id(plan)
+        if self.overlap:
+            required = max(self._min_reserve_sms, self._parallel_reserve_sms.get(key, 0))
+            if reserve_sms < required:
+                raise ValueError(
+                    f"cooperative plan requires reserve_sms >= {required} for active overlap, got {reserve_sms}"
+                )
+        prev = self._cooperative_plans.get(key)
+        # Keep the weakest-link headroom guaranteed across all cooperative ops sharing `plan`.
+        self._cooperative_plans[key] = reserve_sms if prev is None else min(prev, reserve_sms)
+
+    def register_parallel(self, *plans, reserve_sms: int = 0):
+        """Declare plans that need disjoint workspace during preparation."""
         if not self.overlap:
             raise RuntimeError("stream overlap is disabled; serial plans share scratch")
         if self.frozen:
             raise RuntimeError("scratch declarations are frozen")
         if len(plans) < 2:
             raise ValueError("parallel scratch requires at least two plans")
+        _validate_reserve_sms(reserve_sms)
+        if reserve_sms > 0:
+            for plan in plans:
+                declared = self._cooperative_plans.get(id(plan))
+                if declared is not None and declared < reserve_sms:
+                    raise ValueError(
+                        f"cooperative plan registered with reserve_sms={declared}, "
+                        f"but parallel overlap requires at least {reserve_sms} reserved SMs"
+                    )
+            for plan in plans:
+                key = id(plan)
+                self._parallel_reserve_sms[key] = max(self._parallel_reserve_sms.get(key, 0), reserve_sms)
+            self._max_parallel_reserve_sms = max(self._max_parallel_reserve_sms, reserve_sms)
         self._parallel_plans.append(plans)
-
-    def replace_parallel_plans(self, replacements):
-        """Rebind declared forks when prepared plan choices change before capture."""
-        if self.frozen:
-            raise RuntimeError("scratch declarations are frozen")
-        self._parallel_plans = [tuple(replacements.get(plan, plan) for plan in group)
-                                for group in self._parallel_plans]
 
     def parallel_nbytes(self, requirement):
         sizes = {}
@@ -122,6 +196,7 @@ class ScratchArena:
                     for group in self._parallel_plans), default=0)
 
     def reserve(self, nbytes):
+        self._require_active()
         if type(nbytes) is not int or nbytes < 0:
             raise ValueError("scratch size must be a nonnegative integer")
         if nbytes > self.nbytes:
@@ -136,7 +211,42 @@ class ScratchArena:
     def freeze(self):
         self.frozen = True
 
+    def release_preparation(self):
+        """Retire finalized workspace before capture when all consumers use local scratch.
+
+        The caller must finish tuning and binding finalizers, synchronize their
+        work, and ensure no execution depends on this arena's storage. Existing
+        tensor views retain their own storage ownership; this method does not
+        inspect consumers or infer whether release is safe.
+        """
+        if self._released:
+            return
+        if not self.frozen or self._finalizers:
+            raise RuntimeError("scratch preparation release requires completed binding finalization")
+        for callback in self._preparation_releases:
+            callback()
+        self._preparation_releases.clear()
+        self.tensor = torch.empty(0, dtype=torch.uint8, device=self.device)
+        self._parallel_plans.clear()
+        self._parallel_reserve_sms.clear()
+        self._cooperative_plans.clear()
+        self._min_reserve_sms = 0
+        self._max_parallel_reserve_sms = 0
+        self._released = True
+
+    def register_preparation_release(self, callback):
+        """Release shared declaration owners after every binding has finalized."""
+        self._require_active()
+        if not callable(callback):
+            raise TypeError("preparation release must be callable")
+        self._preparation_releases.append(callback)
+
+    def _require_active(self):
+        if self._released:
+            raise RuntimeError("scratch preparation storage has been released")
+
     def trim(self, nbytes):
+        self._require_active()
         if type(nbytes) is not int or nbytes < 0:
             raise ValueError("scratch size must be a nonnegative integer")
         capacity = (nbytes + 255) // 256 * 256
@@ -185,8 +295,9 @@ class ScratchArena:
             raise TypeError("scratch binding finalizer must be callable")
         self._finalizers.append(callback)
 
-    def finalize(self, *, group=None, retain=False):
-        """Bind scratch views, retaining callbacks only for preparation trial graphs."""
+    def finalize(self, *, group=None):
+        """Bind scratch views and clear registered finalizers."""
+        self._require_active()
         if group is None:
             for callback in self._finalizers:
                 callback()
@@ -214,8 +325,7 @@ class ScratchArena:
                         callback()
                 finally:
                     self._binding_views = None
-        if not retain:
-            self._finalizers.clear()
+        self._finalizers.clear()
 
 
 def _shared_views(layouts):
@@ -287,66 +397,12 @@ def planned_scratch(specs, workspace=None):
 
 
 def prime_owners(workspace, *owners):
-    """Keep the arena in prepared plans without pinning pre-finalization views.
+    """Keep preparation storage without retaining disposable declaration views.
 
-    b12x retains priming owners until a plan is released. Serving components
-    own their finalized bindings; benchmark calls retain concrete trial views.
+    b12x retains priming owners until a plan is released. Functional execution
+    supplies invocation tensors; standalone calls retain their concrete owners.
     """
     return (workspace,) if isinstance(workspace, ScratchArena) else owners
-
-
-def overlay(objects, *, keep=()):
-    """Place each scratch dataclass's tensors at the start of one shared byte buffer.
-
-    The objects overlap one another, so they must never be live at the same time.
-    Views within an object keep their relationships. Nested dataclasses of a `keep`
-    type retain their own storage, for example buffers holding prepared constants.
-    """
-    import dataclasses
-
-    def tensors(value, found):
-        if isinstance(value, keep):
-            return
-        if isinstance(value, torch.Tensor):
-            if value.numel():
-                found.append(value)
-        elif dataclasses.is_dataclass(value):
-            for field in dataclasses.fields(value):
-                tensors(getattr(value, field.name), found)
-
-    layouts, device = [], None
-    for value in objects:
-        found, offsets, size = [], {}, 0
-        tensors(value, found)
-        for tensor in found:
-            storage = tensor.untyped_storage()
-            if storage.data_ptr() not in offsets:
-                offsets[storage.data_ptr()] = size
-                size += (storage.nbytes() + 255) // 256 * 256
-            device = tensor.device
-        layouts.append((offsets, size))
-    if device is None:
-        return tuple(objects)
-    shared = torch.zeros(max(size for _, size in layouts), dtype=torch.uint8, device=device)
-    if shared.numel() % 8:
-        raise ValueError("overlaid scratch must keep 8-byte storage alignment")
-
-    def rebase(value, offsets):
-        if isinstance(value, keep):
-            return value
-        if isinstance(value, torch.Tensor):
-            if not value.numel():
-                return value
-            # as_strided offsets count elements from the start of the shared storage.
-            start = offsets[value.untyped_storage().data_ptr()] // value.element_size()
-            return shared.view(value.dtype).as_strided(value.shape, value.stride(), start + value.storage_offset())
-        if dataclasses.is_dataclass(value):
-            return dataclasses.replace(value, **{field.name: rebase(getattr(value, field.name), offsets)
-                                                 for field in dataclasses.fields(value) if field.init})
-        return value
-
-    return tuple(rebase(value, offsets) for value, (offsets, _) in zip(objects, layouts, strict=True))
-
 
 
 class GraphBufferPool:

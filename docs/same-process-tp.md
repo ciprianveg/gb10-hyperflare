@@ -1,179 +1,119 @@
 # Tensor-parallel ranks in one process
 
-A tensor-parallel runtime core loads into one Helios process with one CUDA
-context and execution thread per rank. Each rank owns a fixed device arena,
-mapped host regions, modules, graphs, and replay streams. Peer buffers have
-the same addresses during preparation and serving.
-
-The [core design](runtime-core-design.md) defines serialization and
-loading. The [core design](core-design.md) defines model contracts and request
-scheduling. Preparation uses Python rank processes; core serving uses
-Rust rank threads.
+A single-host tensor-parallel runtime core loads into one Helios process with one CUDA
+context and execution thread per rank. Each rank owns a fixed device arena, mapped host
+regions, modules, graphs, and replay streams, keeping peer addresses identical across Python
+rank-process preparation and Rust rank-thread serving. See
+[runtime core design](runtime-core-design.md) for serialization and loading,
+[prepared model contract](../helios/model-contract.md) for model interfaces, and
+[prepared-graph scheduling](scheduling-runtime-design.md) for scheduling policy.
 
 ## 1. CUDA contexts and peer access
 
-CUDA unified addressing gives device allocations, mapped host allocations,
-and registered host regions distinct addresses in the process. A pointer
-identifies storage; the allocation records its owning device.
-
-A context owns streams, events, modules, functions, and graph executables.
-`cuCtxSetCurrent` binds a context to the calling thread. Each execution thread
-binds its rank's context before issuing CUDA work. Modules and functions are
-loaded per context; Flare preserves one graph per rank.
-
-The core allocator creates physical storage with `cuMemCreate`, maps it
-with `cuMemMap`, and grants access with `cuMemSetAccess`, using one access
-descriptor per reader device. Access applies to the mapping. Core serving
-uses these VMM grants; it does not import legacy CUDA IPC handles.
-
-Peer traffic crosses the PCIe fabric according to device topology. Process
-boundaries do not change that route. The b12x PCIe barriers use system-scope
-stores to peer signal slots and loads from local slots; their atomics operate
-on local memory. Preparation must validate that each collective's worker grid
-can remain resident on every participating GPU. The collective transport and
-its signal and payload buffers stay alive until all ranks drain.
+CUDA unified addressing gives device, mapped host, and registered host allocations distinct
+process-wide addresses while tracking each owning device. Contexts own streams, events,
+modules, functions, and graph executables; each rank thread binds its context via
+`cuCtxSetCurrent` before CUDA calls, loading modules and one graph per rank. Storage uses
+CUDA VMM (`cuMemCreate`, `cuMemMap`, `cuMemSetAccess`) with one access descriptor per reader
+device and no CUDA IPC handle import. Peer traffic crosses PCIe identically across processes
+or threads. The b12x PCIe spin-barriers issue system-scope stores to peer signal slots, loads
+from local slots, and local-memory atomics; preparation must verify worker-grid residency on
+every GPU, and collective transport plus signal and payload buffers stay alive until all
+ranks drain.
 
 ## 2. Address layout and preparation
 
-Every preparation process reserves every rank's device arena and host range.
-For rank `r`, each range spans 1 TiB:
+Every preparation process reserves every rank's device arena and assigns disjoint mapped host
+ranges ([`heliopause/src/allocator.rs`](../heliopause/src/allocator.rs)), 1 TiB per rank `r`:
 
-| Region | Base |
-|---|---|
-| Device | `0x0200_0000_0000 + r × 2^40` |
-| Mapped host | `0x0c00_0000_0000 + r × 2^40` |
+| Region | Default base |
+| --- | --- |
+| Device | `0x0800_0000_0000 + r * 2^40` (Linux); `0x0400_0000_0000 + r * 2^40` (Windows) |
+| Mapped host | `0x0c00_0000_0000 + r * 2^40` when device ranges end `<= 0x0c00_0000_0000`; else `0x2000_0000_0000 + r * 2^40` (Linux) |
 
-The [preparation allocator](../heliopause/src/allocator.rs) serves these
-disjoint arenas. Owners export VMM physical allocations as POSIX file
-descriptors. Peers import the handles, map them at the owner's recorded
-address, and grant their own device access. A preparation rank therefore
-captures the addresses that the serving process will use.
+Two narrow-aperture fallbacks handle hosts where the default host window does not fit: under
+Windows WDDM (`window_host_layout`), when `HOST_BASE` exceeds `1 << bits`, mapped host ranges
+sit granule-aligned immediately after the device windows inside `1 << bits`; on non-WDDM
+CUDA VMM host platforms (`vmm_host_window`), if the default range cannot be reserved, the
+allocator probes a 1 GiB-aligned fallback (up to 8 GiB/rank), preferring immediately before
+the device window at or above `min_host_base` before trying immediately after. Overlaps or
+unreservable ranges fail initialization. Preparation exports VMM allocations as POSIX fds so
+peers map at the owner's recorded address; pointer tables, kernel parameters, and tensor maps
+keep captured bytes, only the owner stores payloads, and the loader reserves all ranges
+before mapping (aborting on collisions). N-gram tables store once with a shared reader and
+portable mapped staging while mailboxes belong to each rank's context; RAM and disk tables
+share rank graphs.
 
-Collective pointer tables, kernel parameters, and opaque tensor maps can
-retain their captured bytes. Peer allocation records identify the owner;
-only the owner stores a payload. The loader reserves all address ranges
-before mapping storage and checks that every requested address was honored.
-Address collisions fail startup.
+## 3. Loading, access grants, and rank coordination
 
-N-gram tables are stored once in the core. A shared reader gathers rows
-for all ranks; each rank copies them into its own compact GPU buffers.
-Portable mapped staging and readiness flags are shared, while request
-mailboxes belong to their rank's context. RAM and disk table storage use
-the same rank graphs.
+[`NativeModel`](../helios/src/runtime_core/model.rs) validates GPU count, architecture, rank
+layout, peer dependencies, and graph coverage, verifies rank allocations do not overlap, and
+creates every device context before mapping storage. Allocation, payload loading (16 MiB
+process-wide pinned staging bound), kernel loading, and graph upload run concurrently across
+ranks joined between stages, with common runtime-sized row/page capacity across ranks.
 
-## 3. Loading and rank coordination
+- **Reader-group `cuMemSetAccess` grants:** Each mapping gets one `cuMemSetAccess` grant for
+  its owner and the ranks importing it as peer memory; signed reader declarations must cover
+  those ranks and may list unused ranks (keeping all-rank reader cores compatible without
+  granting outside the import group). Static mappings get access at allocation; runtime-sized
+  cache mappings get access after backing maps and before zeroing or graph use; continuation
+  aliases have permissions independent of the KV plane they borrow.
+- **Shared-cache startup logging:** Logs each reader GPU's `cuMemGetInfo_v2` free bytes
+  before/after mapping grants, signed used-byte delta, owner, address, backed size, mapping
+  count, and reader rank/device pairs (physical backing is already allocated at first sample;
+  values include driver access state and external activity rather than transient driver
+  peaks; remote KV bytes are not charged as duplicated physical storage; failed grants report
+  exact range, readers, and CUDA status).
+- **Single-attempt cache grants:** Fixed model and comm buffers allocate before cache sizing.
+  Cache backing and access grants are attempted once—errors abort startup with the original
+  CUDA status without shrinking capacity and retrying—and capacities publish only after all
+  ranks map and grant cache. CUDA free bytes do not describe every driver resource limit.
 
-[NativeModel](../helios/src/runtime_core/model.rs) validates GPU count,
-architecture, rank layout, peer dependencies, and selected graph coverage
-before serving. Rank loading stages allocate fixed storage, load payloads,
-load kernels, and instantiate and upload graphs in parallel, joining rank
-threads between stages. Runtime-sized rows and pages use a common capacity
-that fits every rank. Payload staging has a process-wide bound.
+Serving steps coordinate via the lock-free two-slot parity ping-pong ring `DispatchRing`
+([`helios/src/execution/threaded.rs:198-235`](../helios/src/execution/threaded.rs)) with zero
+per-step heap allocations. Rank zero publishes `Commit` before `local.submit()` so ranks
+enter collectives concurrently; pre-commit backpressure publishes `Cancel` (unpoisoned),
+while peer, pre-commit local, or post-commit errors publish `Drain`. Peers inspect `decision`
+for their epoch before `drain` so already-committed frames launch and drain. Parity slot
+`epoch & 1` is reused for `epoch >= 3` only after `wait_peer_acks((epoch - 1) << 1)` acquires
+every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows. Fences
+retire only when all ranks agree on epochs, consumed tokens, and status; a 120-second
+deadline bounds stranded collectives, and frame, graph, and collective owners stay live until
+all referencing ranks complete.
 
-The scheduler coordinates rank zero and peer execution threads through
-[the threaded executor](../helios/src/execution/threaded.rs). A step carries
-one fence, graph selection, grammar state, and upload set. Each rank validates
-its inputs before commit, launches its graph, and transfers completion
-records. The coordinator retires the fence only when all ranks agree on
-request epochs, consumed-token counts, and status. Rank zero delivers
-sampled output.
+At most two steps are outstanding: a second step enters only after the first commits and both
+allow pipelining (`can_submit_pending` in [`protocol.rs`](../helios/src/execution/threaded/protocol.rs)
+and `GraphKind::pipelines()` in [`manifest.rs`](../helios/src/execution/manifest.rs):
+`Decode`, `Speculative`, and `Prefill`). Non-terminal `Prefill` pipelines only when
+`plan_requires_feedback` ([`scheduler.rs`](../helios/src/scheduler.rs)) is false (no grammar
+constraint, active age-priced stream, prompt logprobs, feedback-requiring checkpoint capture,
+stale/probe cost, or barrier); all other operations require an empty window.
 
-One coordinated step is outstanding at a time. A 120-second completion
-deadline bounds stranded collectives. Input frames, completion frames, graph
-owners, and collective storage remain retained until every referencing
-rank finishes. Captured GPU collectives perform the reductions; host
-channels carry control and completion information.
+## 4. Execution modes and preparation diagnostics
 
-## 4. Preparation diagnostics
+[`rank_group.py`](../ignition/preparation/rank_group.py) runs one Python rank process per GPU
+over Gloo ([tensor-parallel compilation](preparation-development.md#tensor-parallel-compilation)).
+Heliopause qualification replays in-process bundles while Python owners live via
+[`parallel.rs`](../helios/src/execution/parallel.rs) over Unix sockets, supervised by
+[`heliopause/src/processes.rs`](../heliopause/src/processes.rs). [`RankExecutor`](../helios/src/execution/ranks.rs)
+dispatches three modes: single-rank local (`peers: None` -> `GraphExecutor`), same-process
+rank threads (`RankPeers::Threads` -> `ThreadedExecutor`, no Python/processes/sockets), and
+multi-process socket ranks (`RankPeers::Processes` -> `TensorParallelExecutor`, Unix sockets
+for diagnostics or TCP for [multi-host serving](multi-host.md)).
 
-[rank_group.py](../ignition/preparation/rank_group.py) starts one Python
-process per preparation rank and connects the ranks through Gloo. Each
-process owns its interpreter, tensors, and prepared kernels. Rank zero
-distributes compiled forwards; every rank binds local resources, warms the
-ordered catalog, and captures its graphs.
+## 5. Failure, shutdown, and driver assumptions
 
-Heliopause's qualification interface can replay these in-process graph
-bundles while their Python owners remain alive. The
-[process coordinator](../helios/src/execution/parallel.rs) uses Unix sockets
-for prepare, ready, commit, and completion messages. Its rank supervisor
-terminates the group on peer failure or drain timeout. This diagnostic
-lifetime ends before Python resource owners are released.
+Shutdown stops admission, drains execution and transfer streams, and joins rank workers
+before releasing graphs, peer mappings, and contexts; an unconfirmed drain retains
+GPU-referenced owners until process exit, and fatal device faults or stranded collectives
+require process exit. Process checkpoint/restore (CRIU) requires all rank threads outside
+CUDA driver calls across all contexts ([process-image constraints](runtime-core-design.md#7-process-images)).
 
-Production core loading reconstructs resources in Rust and uses rank
-threads. No Python interpreter, peer process, or control socket participates
-in request execution.
-
-## 5. Failure and shutdown
-
-Shutdown stops admission, drains all execution and transfer streams, and
-joins rank workers before releasing graphs, peer mappings, and contexts.
-A failed drain retains resources that may still be referenced by GPU work.
-A fatal device fault or stranded collective requires process termination.
-
-Process-image diagnostics require every rank thread to remain outside CUDA
-driver calls throughout checkpoint and restore. The
-[process-image constraints](runtime-core-design.md#7-process-images)
-apply to all contexts in the process.
-
-## 6. Driver probe measurements
-
-`cr-probe p2p` from `~/projects/flare-research/probe`, driven by
-`scripts/cr-single.sh` with `SUBCOMMAND=p2p`, `GPU` set to the UUIDs of GPU 8
-and GPU 10, and `MODE=plugin` or `MODE=toggle`, once without and once with
-`PROBE_ARGS=--threads`; results under `results/p2p-plugin-084920`,
-`results/p2p-toggle-084927`, `results/p2p-threads-plugin-114431`, and
-`results/p2p-threads-toggle-114435`. One process retains the primary context
-of each device and enables legacy peer access in both directions. For each
-rank it reserves 64 GiB at `0x7000_0000_0000` (rank 0) or `0x7100_0000_0000`
-(rank 1) as the first address-space operation of that context, both honored;
-maps a 16 MiB VMM buffer and a 32 KiB partial-sum buffer owned by the rank's
-device with access descriptors for both devices; allocates a 16 MiB
-`cuMemAlloc` buffer reachable through peer access; loads the probe kernels as
-a library in that context; and creates a non-blocking stream and two timing
-events. Each rank's graph is a stream capture of four `fill_pattern` launches
-(1,024 blocks of 256 threads, 16 MiB each) into its own VMM buffer, its own
-`cuMemAlloc` buffer, the other rank's VMM buffer, and the other rank's
-`cuMemAlloc` buffer, each with a distinct seed. Twenty serialized rounds
-launch rank 0's graph and then rank 1's, each timed with events and
-synchronized, from one host thread that rebinds the context. Each of the four
-buffers is then checksummed with `checksum_region` (4,096 blocks of 256
-threads, order-independent 64-bit sum) once from the owning context and once
-from the peer context, and the first 64 words of rank 0's VMM buffer are
-compared against rank 1's seed, since rank 1's graph ran last. The process
-then writes `ready`, is checkpointed and restored externally, reads `go`,
-synchronizes both contexts, repeats the rounds and checksums, and finally
-captures a new graph on rank 0 that fills a fresh `cuMemAlloc` buffer
-allocated in rank 1's context, verifying its first 256 words.
-
-With `--threads`, each rank also has its own thread. The thread binds the
-rank's context once, launches the rank's graph twenty times concurrently with
-the other rank's thread before the serialized rounds, blocks on a channel
-receive through the checkpoint window, and after the restore launches twenty
-more times without rebinding its context before the serialized rounds repeat.
-
-All four probe configurations passed. In every run the VMM buffers sit at
-`0x7000_0000_0000` and `0x7100_0000_0000`, the device footprint is 710 MiB,
-the image is 1.5 GB, all eight checksums agree between the owning context and
-the peer context, and all agree before and after the restore.
-
-| Quantity | plugin | toggle | plugin, rank threads | toggle, rank threads |
-|---|---:|---:|---:|---:|
-| Serialized replay, median before → after | 0.6697 → 0.6708 ms | 0.6698 → 0.6700 ms | 0.6701 → 0.6695 ms | 0.6699 → 0.6699 ms |
-| Concurrent replay per rank thread, before → after | | | 0.6796, 0.6796 → 0.6791, 0.6797 ms | 0.6796, 0.6796 → 0.6796, 0.6796 ms |
-| First driver call after restore | 0.035 ms | 0.025 ms | 0.026 ms | 0.023 ms |
-| New cross-device graph after restore | passes | passes | passes | passes |
-| Checkpoint stages | dump 2.0 s, restore 2.7 s | lock 1.36, device-to-host 1.60, criu dump 0.17, criu restore 0.23, host-to-device 2.35, unlock 1.18 s | dump 1.08 s, restore 1.04 s | lock 0.47, device-to-host 0.63, criu dump 0.20, criu restore 0.16, host-to-device 1.09, unlock 0.35 s |
-
-Reading a buffer from the peer context over PCIe yields the same checksum as
-reading it from its owner, and a graph whose baked pointers cross the GPUs in
-both directions replays unchanged in the same process and after an external
-checkpoint and restore. Two rank threads launching concurrently, with both
-graphs writing both GPUs, add about 1.5 percent to each graph's replay over
-the serialized rounds. The threads' context bindings survive the checkpoint
-and restore: the second concurrent pass launches without rebinding and reports
-no error. Threads blocked on a channel receive during the window satisfy the
-thread rule. No IPC handle, job file, or second process is involved.
-
-The probe uses two GPUs and runs no spin-barrier collective. Four ranks, b12x
-collectives inside the graphs, and fixed-address import of a shareable handle
-in a second process are not covered by it.
+**Verified on two GPUs** (one process, one context per device, VMM grants to both devices):
+peer PCIe reads match owning contexts; dual-device captured graphs replay identically under
+serialized rebinding and concurrent rank threads (~1.5% longer on concurrent 16 MiB dual-GPU
+writes); post-CRIU addresses, buffers, context bindings, and later cross-context graph
+captures stay valid; and threads parked on host blocking waits (`DispatchRing` condvar or
+startup receive) satisfy the process-image rule. **Not qualified:** four ranks, graphs with
+b12x spin-barrier collectives, CRIU while threads park on `DispatchRing`, and fixed-address
+shareable-handle import in a second process.

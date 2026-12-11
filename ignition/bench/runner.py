@@ -9,6 +9,7 @@ import json
 import math
 import random
 import statistics
+import struct
 
 from .executor import BenchmarkExecutor
 
@@ -134,10 +135,11 @@ def _prefill(model, runner, layout, case, tokenizer, seed, generation):
 
             request = prefilling[0]
             count = min(case.context_tokens - request.consumed, layout.prefill_chunk)
-            step = scheduler._step("prefill", count, [Lane(request, request.consumed, count)])
+            kind = layout.prefill_kind(request.consumed, count, len(request.prompt))
+            step = scheduler._step(kind, count, [Lane(request, request.consumed, count)])
         else:
             step = scheduler.plan()
-        if step is None or step.kind not in ("init", "prefill", "resume"):
+        if step is None or step.kind not in ("init", "prefill", "terminal_prefill", "resume"):
             raise RuntimeError(f"benchmark prefill could not reach context {case.context_tokens}")
         elapsed = runner.run(_message(scheduler, step))
         records = _complete(model, runner, scheduler, step, elapsed)
@@ -185,7 +187,8 @@ def _prefill_step(scheduler, case):
     requests = scheduler.active
     if len(requests) != 1 or requests[0].phase != "prefill" or requests[0].consumed != case.context_tokens:
         raise RuntimeError("prefill benchmark state does not match the requested prefix")
-    step = scheduler._step("prefill", case.chunk_tokens,
+    kind = scheduler.layout.prefill_kind(case.context_tokens, case.chunk_tokens, len(requests[0].prompt))
+    step = scheduler._step(kind, case.chunk_tokens,
                            [Lane(requests[0], case.context_tokens, case.chunk_tokens)])
     if step.width != case.chunk_tokens:
         raise ValueError("prefill benchmark requires an exact chunk graph without capacity padding")
@@ -213,31 +216,85 @@ def _proposal_counters(forward, step):
              int(owner.offset[lane.request.slot].item())) for lane in step.lanes]
 
 
-def _check_metadata(model, step, case, *, proposal_before=None):
+def _bound_observations(model, step, case):
     if isinstance(case, PrefillCase):
-        metadata = model.benchmark_prefills[step.graph]
-        if (metadata.live_counts.cpu().tolist() != [case.chunk_tokens, 1]
-                or metadata.starts.cpu().tolist() != [case.context_tokens]
-                or metadata.lengths.cpu().tolist() != [case.chunk_tokens]
-                or metadata.query_start_loc.cpu().tolist() != [0, case.chunk_tokens]):
+        metadata = (("target", model.benchmark_prefills[step.graph]),)
+        forward = None
+    else:
+        forward = model.benchmark_rounds[step.graph]
+        metadata = (("target", forward.metadata),)
+        if forward.draft is not None:
+            metadata += (("draft", forward.draft_metadata),)
+    observations = {f"{role}.{name}": getattr(value, name) for role, value in metadata
+                    for name in ("live_counts", "starts", "lengths", "query_start_loc")}
+    if forward is not None and len(forward.operations) >= 4 and forward.operations[3] is not None:
+        _, _, verification, commit = forward.operations
+        observations.update({f"acceptance.{name}": getattr(verification.output, name) for name in
+                             ("offered_drafts", "accepted_drafts", "survival", "valid")})
+        observations.update({f"commit.{name}": getattr(commit, name) for name in
+                             ("accepted_drafts", "emitted_count", "emitted_ids")})
+    return observations
+
+
+def _upload_step(runner, message):
+    from ignition.direct.executor import _RESERVED
+
+    name = message["graph"]
+    allowed = runner.inputs.get(name)
+    if allowed is None:
+        raise ValueError(f"observation names unknown graph {name!r}")
+    for buffer, offset, data in message["uploads"]:
+        if buffer not in allowed or buffer in _RESERVED:
+            raise ValueError(f"graph {name} does not bind input {buffer}")
+        runner._upload(buffer, offset, data)
+    runner._upload("frame_index", 0, struct.pack("<i", message["frame"]))
+    runner._upload("submission_sequence", 0, struct.pack("<q", message["sequence"]))
+
+
+def _observe(runner, observer, message):
+    """Replay an untimed observation graph with the native graph's complete input uploads."""
+    import torch
+
+    with torch.cuda.stream(runner.stream), torch.no_grad():
+        _upload_step(runner, message)
+        observations = observer()
+    runner.stream.synchronize()
+    for runtime in runner.health:
+        runtime.check_health()
+    return observations
+
+
+def _check_metadata(model, step, case, observations=None, *, proposal_before=None):
+    if observations is None:
+        observations = _bound_observations(model, step, case)
+    if isinstance(case, PrefillCase):
+        if (observations["target.live_counts"].cpu().tolist() != [case.chunk_tokens, 1]
+                or observations["target.starts"].cpu().tolist() != [case.context_tokens]
+                or observations["target.lengths"].cpu().tolist() != [case.chunk_tokens]
+                or observations["target.query_start_loc"].cpu().tolist() != [0, case.chunk_tokens]):
             raise RuntimeError("prefill metadata does not describe the exact benchmark chunk")
         return
     forward = model.benchmark_rounds[step.graph]
-    stages = [("target", forward.metadata, case.packed_tokens // case.batch)]
-    if forward.draft is not None:
-        stages.append(("draft", forward.draft_metadata, forward.draft_inputs.shape[1]))
-    for role, metadata, width in stages:
+    roles = [("target", case.packed_tokens // case.batch)]
+    if "draft.live_counts" in observations:
+        draft_inputs = getattr(forward, "draft_inputs", None)
+        roles.append(("draft", draft_inputs.shape[1] if draft_inputs is not None else forward.owner.block_size))
+    for role, width in roles:
         expected_starts = [case.context_tokens] * case.batch
         expected_lengths = [width] * case.batch
         expected_offsets = [row * width for row in range(case.batch + 1)]
-        if (metadata.live_counts.cpu().tolist() != [case.batch * width, case.batch]
-                or metadata.starts.cpu().tolist() != expected_starts
-                or metadata.lengths.cpu().tolist() != expected_lengths
-                or metadata.query_start_loc.cpu().tolist() != expected_offsets):
+        if (observations[f"{role}.live_counts"].cpu().tolist() != [case.batch * width, case.batch]
+                or observations[f"{role}.starts"].cpu().tolist() != expected_starts
+                or observations[f"{role}.lengths"].cpu().tolist() != expected_lengths
+                or observations[f"{role}.query_start_loc"].cpu().tolist() != expected_offsets):
             raise RuntimeError(f"{role} metadata does not describe the complete benchmark round")
+    _check_sampling_rng(forward, step, proposal_before)
+
+
+def _check_sampling_rng(forward, step, proposal_before=None):
     owner = forward.owner
     verification = forward.operations[2]
-    if forward.draft is None and _proposal_counters(forward, step) != proposal_before:
+    if forward.draft is None and proposal_before is not None and _proposal_counters(forward, step) != proposal_before:
         raise RuntimeError("a round without proposals changed draft RNG state")
     for lane in step.lanes:
         slot, generation = lane.request.slot, lane.request.generation
@@ -249,17 +306,15 @@ def _check_metadata(model, step, case, *, proposal_before=None):
             raise RuntimeError("speculative sampling streams did not consume their declared draw reservations")
 
 
-def acceptance_observation(forward):
+def acceptance_observation(observations):
     """Read one input/RNG draw; restored timing replays are not additional observations."""
-    _, _, verification, commit = forward.operations
-    acceptance = verification.output
-    offered = acceptance.offered_drafts.cpu().tolist()
-    accepted = acceptance.accepted_drafts.cpu().tolist()
-    committed = commit.accepted_drafts.cpu().tolist()
-    emitted = commit.emitted_count.cpu().tolist()
-    tokens = commit.emitted_ids.cpu().tolist()
-    survival = acceptance.survival.cpu().tolist()
-    valid = acceptance.valid.cpu().tolist()
+    offered = observations["acceptance.offered_drafts"].cpu().tolist()
+    accepted = observations["acceptance.accepted_drafts"].cpu().tolist()
+    committed = observations["commit.accepted_drafts"].cpu().tolist()
+    emitted = observations["commit.emitted_count"].cpu().tolist()
+    tokens = observations["commit.emitted_ids"].cpu().tolist()
+    survival = observations["acceptance.survival"].cpu().tolist()
+    valid = observations["acceptance.valid"].cpu().tolist()
     return dict(
         observations_per_request=1,
         survival_semantics="cumulative acceptance probability along the sampled proposal chain",
@@ -270,6 +325,26 @@ def acceptance_observation(forward):
                        proposal_survival=survival[row][:count])
                   for row, count in enumerate(offered)],
     )
+
+
+def _completion_observation(model, step, records, case):
+    """Read acceptance from captured completion when request limits cannot clip the chain."""
+    survival = model.buffers["completion_speculative_survival"][step.frame].cpu().tolist()
+    requests = []
+    for lane in step.lanes:
+        request = lane.request
+        slot = request.slot
+        record = records[slot]
+        emitted, offered, accepted = map(int, (record[8], record[9], record[10]))
+        remaining_before = request.max_new_tokens - len(request.generated) + emitted
+        if remaining_before < case.width or int(model.benchmark_requests.eos_count[slot].item()) != 0:
+            raise RuntimeError("benchmark completion cannot expose unclipped verification acceptance")
+        requests.append(dict(valid=int(record[5]) in (1, 2) and int(record[6]) == 0,
+            offered_draft_count=offered, accepted_draft_count=accepted,
+            committed_draft_count=accepted, emitted_count=emitted,
+            emitted_token_ids=record[16:16 + emitted].tolist(), proposal_survival=survival[slot][:offered]))
+    return dict(observations_per_request=1, observation_source="production_completion",
+        survival_semantics="cumulative acceptance probability along the sampled proposal chain", requests=requests)
 
 
 def measurement_result(cases, measurements, *, warmup, repetitions, seeds, status, failure=None):
@@ -313,7 +388,9 @@ def run_benchmark(prepared, tokenizer, *, scenarios, warmup=5, repetitions=20, s
         if case.context_tokens + required > layout.context or case.batch > layout.max_active:
             raise ValueError(f"benchmark case exceeds prepared capacities: {case}")
         if isinstance(case, PrefillCase):
-            if ("prefill", 1, case.chunk_tokens) not in layout.graphs or case.chunk_tokens != layout.prefill_chunk:
+            if ((("terminal_prefill", 1, case.chunk_tokens) not in layout.graphs
+                 and ("prefill", 1, case.chunk_tokens) not in layout.graphs)
+                    or case.chunk_tokens != layout.prefill_chunk):
                 raise ValueError(f"benchmark case has no exact prepared prefill chunk: {case}")
             continue
         _round_shape = ("speculative", case.batch, case.width, case.packed_tokens)
@@ -342,13 +419,24 @@ def run_benchmark(prepared, tokenizer, *, scenarios, warmup=5, repetitions=20, s
                     case, samples = cases[index], measurements[index]
                     times = []
                     samples.append(dict(seed=seed, times_ms=times))
+                    observers = getattr(model, "benchmark_observers", None)
+                    if observers is not None:
+                        scheduler = deepcopy(baseline, {id(layout): layout})
+                        runner.restore()
+                        step = _prefill_step(scheduler, case) if isinstance(case, PrefillCase) else _round(scheduler, case)
+                        proposal_before = (None if isinstance(case, PrefillCase) else
+                                           _proposal_counters(model.benchmark_rounds[step.graph], step))
+                        observations = runner.observe(_message(scheduler, step))
+                        _check_metadata(model, step, case, observations, proposal_before=proposal_before)
+                        observed_records = _complete(model, runner, scheduler, step)
+                        _check_request_state(model, step, observed_records)
+                        del observations
                     for iteration in range(-1, warmup + repetitions):
                         scheduler = deepcopy(baseline, {id(layout): layout})
                         runner.restore()
                         step = _prefill_step(scheduler, case) if isinstance(case, PrefillCase) else _round(scheduler, case)
-                        proposal_before = None
-                        if iteration == -1 and not isinstance(case, PrefillCase):
-                            proposal_before = _proposal_counters(model.benchmark_rounds[step.graph], step)
+                        proposal_before = (None if iteration != -1 or isinstance(case, PrefillCase) else
+                                           _proposal_counters(model.benchmark_rounds[step.graph], step))
                         elapsed = runner.run(_message(scheduler, step))
                         if iteration >= warmup:
                             times.append(elapsed / 1e6)
@@ -358,16 +446,23 @@ def run_benchmark(prepared, tokenizer, *, scenarios, warmup=5, repetitions=20, s
                                 lane.request.consumed != case.context_tokens + case.chunk_tokens
                                 or len(lane.request.generated) != 1 for lane in step.lanes):
                             raise RuntimeError("prefill replay did not consume the complete chunk and sample its pending token")
-                        if iteration == -1:
-                            _check_metadata(model, step, case, proposal_before=proposal_before)
-                            if not isinstance(case, PrefillCase):
-                                forward = model.benchmark_rounds[step.graph]
-                                samples[-1]["acceptance"] = acceptance_observation(forward)
-                                samples[-1]["draft_forward_tokens_per_request"] = (
-                                    forward.draft_inputs.shape[1] if forward.draft is not None else 0)
-                                samples[-1]["draft_context_updated"] = forward.context is not None
-                                samples[-1]["proposal_tokens_per_request"] = step.draft_tokens
-                                samples[-1]["target_tokens_per_request"] = case.packed_tokens // case.batch
+                        if iteration == -1 and observers is None:
+                            observations = _bound_observations(model, step, case)
+                            _check_metadata(model, step, case, observations, proposal_before=proposal_before)
+                        if iteration == -1 and not isinstance(case, PrefillCase):
+                            forward = model.benchmark_rounds[step.graph]
+                            if observers is not None:
+                                _check_sampling_rng(forward, step, proposal_before)
+                                samples[-1]["acceptance"] = _completion_observation(model, step, records, case)
+                            else:
+                                samples[-1]["acceptance"] = acceptance_observation(observations)
+                            draft_inputs = getattr(forward, "draft_inputs", None)
+                            samples[-1]["draft_forward_tokens_per_request"] = (
+                                0 if forward.draft is None else
+                                draft_inputs.shape[1] if draft_inputs is not None else forward.owner.block_size)
+                            samples[-1]["draft_context_updated"] = forward.context is not None
+                            samples[-1]["proposal_tokens_per_request"] = step.draft_tokens
+                            samples[-1]["target_tokens_per_request"] = case.packed_tokens // case.batch
                     if progress is not None:
                         progress(result("running"))
                 runner.restore()

@@ -238,6 +238,12 @@ pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         number(&mut bytes, graph.outputs.len());
         for output in &graph.outputs { string(&mut bytes, output); }
     }
+    number(&mut bytes, manifest.persistent_workers.len());
+    for worker in &manifest.persistent_workers {
+        number(&mut bytes, worker.worker_sm_count as usize);
+        string(&mut bytes, &worker.graph);
+        number(&mut bytes, worker.metrics_count);
+    }
     number(&mut bytes, usize::from(manifest.cache.is_some()));
     if let Some(cache) = &manifest.cache {
         for value in [cache.page_tokens, cache.page_capacity, cache.row_capacity] {
@@ -310,7 +316,7 @@ pub(super) fn receive_prepare(
 ) -> Result<(Fence, usize, bool, Vec<OwnedUpload>)> {
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
-    let mut owned = Vec::new();
+    let mut owned: Vec<OwnedUpload> = Vec::new();
     loop {
         if ![PREPARE, PREPARE_MORE].contains(&tag) {
             return Err(invalid("expected rank prepare packet"));
@@ -333,7 +339,16 @@ pub(super) fn receive_prepare(
         if tag == PREPARE_MORE && part.is_empty() {
             return Err(invalid("empty rank prepare continuation"));
         }
-        owned.extend(part);
+        for upload in part {
+            if let Some(previous) = owned.last_mut().filter(|previous| {
+                previous.buffer == upload.buffer
+                    && previous.offset.checked_add(previous.bytes.len()) == Some(upload.offset)
+            }) {
+                previous.bytes.extend_from_slice(&upload.bytes);
+            } else {
+                owned.push(upload);
+            }
+        }
         if tag == PREPARE {
             return Ok((fence, graph, grammar, owned));
         }

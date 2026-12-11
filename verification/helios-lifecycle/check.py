@@ -2,19 +2,26 @@
 """Check bounded Helios ownership, accounting, and rank protocols against Rust."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 
 
 MODEL = Path(__file__).resolve().parent
 ROOT = MODEL.parent.parent
-TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
+PRINT_LOCK = threading.Lock()
+TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
+DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
+DISPATCH_RING_SUITE = "execution::threaded::tests::"
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -22,18 +29,61 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("Speculation", "scheduler::speculative_lifecycle_tests::scheduler_matches_speculative_accounting_model",
            "SPECULATION_EDGE ", 6),
           ("ResponseLifecycle", "server::runtime::phase_tests::response_lifecycle_tests::native_responses_match_lifecycle_model",
-           "RESPONSE_EDGE ", 28)]
+           "RESPONSE_EDGE ", 28),
+          ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
+           "CHECKPOINT_RESERVATION_EDGE ", 16),
+          ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
+           "ASYNC_TRANSFER_EDGE ", 20),
+          ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
+           "COPY_ENGINE_GATE_EDGE ", 7)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
-def run(command, *, cwd=ROOT):
+def emit(lines):
+    if not lines:
+        return
+    with PRINT_LOCK:
+        for line in lines:
+            print(line, flush=True)
+
+
+def run(command, *, cwd=ROOT, quiet=False):
     result = subprocess.run(command, cwd=cwd, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=300)
-    for line in result.stdout.splitlines():
-        if not any(line.startswith(check[2]) for check in CHECKS):
-            print(line, flush=True)
+    if not quiet or result.returncode != 0:
+        lines = [line for line in result.stdout.splitlines()
+                 if not any(line.startswith(check[2]) for check in CHECKS)]
+        emit(lines)
     result.check_returncode()
     return result.stdout
+
+
+def link_or_copy(src: Path, dst: Path):
+    try:
+        os.symlink(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def build_test_binary(cargo):
+    result = subprocess.run(cargo + ["--no-run", "--message-format=json"], cwd=ROOT,
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    if result.stderr:
+        emit(result.stderr.splitlines())
+    result.check_returncode()
+    executable = None
+    for line in result.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (message.get("reason") == "compiler-artifact"
+                and message.get("profile", {}).get("test")
+                and message.get("executable")):
+            executable = Path(message["executable"])
+    if executable is None:
+        raise RuntimeError("cargo test --no-run produced no helios test executable")
+    return executable
 
 
 def tla(value):
@@ -44,7 +94,7 @@ def tla(value):
     return str(value)
 
 
-def check_observations(output, directory, java, jar, module, prefix, width):
+def parse_observations(output, module, prefix, width):
     edges = [json.loads(line.removeprefix(prefix))
              for line in output.splitlines() if line.startswith(prefix)]
     if not edges:
@@ -52,34 +102,147 @@ def check_observations(output, directory, java, jar, module, prefix, width):
     for before, action, after in edges:
         if len(before) != width or len(action) != 3 or len(after) != width:
             raise ValueError(f"invalid {module} projection geometry")
-    for offset in range(0, len(edges), 2000):
-        cases = ",\n".join(tla(edge) for edge in edges[offset:offset + 2000])
-        (directory / "Observed.tla").write_text(
+    return edges
+
+
+def run_observed_batch(batch_dir, module_tla, observed_cfg, chunk, java, jar, module, *, quiet=True):
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        link_or_copy(module_tla, batch_dir / f"{module}.tla")
+        cases = ",\n".join(tla(edge) for edge in chunk)
+        (batch_dir / "Observed.tla").write_text(
             "---------------- MODULE Observed ----------------\n"
-            f"EXTENDS {module}\nVARIABLE edgeIndex, observed\n"
+            f"EXTENDS {module}\nVARIABLE edgeIndex, observed, side\n"
             f"Edges == <<\n{cases}\n>>\n"
-            "ObservedInit == state = Initial /\\ edgeIndex = 1 /\\ observed = Edges[1]\n"
-            "ObservedNext == /\\ edgeIndex' = IF edgeIndex < Len(Edges)\n"
-            "                                  THEN edgeIndex + 1 ELSE edgeIndex\n"
-            "                /\\ observed' = Edges[edgeIndex']\n"
-            "                /\\ UNCHANGED state\n"
+            "ObservedInit == /\\ edgeIndex = 1\n"
+            "                /\\ observed = Edges[1]\n"
+            "                /\\ side = 0\n"
+            "                /\\ state = ObservedState(Edges[1][1])\n"
+            "ObservedNext == IF side = 0\n"
+            "                THEN /\\ side' = 1\n"
+            "                     /\\ edgeIndex' = edgeIndex\n"
+            "                     /\\ observed' = observed\n"
+            "                     /\\ state' = ObservedState(observed[3])\n"
+            "                ELSE IF edgeIndex < Len(Edges)\n"
+            "                     THEN /\\ side' = 0\n"
+            "                          /\\ edgeIndex' = edgeIndex + 1\n"
+            "                          /\\ observed' = Edges[edgeIndex + 1]\n"
+            "                          /\\ state' = ObservedState(Edges[edgeIndex + 1][1])\n"
+            "                     ELSE UNCHANGED <<state, edgeIndex, observed, side>>\n"
             "Corresponds == AllowedEdge(observed)\n"
-            "ObservedSpec == ObservedInit /\\ [][ObservedNext]_<<state, edgeIndex, observed>>\n"
+            "ObservedSpec == ObservedInit /\\ [][ObservedNext]_<<state, edgeIndex, observed, side>>\n"
             "=================================================\n"
         )
-        (directory / "Observed.cfg").write_text(
-            (MODEL / f"{module}.cfg").read_text().split("SPECIFICATION", 1)[0]
-            + "\n"
-            "SPECIFICATION ObservedSpec\nINVARIANT Corresponds\n"
+        (batch_dir / "Observed.cfg").write_text(observed_cfg)
+        run(tlc(java, jar, batch_dir, "Observed", xmx="512m"), cwd=batch_dir, quiet=quiet)
+    finally:
+        shutil.rmtree(batch_dir, ignore_errors=True)
+
+
+def check_observations(output, directory, java, jar, module, prefix, width, *, jobs=1):
+    edges = parse_observations(output, module, prefix, width)
+    cfg = (MODEL / f"{module}.cfg").read_text()
+    if "SPECIFICATION Spec" not in cfg:
+        raise RuntimeError(f"unexpected SPECIFICATION line in {module}.cfg")
+    observed_cfg = (
+        cfg.replace("SPECIFICATION Spec", "SPECIFICATION ObservedSpec", 1).rstrip()
+        + "\nINVARIANT Corresponds\n"
+    )
+    module_tla = directory / f"{module}.tla"
+    chunks = [edges[offset:offset + 2000] for offset in range(0, len(edges), 2000)]
+    if jobs <= 1 or len(chunks) == 1:
+        for batch_index, chunk in enumerate(chunks):
+            run_observed_batch(
+                directory / f"obs-{module}-{batch_index}",
+                module_tla,
+                observed_cfg,
+                chunk,
+                java,
+                jar,
+                module,
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [
+                pool.submit(
+                    run_observed_batch,
+                    directory / f"obs-{module}-{batch_index}",
+                    module_tla,
+                    observed_cfg,
+                    chunk,
+                    java,
+                    jar,
+                    module,
+                )
+                for batch_index, chunk in enumerate(chunks)
+            ]
+            for future in as_completed(futures):
+                future.result()
+    emit([f"Checked {len(edges)} observed Rust transitions against {module}.tla"])
+
+
+def run_observed_checks(test_bin, directory, java, jar, jobs):
+    def run_rust(check):
+        module, test, prefix, width = check
+        exact = ["--exact"] if test == TEST and not test.endswith("::") else []
+        output = run([str(test_bin), test] + exact + ["--nocapture"])
+        return module, parse_observations(output, module, prefix, width)
+
+    collected = []
+    with ThreadPoolExecutor(max_workers=min(jobs, len(CHECKS))) as pool:
+        futures = [pool.submit(run_rust, check) for check in CHECKS]
+        for future in futures:
+            collected.append(future.result())
+
+    batch_tasks = []
+    edge_counts = {}
+    for module, edges in collected:
+        edge_counts[module] = len(edges)
+        cfg = (MODEL / f"{module}.cfg").read_text()
+        if "SPECIFICATION Spec" not in cfg:
+            raise RuntimeError(f"unexpected SPECIFICATION line in {module}.cfg")
+        observed_cfg = (
+            cfg.replace("SPECIFICATION Spec", "SPECIFICATION ObservedSpec", 1).rstrip()
+            + "\nINVARIANT Corresponds\n"
         )
-        run(tlc(java, jar, directory, "Observed"), cwd=directory)
-    print(f"Checked {len(edges)} distinct Rust transitions against {module}.tla", flush=True)
+        module_tla = directory / f"{module}.tla"
+        for batch_index, offset in enumerate(range(0, len(edges), 2000)):
+            batch_tasks.append((
+                directory / f"obs-{module}-{batch_index}",
+                module_tla,
+                observed_cfg,
+                edges[offset:offset + 2000],
+                module,
+            ))
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [
+            pool.submit(
+                run_observed_batch,
+                batch_dir,
+                module_tla,
+                observed_cfg,
+                chunk,
+                java,
+                jar,
+                module,
+            )
+            for batch_dir, module_tla, observed_cfg, chunk, module in batch_tasks
+        ]
+        for future in as_completed(futures):
+            future.result()
+    for module, count in edge_counts.items():
+        emit([f"Checked {count} observed Rust transitions against {module}.tla"])
 
 
-def tlc(java, jar, directory, module, config=None):
+def tlc(java, jar, directory, module, config=None, *, xmx="1g"):
     config = config or f"{module}.cfg"
-    return [java, "-XX:+UseParallelGC", "-Xmx1g", "-cp", str(jar), "tlc2.TLC",
-            "-workers", "1", "-metadir", str(directory / f"states-{Path(config).stem}"),
+    stem = Path(config).stem
+    tmp_dir = directory / f"tmp-{stem}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    return [java, "-XX:+UseParallelGC", f"-Xmx{xmx}", f"-Djava.io.tmpdir={tmp_dir}",
+            "-cp", str(jar), "tlc2.TLC",
+            "-workers", "1", "-metadir", str(directory / f"states-{stem}"),
             "-config", config, f"{module}.tla"]
 
 
@@ -91,11 +254,11 @@ def check_mutations(cargo, source, test, mutations):
                 raise RuntimeError(f"update the {name} mutation for {source}")
             source.write_text(original.replace(needle, replacement, 1))
             try:
-                run(cargo + [test, "--"] + (["--exact"] if test == TEST else []))
+                run(cargo + [test, "--"] + (["--exact"] if test == TEST and not test.endswith("::") else []))
             except subprocess.CalledProcessError as failure:
                 if expected not in failure.output:
                     raise RuntimeError(f"{name} failed for an unexpected reason") from failure
-                print(f"Detected Rust mutation: {name}", flush=True)
+                emit([f"Detected Rust mutation: {name}"])
             else:
                 raise RuntimeError(f"lifecycle verification missed the {name} mutation")
             finally:
@@ -104,34 +267,42 @@ def check_mutations(cargo, source, test, mutations):
         source.write_text(original)
 
 
-def check_model_mutation(directory, java, jar, module, needle, replacement, invariant):
-    source = directory / f"{module}.tla"
-    original = source.read_text()
-    if original.count(needle) != 1:
-        raise RuntimeError(f"update the {invariant} mutation for {module}")
-    source.write_text(original.replace(needle, replacement, 1))
+def check_model_mutation(directory, java, jar, module, needle, replacement, invariant, index):
+    mut_dir = directory / f"mut-{index}-{module}"
+    mut_dir.mkdir(parents=True, exist_ok=True)
     try:
-        run(tlc(java, jar, directory, module), cwd=directory)
-    except subprocess.CalledProcessError as failure:
-        if f"Invariant {invariant} is violated" not in failure.output:
-            raise RuntimeError("model mutation failed for an unexpected reason") from failure
-        print(f"Detected TLA+ mutation: {invariant}", flush=True)
-    else:
-        raise RuntimeError(f"model missed {invariant} mutation")
+        original = (directory / f"{module}.tla").read_text()
+        if original.count(needle) != 1:
+            raise RuntimeError(f"update the {invariant} mutation for {module}")
+        (mut_dir / f"{module}.tla").write_text(original.replace(needle, replacement, 1))
+        link_or_copy(directory / f"{module}.cfg", mut_dir / f"{module}.cfg")
+        try:
+            run(tlc(java, jar, mut_dir, module), cwd=mut_dir, quiet=True)
+        except subprocess.CalledProcessError as failure:
+            if f"Invariant {invariant} is violated" not in failure.output:
+                raise RuntimeError("model mutation failed for an unexpected reason") from failure
+            emit([f"Detected TLA+ mutation: {invariant}"])
+        else:
+            raise RuntimeError(f"model missed {invariant} mutation")
     finally:
-        source.write_text(original)
+        shutil.rmtree(mut_dir, ignore_errors=True)
 
 
 def main():
+    default_jobs = min(os.cpu_count() or 1, 32)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--java", default="java", help="Java 11 or later executable")
     parser.add_argument("--tlc-jar", required=True, type=Path,
                         help="path to the TLA+ tools 1.7.4 tla2tools.jar")
     parser.add_argument("--target-dir", type=Path,
                         help="Cargo build directory, isolated from other worktrees")
+    parser.add_argument("--jobs", "-j", type=int, default=default_jobs,
+                        help=f"parallel TLC and Rust test workers (default: {default_jobs})")
     parser.add_argument("--mutations", action="store_true",
                         help="temporarily break covered Rust guards and require detection; use an idle worktree")
     args = parser.parse_args()
+    if args.jobs < 1:
+        raise ValueError("--jobs must be at least 1")
     jar = args.tlc_jar.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="helios-lifecycle-") as scratch:
         directory = Path(scratch)
@@ -139,45 +310,212 @@ def main():
                          for suffix in ["tla", "cfg"]]:
             shutil.copyfile(MODEL / filename, directory / filename)
         shutil.copyfile(MODEL / "Speculation16.cfg", directory / "Speculation16.cfg")
-        for module in MODELS:
-            run(tlc(args.java, jar, directory, module), cwd=directory)
-        run(tlc(args.java, jar, directory, "Speculation", "Speculation16.cfg"), cwd=directory)
+        model_runs = [(module, None) for module in MODELS] + [("Speculation", "Speculation16.cfg")]
+        with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_runs))) as pool:
+            futures = [
+                pool.submit(run, tlc(args.java, jar, directory, module, config), cwd=directory)
+                for module, config in model_runs
+            ]
+            for future in as_completed(futures):
+                future.result()
         cargo = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
                  "--features", "server"]
         if args.target_dir:
             cargo.extend(["--target-dir", str(args.target_dir.resolve())])
-        for module, test, prefix, width in CHECKS:
-            exact = ["--exact"] if test == TEST else []
-            output = run(cargo + [test, "--"] + exact + ["--nocapture"])
-            check_observations(output, directory, args.java, jar, module, prefix, width)
-        for test in ["cache::lifecycle_tests::reclaimable_projection_matches_eviction_with_pins",
-                     "scheduler::speculative_lifecycle_tests::packed_two_lane_completions_validate_atomically_for_bounded_geometry",
-                     "scheduler::speculative_lifecycle_tests::terminal_noop_and_cancel_preserve_queued_speculative_storage",
-                     "scheduler::cache_memory::tests::all_two_snapshot_alias_layouts_preserve_page_ownership_and_reservation_budget",
-                     "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
-                     "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
-                     "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement"]:
-            output = run(cargo + [test, "--", "--exact"])
+        test_bin = build_test_binary(cargo)
+        run_observed_checks(test_bin, directory, args.java, jar, args.jobs)
+        aux_tests = [
+            "cache::lifecycle_tests::reclaimable_projection_matches_eviction_with_pins",
+            "scheduler::speculative_lifecycle_tests::packed_two_lane_completions_validate_atomically_for_bounded_geometry",
+            "scheduler::speculative_lifecycle_tests::terminal_noop_and_cancel_preserve_queued_speculative_storage",
+            "scheduler::cache_memory::tests::all_two_snapshot_alias_layouts_preserve_page_ownership_and_reservation_budget",
+            "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
+            "scheduler::cache_memory::tests::retain_snapshot_skips_in_flight_older_victim_and_evicts_only_reclaimable_row",
+            "scheduler::cache_memory::tests::retain_snapshot_preserves_checkpoints_when_aliased_pages_are_held_by_live_kv",
+            "execution::threaded::tests::poll_peer_acks_reports_peer_exit_even_when_all_acks_reached_target",
+            "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
+            "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
+            "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
+            "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
+        ]
+        def run_aux(test):
+            output = run([str(test_bin), test, "--exact"])
             if "1 passed; 0 failed" not in output:
                 raise RuntimeError(f"{test} did not execute successfully")
+        with ThreadPoolExecutor(max_workers=min(args.jobs, len(aux_tests))) as pool:
+            futures = [pool.submit(run_aux, test) for test in aux_tests]
+            for future in as_completed(futures):
+                future.result()
         if args.mutations:
-            for module, needle, replacement, invariant in [
+            model_mutations = [
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
+                ("Lifecycle",
+                 "       /\\ (\\E s \\in selected : before.grammar[s] = 1) => barrier = 1\n",
+                 "", "GrammarRequiresFeedbackBarrier"),
+                ("Lifecycle",
+                 "ToggleGrammar(before, after, slot) ==\n"
+                 "    /\\ before.phase[slot] = Live\n"
+                 "    /\\ ~\\E i \\in 1..Len(before.queue) : slot \\in before.queue[i].members",
+                 "ToggleGrammar(before, after, slot) ==\n"
+                 "    /\\ before.phase[slot] = Live",
+                 "GrammarRequiresFeedbackBarrier"),
+                ("CopyEngineGate",
+                 "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
+                 "PeerNeedsWait(st) ==\n    \\/ FALSE",
+                 "MutualExclusion"),
+                ("CopyEngineGate",
+                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                    !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE OffloadTurn,\n"
+                 "                    !.offloadActive = @ + 1]",
+                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                    !.offloadActive = @ + 1]",
+                 "OffloadWaveDrainable"),
+                ("CopyEngineGate",
+                 "    \\/ /\\ st.peerWaiting > 0\n"
+                 "       /\\ ~(st.turn = OffloadTurn /\\ st.waveRemaining > 0)",
+                 "    \\/ st.peerWaiting > 0",
+                 "ProgressAvailable"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
                  "0 \\in Head(before.queue).done", "RemovalRequiresEveryRank"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
+                ("DispatchRing",
+                 "    IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN \"Commit\" ELSE \"Cancel\")\n"
+                 "    ELSE IF s.drain THEN \"Drain\"",
+                 "    IF s.drain THEN \"Drain\"\n"
+                 "    ELSE IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN \"Commit\" ELSE \"Cancel\")",
+                 "NoStrandedCollective"),
+                ("DispatchRing",
+                 "PeerFinishDrain(before, after, p) ==\n"
+                 "    /\\ before.peerPhase[p] = \"Draining\"\n"
+                 "    /\\ before.peerInFlight[p] = {}",
+                 "PeerFinishDrain(before, after, p) ==\n"
+                 "    /\\ before.peerPhase[p] = \"Draining\"",
+                 "NoAbandonedInFlightWork"),
+                ("DispatchRing",
+                 "CoordCommit(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"WaitingReady\"\n"
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ \\A p \\in Peers : before.peerAck[p] >= 2 * before.coordEpoch",
+                 "CoordCommit(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"WaitingReady\"\n"
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ \\E p \\in Peers : before.peerAck[p] >= 2 * before.coordEpoch",
+                 "CommitRequiresEveryPeer"),
+                ("DispatchRing",
+                 "        !.decisionEpoch = before.coordEpoch,\n"
+                 "        !.decisionCommit = TRUE,\n"
+                 "        !.coordPhase = \"LaunchingLocal\",",
+                 "        !.decisionEpoch = before.decisionEpoch,\n"
+                 "        !.decisionCommit = before.decisionCommit,\n"
+                 "        !.coordPhase = \"LaunchingLocal\",",
+                 "CommitBeforeLocalLaunch"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
                  "Advance(st, ceiling) == ceiling", "PendingUsesPhysicalCapacity"),
                 ("ResponseLifecycle", "rows[r].group = group /\\ Owned(rows[r])",
                  "rows[r].group = group /\\ rows[r].producer = 1", "AdmissionRetained"),
-            ]:
-                check_model_mutation(directory, args.java, jar, module, needle, replacement, invariant)
+                ("CheckpointReservation", "before.rows[row].phase = Copying\n"
+                 "    /\\ before.rows[row].fence <= before.completed",
+                 "before.rows[row].phase = Copying", "OutstandingUseRetainsRow"),
+                ("CheckpointReservation", "    /\\ IF row = 0 THEN after = before\n"
+                 "       ELSE /\\ request \\notin before.deferred",
+                 "    /\\ IF row = 0 THEN after = before\n"
+                 "       ELSE /\\ TRUE", "DeferredHasNoReadyCapture"),
+                ("AsyncTransfer",
+                 "FinishDrainOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING\n"
+                 "    /\\ before.inDemIo = 0 /\\ before.inBgIo = 0\n"
+                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0\n"
+                 "    /\\ before.inD2h = 0",
+                 "FinishDrainOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING",
+                 "StoppedHasZeroInflight"),
+                ("AsyncTransfer",
+                 "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
+                 "          /\\ (~isBg \\/ before.inBgDma < MaxBgDma)",
+                 "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
+                 "          /\\ TRUE",
+                 "BoundedHardwareDepth"),
+                ("AsyncTransfer",
+                 "             !.bQDma = 0,\n"
+                 "             !.freeBounce = @ + before.bQDma])",
+                 "             !.bQDma = 0,\n"
+                 "             !.freeBounce = @])",
+                 "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "MarkDmaFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedDma = @ + 1,\n"
+                 "                !.hwSignaledFaulted = @ + hwSignaled])",
+                 "MarkDmaFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedDma = @ + 1,\n"
+                 "                !.hwSignaledFaulted = @ + hwSignaled,\n"
+                 "                !.inDemDma = 0, !.inBgDma = 0])",
+                 "FaultedDmaRetainsOwnership"),
+                ("AsyncTransfer",
+                 "FlushIo(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.unflushedIo > 0\n"
+                 "    /\\ \\E flushed \\in 1..before.unflushedIo :\n"
+                 "          after = WithRelease([before EXCEPT !.unflushedIo = @ - flushed])",
+                 "FlushIo(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.unflushedIo > 0\n"
+                 "    /\\ after = WithRelease([before EXCEPT !.unflushedIo = @ + 1])",
+                 "UnflushedIoBounded"),
+                ("AsyncTransfer",
+                 "                !.faultedDma = @ - wasFaulted,\n"
+                 "                !.hwSignaledFaulted = @ - wasHwSignaled])",
+                 "                !.faultedDma = @ - wasFaulted,\n"
+                 "                !.hwSignaledFaulted = @])",
+                 "HwSignaledFaultedSafe"),
+                ("AsyncTransfer",
+                 "MarkD2hFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedD2h < before.inD2h\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedD2h = @ + 1,\n"
+                 "                !.hwSignaledFaultedD2h = @ + hwSignaled])",
+                 "MarkD2hFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedD2h < before.inD2h\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedD2h = @ + 1,\n"
+                 "                !.hwSignaledFaultedD2h = @ + hwSignaled,\n"
+                 "                !.inD2h = 0])",
+                 "FaultedDmaRetainsOwnership"),
+            ]
+            with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
+                futures = [
+                    pool.submit(
+                        check_model_mutation,
+                        directory,
+                        args.java,
+                        jar,
+                        module,
+                        needle,
+                        replacement,
+                        invariant,
+                        index,
+                    )
+                    for index, (module, needle, replacement, invariant) in enumerate(model_mutations)
+                ]
+                for future in as_completed(futures):
+                    future.result()
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", TEST, [
                 ("premature retirement", "through: request.last_use,", "through: self.completed,",
                  "cancel released a slot referenced by queued work"),
@@ -187,26 +525,328 @@ def main():
                  "stale generation completion accepted"),
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
+                ("grammar toggle with pending work",
+                 "        if request.pending != 0\n"
+                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
+                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
+                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "set_grammar_constrained accepted a request with pending GPU work"),
+                ("pause_for_park without pending work",
+                 "        if request.pending == 0\n"
+                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
+                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
+                 "pause_for_park accepted a request with no pending work"),
+                ("finish_for_park with pending work",
+                 "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",
+                 "        if request.phase == RequestPhase::Inbound {",
+                 "finish_for_park accepted a request with pending GPU work"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
+                ("paused_for_park scheduling bypass",
+                 "        if request.paused_for_park\n            || request.window_snapshot_ready",
+                 "        if request.window_snapshot_ready",
+                 "paused_for_park request was scheduled into a new plan"),
+            ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget",
+                [
+                    ("preemption clobbers pending_grammar_park",
+                     "                    && !live.paused_for_park()\n"
+                     "                    && let Some(park) = request.pending_grammar_park.take()",
+                     "                    && false\n"
+                     "                    && let Some(park) = request.pending_grammar_park.take()",
+                     "publish must apply pending_grammar_park before park_if_preempted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::try_enter_offload_batch_returns_none_without_blocking_or_burning_wave_tokens",
+                [
+                    ("try_enter_offload_batch ignores peer gate",
+                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
+                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if Self::offload_must_wait(&state) {",
+                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
+                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if false {",
+                     "try_enter_offload_batch must return None while peer-copy graphs block entry"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs", RANK_TEST, [
-                ("partial readiness", "frame.ready.iter().all(|ready| *ready)",
-                 "frame.ready.iter().any(|ready| *ready)", "commit must wait for every peer readiness"),
-                ("partial completion", "frame.completions.iter().all(Option::is_some)",
-                 "frame.completions.iter().any(Option::is_some)",
+                ("partial readiness", "frame.ready().iter().all(|ready| *ready)",
+                 "frame.ready().iter().any(|ready| *ready)", "commit must wait for every peer readiness"),
+                ("partial completion", "frame.completions().iter().all(Option::is_some)",
+                 "frame.completions().iter().any(Option::is_some)",
                  "publish must wait for every rank completion at the queue front"),
-                ("ignored dispatch failure", "peer.send(Command::Commit(fence, graph))?;",
-                 "let _ = peer.send(Command::Commit(fence, graph));",
+                ("ignored dispatch failure", "send(peer)?;",
+                 "let _ = send(peer);",
                  "partial commit dispatch must report disconnected peer"),
+                ("parallel local submit before peer commit",
+                 "    dispatch_commit(peers, send)?;\n    local_submit()",
+                 "    local_submit()?;\n    dispatch_commit(peers, send)",
+                 "parallel commit must be dispatched to every peer before local CUDA submission"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[3][1], [
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", DISPATCH_RING_SUITE, [
+                ("drain before commit decision",
+                 "        let value = self.decision.0.load(Ordering::Acquire);\n"
+                 "        if (value >> 1) >= epoch {\n"
+                 "            return Some(if (value & 1) != 0 {\n"
+                 "                DecisionEvent::Commit\n"
+                 "            } else {\n"
+                 "                DecisionEvent::Cancel\n"
+                 "            });\n"
+                 "        }\n"
+                 "        if self.drain.0.load(Ordering::SeqCst) {",
+                 "        if self.drain.0.load(Ordering::SeqCst) {\n"
+                 "            return Some(DecisionEvent::Drain);\n"
+                 "        }\n"
+                 "        let value = self.decision.0.load(Ordering::Acquire);\n"
+                 "        if (value >> 1) >= epoch {\n"
+                 "            return Some(if (value & 1) != 0 {\n"
+                 "                DecisionEvent::Commit\n"
+                 "            } else {\n"
+                 "                DecisionEvent::Cancel\n"
+                 "            });\n"
+                 "        }\n"
+                 "        if false {",
+                 "committed step must be observed before drain"),
+                ("abandon in-flight work on drain",
+                 "    while outstanding(state) != 0 {",
+                 "    if outstanding(state) != 0 {\n"
+                 "        return Err(invalid(\"rank drain arrived with outstanding frames\"));\n"
+                 "    }\n"
+                 "    while false {",
+                 "surviving peer must drain in-flight work before closing"),
+                ("partial dispatch-ring readiness",
+                 "if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {",
+                 "if (0..peer_count).any(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {",
+                 "commit must wait for every peer readiness"),
+                ("peer exit checked after peer acks",
+                 "        if self.peer_exited() {\n"
+                 "            return Some(Err(WaitPeersError::PeerExited));\n"
+                 "        }\n"
+                 "        if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {\n"
+                 "            if self.peer_exited() {\n"
+                 "                return Some(Err(WaitPeersError::PeerExited));\n"
+                 "            }\n"
+                 "            return Some(Ok(()));\n"
+                 "        }",
+                 "        if (0..peer_count).all(|index| self.peer_ack[index].0.load(Ordering::Acquire) >= target) {\n"
+                 "            return Some(Ok(()));\n"
+                 "        }",
+                 "peer exit must fail readiness polling even when all peers already acked"),
+                ("commit without re-checking peer exit",
+                 "        Ok(Some(local_fence)) if local_fence == fence => {\n"
+                 "            if ring.peer_exited() {\n"
+                 "                ring.request_drain();\n"
+                 "                return Err(on_peer_exit());\n"
+                 "            }",
+                 "        Ok(Some(local_fence)) if local_fence == fence => {",
+                 "coordinate_step must re-check peer_exited before publishing Commit"),
+                ("local submit before peer commit",
+                 "            ring.commit(epoch);\n"
+                 "            *next_epoch += 1;\n"
+                 "            match local_submit(local) {\n"
+                 "                Ok(Some(submitted)) if submitted == fence => Ok(Some(fence)),",
+                 "            match local_submit(local) {\n"
+                 "                Ok(Some(submitted)) if submitted == fence => {\n"
+                 "                    ring.commit(epoch);\n"
+                 "                    *next_epoch += 1;\n"
+                 "                    Ok(Some(fence))\n"
+                 "                }",
+                 "peer commit must be published before local CUDA submission"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", "execution::threaded::coordinator_tests::", [
+                ("closed poll poisons executor",
+                 "    fn poll(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(error) = &self.poison {\n"
+                 "            return Err(error.clone());\n"
+                 "        }\n"
+                 "        if self.shutdown.is_some() {\n"
+                 "            return Err(invalid(\"rank executor is closed\"));\n"
+                 "        }",
+                 "    fn poll(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(error) = &self.poison {\n"
+                 "            return Err(error.clone());\n"
+                 "        }",
+                 "poll() on a cleanly closed coordinator must not set poison"),
+                ("drain_rank masks shutdown error",
+                 "        return Err(shutdown\n"
+                 "            .error\n"
+                 "            .unwrap_or_else(|| invalid(\"rank streams did not drain\")));",
+                 "        return Err(invalid(\"rank streams did not drain\"));",
+                 "expected preserved drain error"),
+            ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::checkpoints::tests::unconsumed_checkpoint_capture_refunds_reserved_copy_ns_on_complete",
+                [
+                    ("unconsumed checkpoint capture leaks copy_ns",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
+                     "                let capture = request.checkpoint_capture.take()?;\n"
+                     "                request.checkpoints.refund_copy(capture.copy_ns);\n"
+                     "                Some(capture)\n"
+                     "            });",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());",
+                     "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"),
+                ],
+            )
+            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", CHECKS[2][1], [
+            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
+                ("unbounded endpoint leaf eviction",
+                 """                        let tokens = if role_preserving
+                            || (node.child_count == 0
+                                && node.role == RetentionRole::Endpoint
+                                && node.parent.is_some())
+                        {
+                            0
+                        } else {
+                            self.age_discounted_protected_tokens(node, rank)
+                        };""",
+                 "                        let tokens = 0;",
+                 "short terminal endpoint must not evict a larger protected anchor leaf"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
+                ("deferred prefill terminal capture bypass",
+                 "        if request.deferred_prefill {\n            return Ok(None);\n        }",
+                 "        if false {\n            return Ok(None);\n        }",
+                 "deferred prefill must refuse terminal capture"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[7][1], [
+                ("deferred prefill small cut bypass",
+                 "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
+                 "            return if request.deferred_prefill {\n"
+                 "                GraphKind::TerminalPrefill\n"
+                 "            } else {\n"
+                 "                GraphKind::Prefill\n"
+                 "            };\n"
+                 "        }\n"
+                 "        if needs_terminal {\n"
+                 "            GraphKind::TerminalPrefill\n"
+                 "        } else {\n"
+                 "            GraphKind::Prefill\n"
+                 "        }\n"
+                 "    }\n\n"
+                 "    pub(super) fn prefill_requires_terminal_completion(\n"
+                 "        &self,\n"
+                 "        request: &LiveRequest,\n"
+                 "        cut: Option<usize>,\n"
+                 "    ) -> bool {\n"
+                 "        self.prefill_requires_terminal_completion_from(request, Self::prefill_cursor(request), cut)\n"
+                 "    }\n\n"
+                 "    pub(super) fn prefill_requires_terminal_completion_from(\n"
+                 "        &self,\n"
+                 "        request: &LiveRequest,\n"
+                 "        start: usize,\n"
+                 "        cut: Option<usize>,\n"
+                 "    ) -> bool {\n"
+                 "        if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {\n"
+                 "            return false;\n"
+                 "        }\n"
+                 "        let next_stop = cut\n"
+                 "            .unwrap_or(request.prompt_tokens)\n"
+                 "            .min(request.prefill_limit())\n"
+                 "            .min(request.prompt_tokens);\n"
+                 "        let remaining = next_stop.saturating_sub(start);\n"
+                 "        if remaining == 0 {\n"
+                 "            return false;\n"
+                 "        }\n"
+                 "        if request.deferred_prefill {\n"
+                 "            let Some(&max_terminal) = self.terminal_prefill_catalog.last() else {\n"
+                 "                return false;\n"
+                 "            };\n"
+                 "            return self.prefill_work_from(request, start, max_terminal, cut) >= remaining;\n"
+                 "        }",
+                 "        if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {\n"
+                 "            return GraphKind::Prefill;\n"
+                 "        }\n"
+                 "        if needs_terminal {\n"
+                 "            GraphKind::TerminalPrefill\n"
+                 "        } else {\n"
+                 "            GraphKind::Prefill\n"
+                 "        }\n"
+                 "    }\n\n"
+                 "    pub(super) fn prefill_requires_terminal_completion(\n"
+                 "        &self,\n"
+                 "        request: &LiveRequest,\n"
+                 "        cut: Option<usize>,\n"
+                 "    ) -> bool {\n"
+                 "        self.prefill_requires_terminal_completion_from(request, Self::prefill_cursor(request), cut)\n"
+                 "    }\n\n"
+                 "    pub(super) fn prefill_requires_terminal_completion_from(\n"
+                 "        &self,\n"
+                 "        request: &LiveRequest,\n"
+                 "        start: usize,\n"
+                 "        cut: Option<usize>,\n"
+                 "    ) -> bool {\n"
+                 "        if request.prompt_logprobs || self.terminal_prefill_catalog.is_empty() {\n"
+                 "            return false;\n"
+                 "        }\n"
+                 "        let next_stop = cut\n"
+                 "            .unwrap_or(request.prompt_tokens)\n"
+                 "            .min(request.prefill_limit())\n"
+                 "            .min(request.prompt_tokens);\n"
+                 "        let remaining = next_stop.saturating_sub(start);\n"
+                 "        if remaining == 0 {\n"
+                 "            return false;\n"
+                 "        }",
+                 "deferred prefill must schedule TerminalPrefill before capturing a boundary checkpoint"),
+            ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::retain_snapshot_preserves_in_flight_and_protected_checkpoints_on_early_finish_and_preempt",
+                [
+                    ("immediate=false retain_snapshot eviction loop",
+                     "        let Some(quote) = self.quote_snapshots_with_budget(1, 0, rank, protected_token_budget)\n"
+                     "        else {\n"
+                     "            return Ok(None);\n"
+                     "        };\n"
+                     "        Ok(self\n"
+                     "            .apply_snapshot_quote(&quote)?\n"
+                     "            .and_then(|rows| rows.first().copied()))",
+                     "        loop {\n"
+                     "            if let Some(id) = self.reserve_snapshot(0) {\n"
+                     "                return Ok(Some(id));\n"
+                     "            }\n"
+                     "            let evicted = self.evict(EvictionTarget { pages: 0, snapshots: 1 });\n"
+                     "            let update = self.cache.advance_completed(self.completed)?;\n"
+                     "            self.apply_completion(update);\n"
+                     "            if evicted.retired.is_empty() {\n"
+                     "                return Ok(None);\n"
+                     "            }\n"
+                     "        }",
+                     "in-flight checkpoints must not be evicted to retain a terminal snapshot"),
+                ],
+            )
+            # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
+            bad_edge = (
+                "DISPATCH_RING_EDGE "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0], "
+                "[1, 3, 0], "
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1]]\n"
+            )
+            try:
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 18)
+            except subprocess.CalledProcessError as failure:
+                if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
+                    raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure
+                print("Detected observed-edge safety violation: DispatchRing SlotReuseSafe", flush=True)
+            else:
+                raise RuntimeError("Observed.tla / AllowedEdge missed DispatchRing SlotReuseSafe violation")
+            check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", CHECKS[3][1], [
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[5][1], [
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
                 ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
                  "_capacity: None,\n                admission: admitted,",
                  "retained output lost its admission reservation"),
@@ -218,17 +858,160 @@ def main():
                 ("undersized response queue", "async_mpsc::channel(event_capacity);",
                  "async_mpsc::channel(2);", "response queue must cover its complete output allowance"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[4][1], [
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[5][1], [
                 ("physical pending capacity", "lane.tokens.min(self.packed_token_capacity)", "lane.tokens",
                  "pending speculative advance must use physical capacity"),
                 ("full lane reservation", "let pages = self.pages_through(request, through);",
                  "let pages = self.pages_through(request, lane.start_position + step.lane_advance_ceiling(lane) as u64);",
                  "queued lane must retain full target and draft page reservation"),
             ])
-            for module, test, prefix, width in CHECKS:
-                exact = ["--exact"] if test == TEST else []
-                output = run(cargo + [test, "--"] + exact + ["--nocapture"])
-                check_observations(output, directory, args.java, jar, module, prefix, width)
+            check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
+                ("dropped multi-chunk budgeted-anchor fallback",
+                 "accounting.budgeted_anchor = Some((raw_anchor, request.prompt_tokens, chosen));",
+                 "accounting.budgeted_anchor = None;",
+                 "multi-chunk prefill must retain budgeted-anchor prompt-end fallback"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
+                ("unconfirmed async transfer drain",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
+                 "if true",
+                 "unconfirmed drain must not complete into Stopped"),
+                ("exceeded background DMA cap",
+                 "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
+                 "if false {",
+                 "background DMA depth exceeded cap"),
+                ("leaked bounce slot on drain",
+                 "if let Some(slot) = op.bounce_slot() {\n                            self.free_bounce_slots.push(slot);\n                        }",
+                 "let _ = op.bounce_slot();",
+                 "bounce slot conservation violated"),
+                ("failed drain allowed memory release",
+                 "matches!(self.state, ChannelState::Idle | ChannelState::Stopped)",
+                 "matches!(self.state, ChannelState::Idle | ChannelState::Stopped | ChannelState::FailedDrain)",
+                 "failed drain must retain pinned memory"),
+                ("failed io signaled success cookie",
+                 "                    signal_value: completion_error_sentinel(ErrorCode::IoFailure),",
+                 "                    signal_value: op.signal_value,",
+                 "failed transfer must signal error sentinel, not success value"),
+                ("failed dma signaled success cookie",
+                 "                completion_error_sentinel(ErrorCode::CudaFailure)\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },\n            bytes_disk_to_host: 0,\n            bytes_host_to_dev: if ok && !op.from_disk { op.nbytes } else { 0 },",
+                 "                op.signal_value\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },\n            bytes_disk_to_host: 0,\n            bytes_host_to_dev: if ok && !op.from_disk { op.nbytes } else { 0 },",
+                 "failed transfer must signal error sentinel, not success value"),
+                ("faulted dma freed bounce slot early",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }",
+                 "faulted DMA must retain inflight and bounce ownership"),
+                ("unflushed io completed ok before flush",
+                 "        if ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
+                 "        if false && ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
+                 "unflushed IO must not complete with ok=true before kernel submission"),
+                ("hardware-signaled faulted dma clobbered completion slot",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
+                 "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
+                ("inflight d2h allowed stopped drain",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()",
+                 "unconfirmed drain must not complete into Stopped"),
+                ("hardware-signaled faulted d2h clobbered completion slot",
+                 "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
+                 "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
+                 "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
+            ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill image lane bypass",
+                     "                if live.image_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject image-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill aggregate token cap bypass",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none_or(|sum| sum > self.packed_token_capacity)",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none()",
+                     "packed prefill must enforce aggregate packed token capacity"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::lifecycle_tests::packed_prefill_scheduler_matches_lifecycle_model",
+                [
+                    ("packed prefill non-terminal classification bypass",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            kind == GraphKind::Prefill\n"
+                     "                && self\n"
+                     "                    .packed_prefill_catalog\n"
+                     "                    .binary_search_by_key(\n"
+                     "                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),\n"
+                     "                        |&(k, b, w, p)| (k as u8, b, w, p),\n"
+                     "                    )\n"
+                     "                    .is_ok()\n"
+                     "        }",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            false\n"
+                     "        }",
+                     "missing packed-prefill lifecycle coverage"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/checkpoints.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("packed prefill cumulative snapshot pool advance bypass",
+                     "                if let Some(committed) = committed_quote {\n"
+                     "                    pool.apply_quote(&committed);\n"
+                     "                }",
+                     "                let _ = committed_quote;",
+                     "packed prefill lanes must reserve disjoint snapshots without storage skips"),
+                    ("packed prefill anchor wait_snapshots bypass",
+                     "                    && self.pending_resources(self.decode_growth_pages(), plan.wait_snapshots)",
+                     "                    && self.pending_resources(self.decode_growth_pages(), 1)",
+                     "retiring only a KV page must not trigger anchor wait for a 2nd snapshot"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("snapshot quote pool eviction advance bypass",
+                     "        for &id in &quote.victims {\n"
+                     "            let _ = self.cache.evict_checkpoint(id);\n"
+                     "        }",
+                     "        let _ = &quote.victims;",
+                     "self.free_snapshots.remove(&id)"),
+                    ("snapshot quote pool alias backing accounting bypass",
+                     "                    if let Some(slot) = self.backing.get_mut(page as usize)\n"
+                     "                        && *slot\n"
+                     "                    {\n"
+                     "                        *slot = false;\n"
+                     "                        self.available_pages -= 1;\n"
+                     "                    }",
+                     "                    let _ = page;",
+                     "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
+            restored_bin = build_test_binary(cargo)
+            run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 
 
 if __name__ == "__main__":

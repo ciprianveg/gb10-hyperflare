@@ -10,10 +10,10 @@ use crate::shared::Tier;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::Notify;
@@ -78,6 +78,9 @@ pub enum PoolEvent {
     Fetched {
         id: u64,
         result: std::result::Result<u64, FetchFailure>,
+        /// Non-overlapping copier wait excluded from active transfer pricing
+        /// (worker queue wait, execution-gate wait, and host poll delay).
+        excluded_wait: Duration,
     },
     /// No copy still reads this export's pages: release its pin, once. Never
     /// produced for an export that is quarantined.
@@ -104,12 +107,19 @@ pub struct PutRequest {
     pub key: PrefixKey,
     /// The key of the previous record in the chain, if any.
     pub parent: Option<PrefixKey>,
+    /// Candidate ancestors whose pages the manager can reuse, deepest first.
+    pub ancestor_keys: Vec<PrefixKey>,
     pub bucket: [u8; 16],
     /// Pages of the whole chain up to `key`.
     pub chain_pages: u64,
     /// Pages the record owns, counted from its published parent.
     pub tail_pages: u64,
+    pub capture_role: crate::CaptureRole,
+    pub child_paths: u32,
+    pub descendant_row: bool,
+    pub next_child: Option<PrefixKey>,
     pub row: bool,
+    pub packed: Option<crate::shared::wire::PackedOffer>,
     pub source: PutSource,
 }
 
@@ -125,6 +135,8 @@ pub enum PutRefusal {
     Oversize,
     /// The metadata did not match what was accepted.
     Invalid,
+    /// No held ancestor could supply the missing pages.
+    Unlinked,
     /// The manager has as many puts open as it allows.
     Queue,
     /// A manager device error.
@@ -138,6 +150,11 @@ pub enum PutOutcome {
     /// Committed and indexed in the manager's store.
     Stored {
         bytes: u64,
+        /// Pages this put carried: the chain minus those of the record the
+        /// manager linked it under.
+        pages: u64,
+        /// The record the manager linked the put under, if any.
+        linked: Option<PrefixKey>,
     },
     /// Already stored there: a successful deduplication, nothing moved.
     Present,
@@ -208,6 +225,7 @@ pub(crate) struct Shared {
     pub(crate) wake: Arc<Notify>,
     status: Mutex<PoolStatus>,
     events: Mutex<VecDeque<PoolEvent>>,
+    event_ready: Condvar,
     commands: Mutex<VecDeque<Command>>,
     registry: Mutex<Registry>,
     /// Lookups the manager accepts at once; 0 until the manager states it.
@@ -224,6 +242,7 @@ impl Shared {
             wake,
             status: Mutex::new(PoolStatus::Connecting),
             events: Mutex::new(VecDeque::new()),
+            event_ready: Condvar::new(),
             commands: Mutex::new(VecDeque::new()),
             registry: Mutex::new(Registry::default()),
             max_lookups: AtomicU32::new(0),
@@ -246,15 +265,32 @@ impl Shared {
             let mut events = self.events.lock().unwrap();
             events.retain(|e| !matches!(e, PoolEvent::Status(_)));
             events.push_back(PoolEvent::Status(status));
+            self.event_ready.notify_all();
         }
     }
 
     pub(crate) fn push_event(&self, event: PoolEvent) {
         self.events.lock().unwrap().push_back(event);
+        self.event_ready.notify_all();
     }
 
     pub(crate) fn drain_events(&self, out: &mut Vec<PoolEvent>) {
         out.extend(self.events.lock().unwrap().drain(..));
+    }
+
+    /// Block up to `timeout` until an event is queued or the pool enters quarantine.
+    pub(crate) fn wait_events(&self, timeout: Duration) -> bool {
+        let events = self.events.lock().unwrap();
+        if !events.is_empty() || self.quarantined() || timeout.is_zero() {
+            return !events.is_empty() || self.quarantined();
+        }
+        let (events, _) = self
+            .event_ready
+            .wait_timeout_while(events, timeout, |queue| {
+                queue.is_empty() && !self.quarantined()
+            })
+            .unwrap();
+        !events.is_empty() || self.quarantined()
     }
 
     /// An export request the worker has not taken yet, withdrawn.
@@ -296,6 +332,10 @@ impl Shared {
 
     pub(crate) fn set_quarantined(&self) {
         self.quarantined.store(true, Ordering::SeqCst);
+        // Synchronize with waiters checking `quarantined()` under `self.events`
+        // before entering `Condvar::wait_timeout_while` so no wakeup is lost.
+        let _events = self.events.lock().unwrap();
+        self.event_ready.notify_all();
     }
 
     pub(crate) fn quarantined(&self) -> bool {
@@ -353,6 +393,7 @@ impl Shared {
             inner,
             Box::new(move || shared.withdraw_lookup(wire)),
             *self.lookup_grace.lock().unwrap(),
+            resident,
         )
     }
 
@@ -503,5 +544,59 @@ mod tests {
         assert!(matches!(tickets[0].state(), LookupState::Pending));
         assert!(matches!(tickets[2].state(), LookupState::None));
         assert_eq!(shared.take_commands().len(), 2);
+    }
+
+    #[test]
+    fn wait_events_wakes_on_push_status_and_quarantine() {
+        let shared = ready();
+        let mut drained = Vec::new();
+        shared.drain_events(&mut drained);
+        assert!(!shared.wait_events(Duration::ZERO));
+        assert!(!shared.wait_events(Duration::from_millis(5)));
+
+        // Wake on push_event from another thread.
+        let producer = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer.push_event(PoolEvent::Put {
+                id: 7,
+                outcome: PutOutcome::Present,
+            });
+        });
+        let started = Instant::now();
+        assert!(shared.wait_events(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        handle.join().unwrap();
+        drained.clear();
+        shared.drain_events(&mut drained);
+        assert_eq!(drained.len(), 1);
+
+        // Wake on status change.
+        let producer = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer.set_status(PoolStatus::NotReady);
+        });
+        let started = Instant::now();
+        assert!(shared.wait_events(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        handle.join().unwrap();
+        drained.clear();
+        shared.drain_events(&mut drained);
+        assert!(matches!(
+            drained.as_slice(),
+            [PoolEvent::Status(PoolStatus::NotReady)]
+        ));
+
+        // Wake on quarantine even when the event queue is empty.
+        let producer = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            producer.set_quarantined();
+        });
+        let started = Instant::now();
+        assert!(shared.wait_events(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        handle.join().unwrap();
     }
 }

@@ -5,7 +5,7 @@
 """Preparation storage whose virtual addresses can be reserved by native restore."""
 
 import ctypes as C
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
 import json
@@ -36,27 +36,59 @@ class CoreStorage:
     # The native allocator selects a higher base when the device ranks need this range.
     HOST_BASE = 0xc0000000000
     RESERVATION_BYTES = 1 << 40
+    # Each rank's host range; independent of an explicit device window.
+    HOST_RESERVATION_BYTES = 1 << 40
     # Keep library-owned device storage above the ranges occupied by Linux and WDDM contexts.
     EXTERNAL_FLOOR = 0x4000000000
     # Where sealing below the floor starts; a context's own storage lies above it.
     LOW_SCAN_START = 1 << 32
 
-    def __init__(self, *, rank=0, world=1, device=0, local_ranks=None):
+    def __init__(self, *, rank=0, world=1, device=0, local_ranks=None, device_window=None):
+        """``device_window=(base, extent)`` places rank ``r``'s fixed device window at
+        ``base + r * extent`` instead of the platform default ``(DEVICE_BASE, RESERVATION_BYTES)``.
+        A GPU whose virtual address space ends below the default window needs one.
+        ``base`` must lie at or above ``EXTERNAL_FLOOR``; the native allocator validates
+        alignment, the host ranges, and the GPU's address width."""
         import torch
 
         self.rank, self.world, self.device = rank, world, device
         self.local_ranks = world if local_ranks is None else local_ranks
         if type(self.local_ranks) is not int or not 1 <= self.local_ranks <= world:
             raise ValueError("local preparation ranks must be positive and fit the rank group")
+        if device_window is not None:
+            base, extent = (int(value) for value in device_window)
+            if base < self.EXTERNAL_FLOOR or extent <= 0:
+                raise ValueError(f"device window {base:#x}+{extent:#x} must start at or above "
+                                 f"{self.EXTERNAL_FLOOR:#x} and be nonempty")
+            self.DEVICE_BASE, self.RESERVATION_BYTES = base, extent
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
+        if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
+            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX.
+            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB, above cuRAND offset-matrix words in
+            # [0x3_0000_0000, 0x3_0300_0000]) and DEVICE_BASE at 0x0c_0000_0000 (48 GiB) so
+            # [48 GiB, 96 GiB) fits both boards while leaving [36 GiB, 40 GiB) for external
+            # allocations and [40 GiB, 48 GiB) for host VMM reservations.
+            self.EXTERNAL_FLOOR = 0x900000000
+            self.DEVICE_BASE = 0x0c00000000
+            self.RESERVATION_BYTES = 48 << 30
+        self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
+        self._retention_pool = None
+        self._warmup_pool = None
+        window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
         from flare_heliopause import flare_heliopause as native
 
         self.host_regions = []
         self.dynamic_regions = []
+        self.persistent_regions = []
+        self._persistent_arena = None
+        self._persistent_closed = False
+        self._persistent_model_owned = False
+        self._enter_stacks = []
+        self._device_constant_scope = None
         from .tensor_metadata import NumericStorage
 
         self.numeric_storage = NumericStorage()
@@ -64,11 +96,20 @@ class CoreStorage:
         self.library = C.CDLL(native.__file__)
         self.library.flare_core_error.restype = C.c_char_p
         self.library.flare_core_snapshot.restype = C.c_void_p
-        if self.library.flare_core_initialize(rank, world, device):
+        self.library.flare_core_initialize_window.argtypes = [
+            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64, C.c_uint64]
+        if self.library.flare_core_initialize_window(rank, world, device, *window, self.EXTERNAL_FLOOR):
             raise self.error or RuntimeError("cannot initialize native core allocator")
         layout = self._snapshot()
         self.granularity = layout["granularity"]
+        gpudirect = C.c_int()
+        self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
+        self.gpudirect = bool(gpudirect.value) and not self.integrated
+        self._host_vmm = bool(layout["host_vmm"])
+        self._host_reserved = bool(layout["host_reserved"])
+        self._host_error = layout["host_error"]
         self.HOST_BASE = layout["host_base"]
+        self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
         # WDDM retains its low allocation pool; export rejects retained storage below the floor.
@@ -166,8 +207,11 @@ class CoreStorage:
 
     @property
     def mappings(self):
-        return {int(address): Mapping(int(address), size, "device")
-                for address, size in self._snapshot()["mappings"].items()}
+        result = {int(address): Mapping(int(address), size, "device")
+                  for address, size in self._snapshot()["mappings"].items()}
+        result.update((region.address, Mapping(region.address, region.nbytes, "device"))
+                      for region in self.persistent_regions if region.nbytes)
+        return result
 
     @property
     def error(self):
@@ -180,50 +224,145 @@ class CoreStorage:
         if self._retention_scope:
             raise RuntimeError("nested transient physical retention scope")
         self._retention_scope = True
+        retired_pool = False
         try:
             if self.library.flare_core_retention_begin():
                 raise self.error or RuntimeError("cannot begin transient physical retention")
             try:
                 yield
+                if self._retention_pool is not None:
+                    import torch
+
+                    torch.cuda.synchronize(self.device)
+                    self._assert_no_pinned_transient_allocations(self._retention_pool)
+                    retired_pool = True
+                self._retire_retention_pool()
                 if self.error is not None:
                     raise self.error
                 if self.library.flare_core_retention_finish():
                     raise self.error or RuntimeError("cannot release transient physical backing")
-            except BaseException:
+            except BaseException as error:
+                try:
+                    if self._retention_pool is not None:
+                        import torch
+
+                        torch.cuda.synchronize(self.device)
+                except BaseException as cleanup_error:
+                    error.add_note(f"transient pool synchronization failed: {cleanup_error!r}")
+                else:
+                    try:
+                        self._retire_retention_pool()
+                    except BaseException as cleanup_error:
+                        error.add_note(f"transient pool cleanup failed: {cleanup_error!r}")
                 self.library.flare_core_retention_abort()
                 raise
+            else:
+                if retired_pool:
+                    self.seal_low_window()
         finally:
             self._retention_scope = False
 
-    @contextmanager
-    def transient(self):
-        """Route allocations to a core-backed pool whose free segments return to the device on exit.
+    def _retire_retention_pool(self):
+        pool, self._retention_pool = self._retention_pool, None
+        if pool is None:
+            return
+        import torch
 
-        A live pool never releases cached segments, so work that frees most of
-        what it allocates, such as kernel tuning, would otherwise strand that
-        memory for the rest of preparation. Allocations still live on exit
-        stay valid, core-backed, and exported.
+        del pool
+        torch.cuda.empty_cache()
+
+    def _assert_no_pinned_transient_allocations(self, pool):
+        import gc
+        import torch
+
+        pool_id = getattr(pool, "id", None)
+        if pool_id is None:
+            return
+
+        def active_blocks():
+            return [
+                (block["address"], block["requested_size"], block["state"])
+                for segment in torch.cuda.memory_snapshot(pool_id, include_traces=False)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            ]
+
+        pinned = active_blocks()
+        if pinned:
+            gc.collect()
+            torch.cuda.synchronize(self.device)
+            pinned = active_blocks()
+        if pinned:
+            total = sum(size for _, size, _ in pinned)
+            sample = ", ".join(
+                f"{addr:#x} ({size} B, {state})" for addr, size, state in pinned[:4]
+            )
+            raise RuntimeError(
+                f"CoreStorage.transient() exited with {len(pinned)} pinned allocation(s) "
+                f"totalling {total} bytes ({sample}); persistent device constants must "
+                "allocate through CoreStorage persistent storage"
+            )
+
+    @contextmanager
+    def transient(self, *, allow_pinned: bool = False):
+        """Route allocations through a core-backed transient pool.
+
+        Outside physical retention, the pool is destroyed on exit so its cached
+        segments return to the device. Inside physical retention, contexts share
+        one pool that is retired before retained backing is released.
+
+        Normal exit asserts that no allocation remains pinned in the transient
+        pool unless ``allow_pinned=True`` is requested outside physical retention
+        (for retired-pool tuning fixtures whose owners release them explicitly).
         """
         import torch
 
-        allocator = (self._transient_allocator if self._retention_scope
-                     else self._allocator)
-        pool = torch.cuda.MemPool(allocator.allocator())
-        self._preparation_pools.add(pool.id)
+        shared = self._retention_scope
+        if shared and allow_pinned:
+            raise ValueError("pinned transient allocations are forbidden inside retain_transient_backing()")
+        if shared:
+            pool = self._retention_pool
+            if pool is None:
+                pool = torch.cuda.MemPool(self._transient_allocator.allocator())
+                self._retention_pool = pool
+                self._preparation_pools.add(pool.id)
+        else:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._preparation_pools.add(pool.id)
+        failed = False
         try:
             with torch.cuda.use_mem_pool(pool, device=self.device):
                 yield
+        except BaseException:
+            failed = True
+            raise
         finally:
-            torch.cuda.synchronize(self.device)
-            del pool
-            torch.cuda.empty_cache()
-            # Returned segments may reopen low addresses that later library allocations would take.
-            self.seal_low_window()
+            try:
+                torch.cuda.synchronize(self.device)
+                if not failed and not allow_pinned:
+                    self._assert_no_pinned_transient_allocations(pool)
+            finally:
+                if not shared:
+                    del pool
+                    torch.cuda.empty_cache()
+                    # Returned segments may reopen low addresses that later library allocations would take.
+                    self.seal_low_window()
 
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)
         self._preparation_pools.add(pool.pool.id)
+        return pool
+
+    def warmup_pool(self):
+        """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
+        import torch
+
+        pool = getattr(self, "_warmup_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._warmup_pool = pool
+            self._preparation_pools.add(pool.id)
         return pool
 
     def packed_weights(self):
@@ -247,33 +386,85 @@ class CoreStorage:
                 live = 0 if block["state"] == "inactive" else block["requested_size"]
                 if live < block["size"]:
                     ranges.append((block["address"] + live, block["address"] + block["size"]))
+        if getattr(self, "_persistent_arena", None) is not None:
+            ranges.extend(self._persistent_arena.unused_ranges())
         return ranges
 
+    def _persistent_empty(self, shape, stride, dtype, nbytes, alignment):
+        from .persistent import PersistentTensorArena
+
+        if self._persistent_closed:
+            raise RuntimeError("persistent tensor storage is closed")
+        if self._persistent_arena is None:
+            capacity = -(-self._persistent_total_bytes // self.granularity) * self.granularity
+            address = self._device_cursor
+            if address + capacity > self.DEVICE_BASE + self.RESERVATION_BYTES:
+                raise MemoryError("persistent storage address range exhausted")
+            region = DeviceRegion(self.cuda, address, 0, self.device, gpudirect=self.gpudirect)
+            self._persistent_arena = PersistentTensorArena(region, capacity, self.granularity)
+            self.persistent_regions.append(region)
+            self._device_cursor += capacity
+        return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
+
+    def _device_constant_allocator_cm(self):
+        try:
+            from b12x._lib.device_constants import (
+                DeviceConstantScope,
+                persistent_constant_allocator,
+            )
+        except ImportError:
+            return None
+        from .persistent import persistent_empty
+
+        scope = getattr(self, "_device_constant_scope", None)
+        if scope is None:
+            scope = DeviceConstantScope(persistent_empty)
+            self._device_constant_scope = scope
+        return persistent_constant_allocator(None, scope=scope)
+
+    def close(self):
+        """Release persistent mappings after every referencing graph and tensor has drained."""
+        if not self._persistent_closed:
+            self.cuda.call("cuCtxSynchronize")
+            scope = getattr(self, "_device_constant_scope", None)
+            if scope is not None:
+                scope.clear()
+            if self._persistent_arena is not None:
+                self._persistent_arena.close()
+            self._persistent_closed = True
+
     def host_allocate(self, name, shape, dtype):
+        if self._host_error:
+            raise RuntimeError(self._host_error)
         size = math.prod(shape) * dtype.itemsize
         # Host mappings are whole host pages; Grace kernels may use 64 KiB pages.
         extent = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
-        region_type = WindowsHostRegion if os.name == "nt" else HostRegion
-        if self._host_cursor + extent > self.HOST_BASE + self.RESERVATION_BYTES:
+        if self._host_cursor + extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             raise MemoryError("native core host-address range exhausted")
-        region = region_type(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
-                             lock=self.integrated)
-        if self._host_cursor + region.extent > self.HOST_BASE + self.RESERVATION_BYTES:
+        if self._host_vmm:
+            region = HostVmmRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                   reserved=self._host_reserved)
+        else:
+            region = HostRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                lock=self.integrated)
+        if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
         self._host_cursor += region.extent
         self.host_regions.append(region)
         return region
 
-    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None):
+    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
         if not 0 < units <= maximum or shape[0] > maximum:
             raise ValueError("dynamic storage exceeds its virtual extent")
+        if type(minimum) is not int or not 0 <= minimum <= maximum:
+            raise ValueError("dynamic storage minimum must be an integer in [0, maximum]")
         extent = (maximum * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         nbytes = (units * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         address = self._device_cursor
@@ -281,7 +472,7 @@ class CoreStorage:
             raise MemoryError("dynamic storage address range exhausted")
         region = DeviceRegion(self.cuda, address, nbytes, self.device)
         region.name, region.group = name, group
-        region.unit_bytes, region.maximum, region.extent = unit_bytes, maximum, extent
+        region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
         self.dynamic_regions.append(region)
         self._device_cursor += extent
         return _tensor_from_pointer(address, shape=shape, dtype=dtype,
@@ -297,17 +488,46 @@ class CoreStorage:
                 region.grow(size)
 
     def __enter__(self):
-        self._scope.__enter__()
-        self.numeric_storage.__enter__()
+        from .persistent import _ACTIVE_STORAGE
+
+        stack = ExitStack()
+        try:
+            stack.enter_context(self._scope)
+            stack.enter_context(self.numeric_storage)
+            token = _ACTIVE_STORAGE.set(self)
+            stack.callback(_ACTIVE_STORAGE.reset, token)
+            constant_cm = self._device_constant_allocator_cm()
+            if constant_cm is not None:
+                stack.enter_context(constant_cm)
+        except BaseException:
+            stack.close()
+            raise
+        stacks = getattr(self, "_enter_stacks", None)
+        if stacks is None:
+            stacks = []
+            self._enter_stacks = stacks
+        stacks.append(stack)
         return self
 
     def __exit__(self, kind, value, traceback):
-        try:
-            self._scope.__exit__(kind, value, traceback)
-        finally:
-            self.numeric_storage.__exit__(kind, value, traceback)
-        if kind is None and self.error is not None:
-            raise RuntimeError("native core allocator failed") from self.error
+        stacks = getattr(self, "_enter_stacks", None)
+        stack = stacks.pop() if stacks else None
+        if stack is not None:
+            stack.__exit__(kind, value, traceback)
+        native_error = self.error if kind is None else None
+        if (self._persistent_arena is not None and not self._persistent_model_owned
+                and (kind is not None or native_error is not None)):
+            try:
+                self.close()
+            except BaseException as cleanup:
+                if kind is not None:
+                    value.add_note(f"Persistent storage cleanup failed; mappings retained: {cleanup}")
+                else:
+                    failure = RuntimeError("native core allocator failed")
+                    failure.add_note(f"Persistent storage cleanup failed; mappings retained: {cleanup}")
+                    raise failure from native_error
+        if native_error is not None:
+            raise RuntimeError("native core allocator failed") from native_error
 
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
@@ -316,7 +536,7 @@ class HostRegion:
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         self.cuda, self.address, self.extent = cuda, address, extent
         self.nbytes = math.prod(shape) * dtype.itemsize
@@ -369,25 +589,30 @@ class _Access(C.Structure):
     _fields_ = [("location", _Location), ("flags", C.c_int)]
 
 
-class WindowsHostRegion:
+class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
-    def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
-        import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
-
-        self.cuda, self.address = cuda, address
+    def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
+        self.cuda, self.address, self.reserved = cuda, address, bool(reserved)
         self.nbytes = math.prod(shape) * dtype.itemsize
         self.closed = True
+        supported = C.c_int()
+        cuda.call("cuDeviceGetAttribute", C.byref(supported), C.c_int(141), C.c_int(device))
+        if not supported.value:
+            raise RuntimeError("mapped core storage requires host-backed CUDA VMM")
+        import torch
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+
         numa = C.c_int()
         cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
         properties = _Properties(1, 0, _Location(3, max(0, numa.value)), None, (C.c_ubyte * 8)())
         granularity = C.c_size_t()
         cuda.call("cuMemGetAllocationGranularity", C.byref(granularity), C.byref(properties), C.c_int(0))
         self.extent = -(-extent // granularity.value) * granularity.value
-        pointer = C.c_uint64()
-        cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
-                  C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
+        pointer = C.c_uint64(address)
+        if not self.reserved:
+            cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
+                      C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
         mapped = False
         try:
             if pointer.value != address:
@@ -408,7 +633,8 @@ class WindowsHostRegion:
         except BaseException:
             if mapped:
                 cuda.call("cuMemUnmap", pointer, C.c_size_t(self.extent))
-            cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
+            if not self.reserved:
+                cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
             raise
         self.closed = False
 
@@ -416,7 +642,8 @@ class WindowsHostRegion:
         if not self.closed:
             self.cuda.call("cuCtxSynchronize")
             self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
-            self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
+            if not self.reserved:
+                self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
             self.closed = True
 
 
@@ -482,31 +709,50 @@ class ScratchPool:
 
 
 class DeviceRegion:
-    def __init__(self, cuda, address, nbytes, device):
+    def __init__(self, cuda, address, nbytes, device, *, gpudirect=False):
         self.cuda, self.device, self.address, self.nbytes = cuda, device, address, 0
+        self.gpudirect = gpudirect
+        self.closed = False
         self.mappings = []
         self.grow(nbytes)
 
     def grow(self, nbytes):
+        if self.closed:
+            raise RuntimeError("device mapping is closed")
         if nbytes < self.nbytes:
             raise ValueError("preparation storage cannot shrink")
         if nbytes == self.nbytes:
             return
         cuda, device = self.cuda, self.device
         address, size = self.address + self.nbytes, nbytes - self.nbytes
+        import torch
+
+        stream = torch.cuda.current_stream(device).cuda_stream
         handle = C.c_uint64()
-        properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None, (C.c_ubyte * 8)())
+        properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None,
+                                 (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0))
         cuda.call("cuMemCreate", C.byref(handle), C.c_size_t(size), C.byref(properties), C.c_uint64(0))
+        mapped = False
         try:
-            cuda.call("cuMemMap", C.c_uint64(address), C.c_size_t(size), C.c_size_t(0), handle, C.c_uint64(0))
-        finally:
-            cuda.call("cuMemRelease", handle)
-        access = _Access(_Location(1, device), 3)
-        try:
+            try:
+                cuda.call("cuMemMap", C.c_uint64(address), C.c_size_t(size), C.c_size_t(0), handle, C.c_uint64(0))
+                mapped = True
+            finally:
+                cuda.call("cuMemRelease", handle)
+            access = _Access(_Location(1, device), 3)
             cuda.call("cuMemSetAccess", C.c_uint64(address), C.c_size_t(size), C.byref(access), C.c_size_t(1))
-            cuda.call("cuMemsetD8_v2", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size))
+            cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
         except BaseException:
-            cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
+            if mapped:
+                cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
             raise
         self.nbytes = nbytes
         self.mappings.append((address, size))
+
+    def close(self):
+        while self.mappings:
+            address, size = self.mappings[-1]
+            self.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
+            self.mappings.pop()
+            self.nbytes -= size
+        self.closed = True

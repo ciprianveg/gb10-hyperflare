@@ -60,14 +60,15 @@ contract_enum!(ValueSource {
     GrammarEnabled = 30, CopyTokenIds = 31, CopyTokenCount = 32,
     CopyConsumedTokens = 33, CopyGeneration = 34, CopyGrammarMask = 35,
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
+    PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
-contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7 });
-contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5 });
-contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9 });
-contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9 });
-contract_enum!(GraphOperation { Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6, Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12 });
+contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9 });
+contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
+contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10 });
+contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10 });
+contract_enum!(GraphOperation { Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6, Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14 });
 
 impl TryFrom<GraphKind> for GraphOperation {
     type Error = crate::Error;
@@ -78,6 +79,7 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::Restore => Self::Restore,
             GraphKind::Snapshot => Self::Snapshot,
             GraphKind::Prefill => Self::Prefill,
+            GraphKind::TerminalPrefill => Self::TerminalPrefill,
             GraphKind::ScoredPrefill => Self::ScoredPrefill,
             GraphKind::Decode => Self::Decode,
             GraphKind::Resume => Self::Resume,
@@ -105,6 +107,37 @@ pub struct PreparedContract {
     pub cache: CacheContract,
     pub graphs: Vec<GraphContract>,
     pub frontend: FrontendContract,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub core_parameters: Vec<CoreParameter>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct CoreParameterRange {
+    pub min: f32,
+    pub max: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct CoreParameter {
+    pub name: String,
+    pub default_value: f32,
+    pub range: Option<CoreParameterRange>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +149,37 @@ pub struct PreparedContract {
     any(feature = "frontend", feature = "runtime-core"),
     serde(deny_unknown_fields)
 )]
+pub struct CodecField {
+    pub buffer: String,
+    pub offset: u64,
+    pub length: u64,
+    pub encoding: u32,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CodecLayout {
+    pub revision: u32,
+    pub fields: Vec<CodecField>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub gpu_module: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct CacheContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub codec_layout: Option<CodecLayout>,
     pub page_tokens: usize,
     pub regions: Vec<HistoryRegion>,
     pub page_tables: Vec<PageTableView>,
@@ -168,6 +231,8 @@ pub struct ValueBinding {
     pub value_offset: i64,
     pub padding: i64,
     pub tensor: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub parameter: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +313,10 @@ pub struct ToolParser {
     pub kind: ToolParserKind,
     pub wrapping_newlines: u32,
     pub tag_separator: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub open: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub close: String,
 }
 
 #[derive(Clone, Debug)]
@@ -339,12 +408,122 @@ pub struct ImageSpan {
     pub unscoped_tokens: Vec<u32>,
 }
 
+impl ImageTokenLayout {
+    /// The feature token and every token that the image span writes.
+    pub fn token_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let span = self.span.iter().flat_map(|span| {
+            [span.start_token, span.end_token]
+                .into_iter()
+                .chain(span.interior_tokens.iter().copied())
+                .chain(span.unscoped_tokens.iter().copied())
+        });
+        std::iter::once(self.feature_token).chain(span)
+    }
+}
+
+pub fn canonical_core_parameter(value: f32) -> f32 {
+    if value == 0. { 0. } else { value }
+}
+
+impl CoreParameter {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty()
+            || !self.default_value.is_finite()
+            || self.range.is_some_and(|range| {
+                !range.min.is_finite()
+                    || !range.max.is_finite()
+                    || range.min > range.max
+                    || !(range.min..=range.max).contains(&self.default_value)
+            })
+        {
+            return Err("invalid core-parameter declaration".into());
+        }
+        Ok(())
+    }
+
+    pub fn resolve_value(&self, requested: Option<f32>) -> Result<f32> {
+        let mut value = requested.unwrap_or(self.default_value);
+        if !value.is_finite() {
+            return Err("core_parameters values must be finite FP32 numbers".into());
+        }
+        if let Some(range) = self.range {
+            value = value.clamp(range.min, range.max);
+        }
+        Ok(canonical_core_parameter(value))
+    }
+
+    pub fn validate_value(&self, value: f32) -> bool {
+        value.is_finite()
+            && value.to_bits() == canonical_core_parameter(value).to_bits()
+            && self
+                .range
+                .is_none_or(|range| value >= range.min && value <= range.max)
+    }
+}
+
+pub fn validate_core_parameter_declarations(parameters: &[CoreParameter]) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for parameter in parameters {
+        parameter.validate()?;
+        if !names.insert(parameter.name.as_str()) {
+            return Err("duplicate core-parameter declaration".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_resolved_core_parameters(
+    parameters: &[CoreParameter],
+    values: &crate::model::CoreParameters,
+) -> Result<()> {
+    if values.len() != parameters.len()
+        || parameters.iter().any(|parameter| {
+            values
+                .get(&parameter.name)
+                .is_none_or(|&value| !parameter.validate_value(value))
+        })
+    {
+        return Err("core_parameters does not match the model core's resolved parameters".into());
+    }
+    Ok(())
+}
+
 impl PreparedContract {
     pub fn graph(&self, name: &str) -> Result<&GraphContract> {
         self.graphs
             .iter()
             .find(|g| g.graph == name)
             .ok_or_else(|| format!("graph {name} has no semantic contract").into())
+    }
+
+    pub fn core_parameter(&self, name: &str) -> Option<&CoreParameter> {
+        self.core_parameters
+            .iter()
+            .find(|parameter| parameter.name == name)
+    }
+
+    pub fn resolve_core_parameters(
+        &self,
+        requested: &crate::model::CoreParameters,
+    ) -> Result<crate::model::CoreParameters> {
+        if requested
+            .keys()
+            .any(|name| self.core_parameter(name).is_none())
+        {
+            return Err(
+                "core_parameters contains a parameter not declared by the model core".into(),
+            );
+        }
+        let mut resolved = crate::model::CoreParameters::new();
+        for parameter in &self.core_parameters {
+            let value = parameter.resolve_value(requested.get(&parameter.name).copied())?;
+            resolved.insert(parameter.name.clone(), value);
+        }
+        Ok(resolved)
+    }
+
+    pub fn validate_core_parameters(&self, values: &crate::model::CoreParameters) -> Result<()> {
+        validate_resolved_core_parameters(&self.core_parameters, values)
     }
 
     pub fn validate(&self, manifest: &ExecutionManifest) -> Result<()> {
@@ -360,6 +539,8 @@ impl PreparedContract {
             return Err("invalid prepared model contract vocabulary or geometry".into());
         }
         self.vision.validate()?;
+        validate_core_parameter_declarations(&self.core_parameters)?;
+        let mut saw_text_forward = false;
         self.frontend.validate()?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
@@ -448,6 +629,33 @@ impl PreparedContract {
                 || (descriptor.kind != GraphKind::ScoredPrefill && !targets.is_empty()) {
                 return Err("prompt targets belong only to scored prefill graphs".into());
             }
+            let la_tokens: Vec<_> = graph.inputs.iter().filter(|b| b.source == ValueSource::PromptLookaheadToken).collect();
+            let la_lengths: Vec<_> = graph.inputs.iter().filter(|b| b.source == ValueSource::PromptLookaheadLength).collect();
+            if !la_tokens.is_empty() || !la_lengths.is_empty() {
+                if !matches!(
+                    descriptor.kind,
+                    GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Mixed
+                ) {
+                    return Err("prompt lookahead inputs belong only to prefill-capable graphs".into());
+                }
+                if la_tokens.len() != 1
+                    || la_lengths.len() != 1
+                    || la_tokens[0].buffer != "lookahead_token_ids"
+                    || la_tokens[0].indexing != InputIndexing::PackedToken
+                    || la_tokens[0].value_offset != 0
+                    || la_tokens[0].padding != 0
+                    || la_lengths[0].buffer != "lookahead_query_lengths"
+                    || la_lengths[0].indexing != InputIndexing::SubmissionRow
+                    || la_lengths[0].value_offset != 0
+                    || la_lengths[0].padding != 0
+                    || manifest.buffer(&la_lengths[0].buffer)?.dtype != crate::execution::Dtype::Int32
+                {
+                    return Err("prompt lookahead requires paired packed lookahead_token_ids and int32 submission-row lookahead_query_lengths bindings".into());
+                }
+            }
+            let text_forward = descriptor.kind.is_text_forward();
+            saw_text_forward |= text_forward;
+            let mut graph_parameters = std::collections::HashSet::new();
             let mut destinations = std::collections::HashSet::new();
             for input in &graph.inputs {
                 if !destinations.insert(&input.buffer)
@@ -473,6 +681,41 @@ impl PreparedContract {
                 {
                     return Err("host input bindings require contiguous prepared storage".into());
                 }
+                let core_parameter = input.source == ValueSource::CoreParameter;
+                if core_parameter == input.parameter.is_empty() {
+                    return Err("invalid core-parameter graph binding".into());
+                }
+                if core_parameter {
+                    if !text_forward {
+                        return Err(
+                            "core-parameter bindings belong only to text forward graphs".into(),
+                        );
+                    }
+                    if self.core_parameter(&input.parameter).is_none()
+                        || buffer.dtype != crate::execution::Dtype::Float32
+                        || buffer.shape.is_empty()
+                        || buffer.shape[0] < manifest.request_capacity()
+                        || buffer.shape[1..].iter().any(|&extent| extent != 1)
+                        || !matches!(
+                            input.indexing,
+                            InputIndexing::SubmissionRow
+                                | InputIndexing::RequestRow
+                                | InputIndexing::ActiveRow
+                        )
+                        || input.value_offset != 0
+                        || input.padding != 0
+                        || !input.tensor.is_empty()
+                    {
+                        return Err("invalid core-parameter graph binding".into());
+                    }
+                    graph_parameters.insert(input.parameter.as_str());
+                }
+            }
+            if text_forward && graph_parameters.len() != self.core_parameters.len() {
+                return Err(
+                    "every selected text forward graph must bind every declared core parameter"
+                        .into(),
+                );
             }
             let prefix: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::SpeculativePrefixLimit).collect();
             let query: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::QueryLength).collect();
@@ -532,6 +775,7 @@ impl PreparedContract {
                     GraphOperation::Init,
                     GraphOperation::Restore,
                     GraphOperation::Prefill,
+                    GraphOperation::TerminalPrefill,
                     GraphOperation::ScoredPrefill,
                     GraphOperation::Resume,
                     GraphOperation::Decode,
@@ -571,6 +815,11 @@ impl PreparedContract {
             {
                 return Err("decode graph must declare its pending token source".into());
             }
+        }
+        if !self.core_parameters.is_empty() && !saw_text_forward {
+            return Err(
+                "declared core parameters require at least one selected text forward graph".into(),
+            );
         }
         Ok(())
     }
@@ -614,6 +863,13 @@ impl StateView {
     }
 }
 
+fn valid_delimiters(open: &str, close: &str, fixed: Option<(&str, &str)>) -> bool {
+    match fixed {
+        Some((expected_open, expected_close)) => open == expected_open && close == expected_close,
+        None => !open.is_empty() && !close.is_empty() && open != close,
+    }
+}
+
 impl FrontendContract {
     fn validate(&self) -> Result<()> {
         if self.assistant_marker.is_empty() || self.message_end_markers.iter().any(String::is_empty)
@@ -621,7 +877,9 @@ impl FrontendContract {
             return Err("assistant envelope requires nonempty delimiters".into());
         }
         if let Some(tool) = &self.tools {
-            if tool.wrapping_newlines > 1
+            let fixed = (tool.kind != ToolParserKind::TaggedJson).then_some(("", ""));
+            if !valid_delimiters(&tool.open, &tool.close, fixed)
+                || tool.wrapping_newlines > 1
                 || (tool.kind != ToolParserKind::QwenCoder && tool.wrapping_newlines != 0)
                 || (tool.kind != ToolParserKind::Dsml && !tool.tag_separator.is_empty())
                 || !matches!(tool.tag_separator.as_str(), "" | " ")
@@ -634,30 +892,42 @@ impl FrontendContract {
         {
             return Err("ATEM recipient framing requires recipient-header reasoning syntax".into());
         }
+        if self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::TmlJson)
+            != self.reasoning.as_ref().is_some_and(|r| r.kind == ReasoningParserKind::ContentHeaders)
+        {
+            return Err("TML JSON framing requires content-header reasoning syntax".into());
+        }
+        if self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Xtml)
+            != self.reasoning.as_ref().is_some_and(|r| r.kind == ReasoningParserKind::XtmlThink)
+        {
+            return Err("XTML framing requires XTML think reasoning syntax".into());
+        }
         if let Some(reasoning) = &self.reasoning {
-            let (open, close) = match reasoning.kind {
-                ReasoningParserKind::ThinkTags => ("<think>", "</think>"),
-                ReasoningParserKind::XtmlThink => ("<|open|>think<|sep|>", "<|close|>think<|sep|>"),
-                ReasoningParserKind::MmThink => ("<mm:think>", "</mm:think>"),
-                ReasoningParserKind::ChannelThought => ("<|channel>thought", "<channel|>"),
-                ReasoningParserKind::RecipientHeaders => ("<|start|>assistant to=self<|message|>", "<|eom|>"),
+            let dsml = self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Dsml);
+            if dsml && reasoning.kind != ReasoningParserKind::ThinkTags {
+                return Err("DSML tool syntax supports only think-tag reasoning".into());
+            }
+            let fixed = match reasoning.kind {
+                ReasoningParserKind::ThinkTags => dsml.then_some(("<think>", "</think>")),
+                ReasoningParserKind::XtmlThink => Some(("<|open|>think<|sep|>", "<|close|>think<|sep|>")),
+                ReasoningParserKind::MmThink => Some(("<mm:think>", "</mm:think>")),
+                ReasoningParserKind::ChannelThought => Some(("<|channel>thought", "<channel|>")),
+                ReasoningParserKind::RecipientHeaders => Some(("<|start|>assistant to=self<|message|>", "<|eom|>")),
+                ReasoningParserKind::ContentHeaders => Some(("<|content_thinking|>", "<|end_message|>")),
             };
             let tool_open = self.tools.as_ref().and_then(|tool| match tool.kind {
                 ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => Some("<tool_call>"),
                 ToolParserKind::GemmaCall => Some("<|tool_call>"),
+                ToolParserKind::TaggedJson => Some(tool.open.as_str()),
                 _ => None,
             });
-            if reasoning.open != open
-                || reasoning.close != close
-                || (reasoning.kind == ReasoningParserKind::XtmlThink
-                    && (reasoning.wrapping_newlines != 0
-                        || !reasoning.terminal_markers.is_empty()
-                        || self
-                            .tools
-                            .as_ref()
-                            .is_none_or(|tool| tool.kind != ToolParserKind::Xtml)))
-                || (reasoning.kind == ReasoningParserKind::RecipientHeaders
-                    && (reasoning.wrapping_newlines != 0 || !reasoning.terminal_markers.is_empty()))
+            if !valid_delimiters(&reasoning.open, &reasoning.close, fixed)
+                || (matches!(
+                    reasoning.kind,
+                    ReasoningParserKind::XtmlThink
+                        | ReasoningParserKind::RecipientHeaders
+                        | ReasoningParserKind::ContentHeaders
+                ) && (reasoning.wrapping_newlines != 0 || !reasoning.terminal_markers.is_empty()))
                 || reasoning.wrapping_newlines > 1
                 || reasoning
                     .terminal_markers
@@ -716,7 +986,7 @@ mod tests {
             buffers: vec![BufferDescriptor {
                 name: "other".into(), shape: vec![], ..buffer.clone()
             }, buffer],
-            graphs: vec![], tuning_graphs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -761,10 +1031,10 @@ mod tests {
     fn recipient_syntax_requires_matching_typed_parsers_and_known_identifiers() {
         assert_eq!(ToolParserKind::try_from(7).unwrap(), ToolParserKind::Atem);
         assert_eq!(ReasoningParserKind::try_from(5).unwrap(), ReasoningParserKind::RecipientHeaders);
-        for value in [0, 8, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
-        for value in [0, 6, 999] { assert!(ReasoningParserKind::try_from(value).is_err()); }
+        for value in [0, 10, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
+        for value in [0, 7, 999] { assert!(ReasoningParserKind::try_from(value).is_err()); }
         let mut syntax = crate::model::testing::metadata().frontend;
-        syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new()});
+        syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new(), open: String::new(), close: String::new() });
         assert!(syntax.validate().is_err());
         syntax.reasoning = Some(ReasoningParser {kind: ReasoningParserKind::ThinkTags, open: "<think>".into(), close: "</think>".into(), wrapping_newlines: 0, terminal_markers: vec![]});
         let reasoning = syntax.reasoning.as_mut().unwrap();
@@ -775,6 +1045,48 @@ mod tests {
         reasoning.terminal_markers.clear();
         syntax.tools.as_mut().unwrap().wrapping_newlines = 0;
         assert!(syntax.validate().is_ok());
+    }
+
+    #[test]
+    fn content_header_syntax_requires_matching_json_tools_and_delimiters() {
+        assert_eq!(ToolParserKind::try_from(8).unwrap(), ToolParserKind::TmlJson);
+        assert_eq!(ReasoningParserKind::try_from(6).unwrap(), ReasoningParserKind::ContentHeaders);
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(ToolParser { kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0, tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        assert!(syntax.validate().is_err());
+        syntax.reasoning = Some(ReasoningParser { kind: ReasoningParserKind::ContentHeaders,
+            open: "<|content_thinking|>".into(), close: "<|end_message|>".into(),
+            wrapping_newlines: 0, terminal_markers: vec![] });
+        assert!(syntax.validate().is_ok());
+        syntax.reasoning.as_mut().unwrap().close = "</think>".into();
+        assert!(syntax.validate().is_err());
+        syntax.reasoning.as_mut().unwrap().close = "<|end_message|>".into();
+        syntax.tools = None;
+        assert!(syntax.validate().is_err());
+    }
+
+    #[test]
+    #[cfg(any(feature = "frontend", feature = "runtime-core"))]
+    fn inkling2_recipe_frontend_declares_valid_content_header_syntax() {
+        // tests/recipes/test_inkling2_frontend.py checks that the recipe declares this fixture.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (variant, preparation, layout) in [
+            ("text", None, None),
+            ("vision", Some(ImagePreparationKind::PaddedGrid), Some(ImageLayoutKind::ClassToken)),
+        ] {
+            let frontend: FrontendContract = serde_json::from_value(fixture[variant].clone()).unwrap();
+            frontend.validate().unwrap();
+            assert_eq!(frontend.tools.as_ref().unwrap().kind, ToolParserKind::TmlJson);
+            assert_eq!(frontend.reasoning.as_ref().unwrap().kind, ReasoningParserKind::ContentHeaders);
+            assert_eq!((frontend.image_preparation, frontend.image_layout), (preparation, layout));
+            assert_eq!(frontend.image_tokens.is_some(), layout.is_some());
+        }
     }
 
     #[test]
@@ -891,6 +1203,8 @@ mod tests {
                 kind: tool,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             syntax.reasoning = Some(ReasoningParser {
                 kind,
@@ -902,5 +1216,138 @@ mod tests {
             let result = syntax.validate();
             assert_eq!(result.is_ok(), valid, "{tool:?} {open} {marker} {result:?}");
         }
+    }
+
+    #[test]
+    fn generic_think_tags_and_tagged_json_validate_custom_delimiters() {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::TaggedJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "<ctrl3>".into(),
+            close: "<ctrl4>".into(),
+        });
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<ctrl1>".into(),
+            close: "<ctrl2>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["<ctrl3>".into()],
+        });
+        syntax.validate().unwrap();
+
+        // Terminal marker must match the declared TaggedJson opener.
+        let mut bad_marker = syntax.clone();
+        bad_marker.reasoning.as_mut().unwrap().terminal_markers = vec!["<tool_call>".into()];
+        assert!(bad_marker.validate().is_err());
+
+        // Empty or identical delimiters are rejected for both ThinkTags and TaggedJson.
+        for (open, close) in [("", "</t>"), ("<t>", ""), ("<t>", "<t>")] {
+            let mut bad_reason = syntax.clone();
+            bad_reason.reasoning.as_mut().unwrap().open = open.into();
+            bad_reason.reasoning.as_mut().unwrap().close = close.into();
+            assert!(bad_reason.validate().is_err());
+
+            let mut bad_tool = syntax.clone();
+            bad_tool.tools.as_mut().unwrap().open = open.into();
+            bad_tool.tools.as_mut().unwrap().close = close.into();
+            bad_tool.reasoning = None;
+            assert!(bad_tool.validate().is_err());
+        }
+
+        // Fixed-tag tool parsers reject custom open/close strings.
+        let mut bad_fixed = syntax.clone();
+        bad_fixed.reasoning = None;
+        bad_fixed.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "<ctrl3>".into(),
+            close: "<ctrl4>".into(),
+        });
+        assert!(bad_fixed.validate().is_err());
+
+        // Tool-free outputs accept custom ThinkTags delimiters.
+        let mut tool_free = syntax.clone();
+        tool_free.tools = None;
+        tool_free.reasoning.as_mut().unwrap().terminal_markers.clear();
+        tool_free.validate().unwrap();
+
+        // DSML accepts fixed <think>/</think> or no reasoning, and rejects custom ThinkTags or other kinds.
+        let dsml_tool = ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        };
+        let mut dsml_default = syntax.clone();
+        dsml_default.tools = Some(dsml_tool.clone());
+        dsml_default.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        dsml_default.validate().unwrap();
+
+        let mut dsml_none = dsml_default.clone();
+        dsml_none.reasoning = None;
+        dsml_none.validate().unwrap();
+
+        let mut dsml_custom = dsml_default.clone();
+        dsml_custom.reasoning.as_mut().unwrap().open = "<ctrl1>".into();
+        dsml_custom.reasoning.as_mut().unwrap().close = "<ctrl2>".into();
+        assert!(dsml_custom.validate().is_err());
+
+        let mut dsml_mm = dsml_default.clone();
+        dsml_mm.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::MmThink,
+            open: "<mm:think>".into(),
+            close: "</mm:think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        assert!(dsml_mm.validate().is_err());
+
+        // XTML and XTML_THINK require each other bidirectionally.
+        let xtml_tool = ToolParser {
+            kind: ToolParserKind::Xtml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        };
+        let xtml_reason = ReasoningParser {
+            kind: ReasoningParserKind::XtmlThink,
+            open: "<|open|>think<|sep|>".into(),
+            close: "<|close|>think<|sep|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        };
+        let mut xtml_valid = syntax.clone();
+        xtml_valid.tools = Some(xtml_tool.clone());
+        xtml_valid.reasoning = Some(xtml_reason.clone());
+        xtml_valid.validate().unwrap();
+
+        let mut xtml_with_think = xtml_valid.clone();
+        xtml_with_think.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<ctrl1>".into(),
+            close: "<ctrl2>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        assert!(xtml_with_think.validate().is_err());
+
+        let mut xtml_without_reason = xtml_valid.clone();
+        xtml_without_reason.reasoning = None;
+        assert!(xtml_without_reason.validate().is_err());
+
+        let mut xtml_reason_without_tool = xtml_valid.clone();
+        xtml_reason_without_tool.tools = None;
+        assert!(xtml_reason_without_tool.validate().is_err());
     }
 }

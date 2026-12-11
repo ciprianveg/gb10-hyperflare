@@ -47,14 +47,8 @@ impl Key {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let key = Self::generate()?;
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                }
-                let temporary = path.with_extension("tmp");
-                fs::write(&temporary, format!("{}\n", hex(&key.seed)))?;
-                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-                fs::rename(&temporary, path)?;
+                let content = format!("{}\n", hex(&key.seed));
+                super::store::atomic_write_private(path, content.as_bytes(), true)?;
                 Ok(key)
             }
             Err(error) => Err(format!("cannot read key {}: {error}", path.display()).into()),

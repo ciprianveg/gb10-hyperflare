@@ -56,6 +56,21 @@ pub struct Participant {
     pub source: bool,
     pub memory: bool,
     pub state: Party,
+    /// Whether a quarantine event for this participant has already been logged.
+    pub quarantine_logged: bool,
+}
+
+impl Participant {
+    pub(super) fn window_holder(&self) -> Option<ProcKey> {
+        match self.owner {
+            Owner::Proc(proc)
+                if self.memory && matches!(self.state, Party::Pending | Party::Quarantined) =>
+            {
+                Some(proc)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub fn party_state(parties: &[Participant], owner: Owner) -> Party {
@@ -104,6 +119,7 @@ pub fn participants(
                     } else {
                         Party::Drained
                     },
+                    quarantine_logged: false,
                 });
             }
         }
@@ -114,6 +130,7 @@ pub fn participants(
             source,
             memory: true,
             state: Party::Drained,
+            quarantine_logged: false,
         }));
     }
     parties.extend(legs.iter().map(|leg| Participant {
@@ -121,6 +138,7 @@ pub fn participants(
         source: leg.source,
         memory: true,
         state: Party::Pending,
+        quarantine_logged: false,
     }));
     parties
 }
@@ -137,12 +155,13 @@ pub enum Phase {
 }
 
 pub struct Win {
+    pub packed: Option<v2::PackedWindow>,
     pub plan: PlannedWindow,
     pub region: i32,
     pub offset: u64,
     pub phase: Phase,
     /// A window allocated on its own (streaming claims).
-    pub extent: Option<std::sync::Arc<Extent>>,
+    pub extent: Option<crate::store::WindowHold>,
     /// Readers that must finish with the window before it is free, one bit per accessor:
     /// bit 0 is the requester's session (or its own leg), bit `r` the leg of rank `r`.
     pub readers: u64,
@@ -209,6 +228,8 @@ pub struct Channel {
 
 /// What a claim on the manager's store tracks beyond the common state.
 pub struct ManagerGet {
+    /// Manager-allocated transfer ID in the store's per-connection namespace.
+    pub transfer: u64,
     /// Persisted page and row checksums by record, from the store's metadata.
     pub checks: std::collections::HashMap<u32, (Vec<u64>, u64)>,
     pub remaining: usize,
@@ -264,6 +285,16 @@ impl Claim {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        key: ClaimKey,
+        sid: u64,
+        mp: MpState,
+        limits: &flare_selene::shared::Limits,
+    ) -> Self {
+        Self::new(key, sid, &v2::Claim::default(), mp, limits, 0)
+    }
+
     pub(super) fn channel(&self) -> Option<&Channel> {
         root(&self.legs, false)
     }
@@ -306,6 +337,7 @@ impl Claim {
     pub(super) fn spec(&self, index: usize) -> v2::WindowSpec {
         let window = &self.windows[index];
         v2::WindowSpec {
+            packed: window.packed.clone(),
             index: window.plan.index,
             region: window.region,
             offset: window.offset,
@@ -316,6 +348,28 @@ impl Claim {
             row: window.plan.row,
         }
     }
+}
+
+fn claim_side_bytes(claim: &Claim, source: bool) -> u64 {
+    claim
+        .windows
+        .iter()
+        .filter(|w| match w.phase {
+            Phase::SourceWrite => source,
+            Phase::RequesterRead => !source,
+            _ => false,
+        })
+        .map(|w| w.plan.length)
+        .sum()
+}
+
+fn hex_id(id: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for byte in id {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn refusal_reason(value: i32) -> v2::ClaimReason {
@@ -342,6 +396,13 @@ impl Core {
         self.sessions
             .get(&sid)
             .map(|session| (session.instance, session.nonce))
+    }
+
+    pub(super) fn process_connected(&self, process: ProcKey) -> bool {
+        self.sessions
+            .values()
+            .any(|s| (s.instance, s.nonce) == process)
+            || self.agents.values().any(|a| a.proc() == process)
     }
 
     fn proc_exited_flag(&self, key: &ProcKey) -> bool {
@@ -397,6 +458,230 @@ impl Core {
             .sum()
     }
 
+    pub(super) fn emit_quarantine_log(&mut self, line: String) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.quarantine_logs.push(line);
+    }
+
+    fn format_quarantine_holder(&self, owner: Owner, fallback_instance: InstanceId) -> String {
+        match owner {
+            Owner::Proc(proc) => {
+                let instance = hex_id(&proc.0);
+                match self.procs.get(&proc).and_then(|p| p.pid) {
+                    Some(pid) => format!("instance {instance} pid {pid}"),
+                    None => format!("instance {instance}"),
+                }
+            }
+            Owner::Leg(transfer) => {
+                format!(
+                    "channel transfer {transfer} (instance {})",
+                    hex_id(&fallback_instance)
+                )
+            }
+            Owner::Store => "store".to_string(),
+        }
+    }
+
+    fn collect_claim_quarantines(
+        &self,
+        key: ClaimKey,
+        claim: &Claim,
+        leg_reason: Option<(u64, &str)>,
+        include_inferred: bool,
+        out: &mut Vec<(ClaimKey, usize, String)>,
+    ) {
+        let terminal = claim.is_terminal();
+        for (idx, p) in claim.parties.iter().enumerate() {
+            if p.quarantine_logged {
+                continue;
+            }
+            let reason = match p.owner {
+                Owner::Proc(proc) => {
+                    if p.state == Party::Quarantined {
+                        "party attested QUARANTINED"
+                    } else if include_inferred
+                        && terminal
+                        && p.memory
+                        && p.state == Party::Pending
+                        && !self.proc_exited_flag(&proc)
+                        && !self.process_connected(proc)
+                        && claim_side_bytes(claim, p.source) > 0
+                    {
+                        "process disconnected without fencing"
+                    } else {
+                        continue;
+                    }
+                }
+                Owner::Leg(transfer) => {
+                    if p.state != Party::Quarantined {
+                        continue;
+                    }
+                    match leg_reason {
+                        Some((id, why)) if id == transfer => why,
+                        _ => "data channel quarantined",
+                    }
+                }
+                Owner::Store => continue,
+            };
+            let side = if p.source { "source" } else { "requester" };
+            let bytes = claim_side_bytes(claim, p.source);
+            let leg_instance = if p.source {
+                claim.source_proc.map_or(key.0, |proc| proc.0)
+            } else {
+                key.0
+            };
+            let holder = self.format_quarantine_holder(p.owner, leg_instance);
+            let line = format!(
+                "selene: warning: quarantine claim {} ({side}, {holder}, {bytes} bytes): {reason}",
+                key.2
+            );
+            out.push((key, idx, line));
+        }
+    }
+
+    fn collect_put_quarantines(
+        &self,
+        key: super::store_bridge::PutKey,
+        rec: &super::store_bridge::PutRec,
+        leg_reason: Option<(u64, &str)>,
+        include_inferred: bool,
+        out: &mut Vec<(super::store_bridge::PutKey, usize, String)>,
+    ) {
+        let finished = rec.phase == super::store_bridge::PutPhase::Finished;
+        let windows = rec.windows.len();
+        let bytes: u64 = rec.windows.values().map(|w| w.bytes().len() as u64).sum();
+        for (idx, p) in rec.parties.iter().enumerate() {
+            if p.quarantine_logged {
+                continue;
+            }
+            let reason = match p.owner {
+                Owner::Proc(proc) => {
+                    if p.state == Party::Quarantined {
+                        "party attested QUARANTINED"
+                    } else if include_inferred
+                        && finished
+                        && p.memory
+                        && p.state == Party::Pending
+                        && !rec.windows.is_empty()
+                        && !self.proc_exited_flag(&proc)
+                        && !self.process_connected(proc)
+                    {
+                        "process disconnected without fencing"
+                    } else {
+                        continue;
+                    }
+                }
+                Owner::Leg(transfer) => {
+                    if p.state != Party::Quarantined {
+                        continue;
+                    }
+                    match leg_reason {
+                        Some((id, why)) if id == transfer => why,
+                        _ => "data channel quarantined",
+                    }
+                }
+                Owner::Store => continue,
+            };
+            let holder = self.format_quarantine_holder(p.owner, key.0);
+            let line = format!(
+                "selene: warning: quarantine put {} ({holder}, {windows} windows, {bytes} bytes): {reason}",
+                key.2
+            );
+            out.push((key, idx, line));
+        }
+    }
+
+    fn flush_claim_quarantines(&mut self, pending: Vec<(ClaimKey, usize, String)>) -> bool {
+        let logged = !pending.is_empty();
+        for (key, idx, line) in pending {
+            if let Some(claim) = self.claims.get_mut(&key) {
+                claim.parties[idx].quarantine_logged = true;
+            }
+            self.emit_quarantine_log(line);
+        }
+        logged
+    }
+
+    fn flush_put_quarantines(
+        &mut self,
+        pending: Vec<(super::store_bridge::PutKey, usize, String)>,
+    ) -> bool {
+        let logged = !pending.is_empty();
+        for (key, idx, line) in pending {
+            if let Some(rec) = self.puts.get_mut(&key) {
+                rec.parties[idx].quarantine_logged = true;
+            }
+            self.emit_quarantine_log(line);
+        }
+        logged
+    }
+
+    /// Logs explicit or channel-leg quarantines on `key` once; inferred disconnects wait for `tick`.
+    /// When `leg_reason` names a transfer, returns whether that specific leg was logged.
+    pub(super) fn log_claim_quarantines(
+        &mut self,
+        key: ClaimKey,
+        leg_reason: Option<(u64, &str)>,
+    ) -> bool {
+        let mut pending = Vec::new();
+        let mut leg_matched = false;
+        if let Some(claim) = self.claims.get(&key) {
+            self.collect_claim_quarantines(key, claim, leg_reason, false, &mut pending);
+            if let Some((transfer, _)) = leg_reason {
+                leg_matched = pending
+                    .iter()
+                    .any(|(_, idx, _)| claim.parties[*idx].owner == Owner::Leg(transfer));
+            }
+        }
+        let logged = self.flush_claim_quarantines(pending);
+        if leg_reason.is_some() {
+            leg_matched
+        } else {
+            logged
+        }
+    }
+
+    /// Logs explicit or channel-leg quarantines on put `key` once; inferred disconnects wait for `tick`.
+    /// When `leg_reason` names a transfer, returns whether that specific leg was logged.
+    pub(super) fn log_put_quarantines(
+        &mut self,
+        key: super::store_bridge::PutKey,
+        leg_reason: Option<(u64, &str)>,
+    ) -> bool {
+        let mut pending = Vec::new();
+        let mut leg_matched = false;
+        if let Some(rec) = self.puts.get(&key) {
+            self.collect_put_quarantines(key, rec, leg_reason, false, &mut pending);
+            if let Some((transfer, _)) = leg_reason {
+                leg_matched = pending
+                    .iter()
+                    .any(|(_, idx, _)| rec.parties[*idx].owner == Owner::Leg(transfer));
+            }
+        }
+        let logged = self.flush_put_quarantines(pending);
+        if leg_reason.is_some() {
+            leg_matched
+        } else {
+            logged
+        }
+    }
+
+    /// Scans claims and puts on `tick()` and logs any newly quarantined participant once.
+    /// Zero allocations when no participant is newly quarantined.
+    pub(super) fn log_quarantines(&mut self) {
+        let mut pending_claims = Vec::new();
+        for (&key, claim) in &self.claims {
+            self.collect_claim_quarantines(key, claim, None, true, &mut pending_claims);
+        }
+        self.flush_claim_quarantines(pending_claims);
+        let mut pending_puts = Vec::new();
+        for (&key, rec) in &self.puts {
+            self.collect_put_quarantines(key, rec, None, true, &mut pending_puts);
+        }
+        self.flush_put_quarantines(pending_puts);
+    }
+
     /// One answer for reclaim, forgetting and quarantine accounting.
     pub(super) fn holders(
         &self,
@@ -415,14 +700,7 @@ impl Core {
         {
             let state = match p.owner {
                 Owner::Proc(proc) if self.proc_exited_flag(&proc) => Party::Drained,
-                Owner::Proc(proc)
-                    if p.state == Party::Pending
-                        && !self
-                            .sessions
-                            .values()
-                            .any(|s| (s.instance, s.nonce) == proc)
-                        && !self.agents.values().any(|a| a.proc() == proc) =>
-                {
+                Owner::Proc(proc) if p.state == Party::Pending && !self.process_connected(proc) => {
                     Party::Quarantined
                 }
                 Owner::Leg(_) if p.state == Party::Pending => Party::Quarantined,
@@ -563,7 +841,26 @@ impl Core {
         let Some(state) = self.scopes.get(&scope_id) else {
             return refuse(self, v2::ClaimReason::UnknownSource);
         };
-        let Some(entry) = state.index.get(source, endpoint, tier).cloned() else {
+        // The manager's index holds one tier per record. A candidate that named the
+        // arena tier goes stale when write-back releases the arena copy of a record
+        // that is still held on disk, so a claim on the manager's own record is served
+        // from whichever tier holds it. The store reads a chain by key and does not
+        // depend on the tier. Another instance's entry describes that instance's memory
+        // and is never substituted.
+        let entry = state.index.get(source, endpoint, tier).or_else(|| {
+            let other = match tier {
+                Tier::Dram => Tier::Nvme,
+                Tier::Nvme => Tier::Dram,
+                Tier::Gpu => return None,
+            };
+            if source == SourceId::Manager {
+                state.index.get(source, endpoint, other)
+            } else {
+                None
+            }
+        });
+        let entry = entry.cloned();
+        let Some(entry) = entry else {
             return refuse(self, v2::ClaimReason::UnknownSource);
         };
         if m.want_row && !entry.row {
@@ -588,9 +885,25 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let shapes = shapes_of(&walk, m.want_row);
+        let source_mp = matches!(source, SourceId::Instance(_))
+            && self.sessions[&source_sid].ranks.is_some();
+        let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
+        if walk.nodes.iter().any(|n| {
+            !flare_selene::shared::packed::permits_holding(
+                packed_caps,
+                n.packed,
+                &n.required_profiles,
+            )
+        }) {
+            self.count("codec_incompatible_total", "action=\"claim\"");
+            return refuse(self, v2::ClaimReason::ChainGap);
+        }
+        if source == SourceId::Manager {
+            return self.manager_claim(sid, key, &m, walk, &geometry, mode);
+        }
+        // Pinning supplies the stored lengths. Until then the raw shape bounds every packet.
         let Some(plan) = windows::plan(
-            &shapes,
+            &shapes_of(&walk, m.want_row),
             geometry.page_bytes(),
             geometry.row_bytes(),
             self.cfg.limits.max_window_bytes,
@@ -598,9 +911,6 @@ impl Core {
             return refuse(self, v2::ClaimReason::InvalidClaim);
         };
         let total = windows::total_bytes(&plan);
-        if source == SourceId::Manager {
-            return self.manager_claim(sid, key, &m, walk, &geometry, mode);
-        }
 
         // Retained staging: required for a GPU export, preferred for host tiers.
         let mut block = None;
@@ -768,11 +1078,11 @@ impl Core {
             core.refused_claim(sid, key, m, reason);
             Ok(())
         };
-        let (scope, pid) = {
+        let (scope, pid, shm) = {
             let session = &self.sessions[&sid];
-            (session.scope, session.pid)
+            (session.scope, session.pid, session.shm)
         };
-        if self.link_for((key.0, key.1), scope, pid).is_none() {
+        if self.link_for((key.0, key.1), scope, pid, shm).is_none() {
             return refuse(self, v2::ClaimReason::SourceBusy);
         }
         let slices = self.requester_slices(sid);
@@ -805,6 +1115,7 @@ impl Core {
             .map(|(index, node)| {
                 let first_page = if index == 0 { walk.skip_pages } else { 0 };
                 v2::Record {
+                    packed: None,
                     key: Some(key_to(node.key)),
                     first_page,
                     pages: node.tail_pages - first_page,
@@ -820,6 +1131,7 @@ impl Core {
         claim.total_pages = walk.pages;
         claim.row = m.want_row;
         claim.manager = Some(ManagerGet {
+            transfer: 0,
             checks: Default::default(),
             remaining: 0,
             pending: 0,
@@ -852,7 +1164,24 @@ impl Core {
         }
         let terminal = claim.is_terminal();
         match answer {
-            Ok(GetAnswer::Leased { windows, .. }) => {
+            Ok(GetAnswer::Leased {
+                windows, packed, ..
+            }) => {
+                let caps = super::core::packed_caps(
+                    &self.sessions,
+                    claim.requester_sid,
+                    claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
+                );
+                if packed.iter().flatten().any(|offer| {
+                    !flare_selene::shared::packed::permits_offer(caps, offer)
+                }) {
+                    self.count("codec_incompatible_total", "action=\"claim\"");
+                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::ChainGap);
+                    return;
+                }
+                for (record, offer) in claim.records.iter_mut().zip(packed) {
+                    record.packed = offer
+                }
                 claim.manager.as_mut().unwrap().remaining = windows;
                 if terminal || claim.state != v2::ClaimState::Requested {
                     return;
@@ -913,6 +1242,11 @@ impl Core {
                             .get(first..first + count)
                             .map(|pages| (pages.to_vec(), *row_sum))
                     });
+                let sums = if grant.packed.is_some() {
+                    Some((Vec::new(), 0))
+                } else {
+                    sums
+                };
                 let Some((page_xxh3, row_xxh3)) = sums else {
                     self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
                     return;
@@ -926,6 +1260,7 @@ impl Core {
                     length: grant.length,
                 };
                 let window = Win {
+                    packed: grant.packed,
                     plan,
                     region: grant.region,
                     offset: grant.offset,
@@ -940,6 +1275,7 @@ impl Core {
                 while claim.windows.len() <= index {
                     // A window index the store skipped is not in anyone's hands.
                     let mut filler = Win {
+                        packed: None,
                         plan,
                         region: grant.region,
                         offset: 0,
@@ -968,12 +1304,7 @@ impl Core {
             }
             Ok(GetAnswer::Done) => {
                 attest(&mut claim.parties, Owner::Store, Party::Drained, false);
-                // Every window is queued: the handler ends the transfer after them.
-                if let Some(hub) = self.cfg.channel.as_ref() {
-                    for leg in claim.legs.iter().filter(|leg| !leg.source) {
-                        hub.finish(leg.ch.transfer);
-                    }
-                }
+                self.finish_req_legs_if_delivered(key);
                 self.complete_if_latched(key);
             }
             Ok(GetAnswer::Refused(refused)) => {
@@ -1082,15 +1413,136 @@ impl Core {
         {
             return bad(self, v2::ClaimReason::CopyError);
         }
-        let Some(plan) = windows::plan(
-            &shapes,
-            claim.page_bytes,
-            claim.row_bytes,
-            limits.max_window_bytes,
-        ) else {
-            return bad(self, v2::ClaimReason::CopyError);
+        // Bound untrusted PinAck pages before planning windows to prevent OOM allocation.
+        let descriptor = self
+            .sessions
+            .get(&claim.requester_sid)
+            .and_then(|s| self.scopes.get(&s.scope))
+            .map(|s| s.valid.descriptor.clone());
+        let Some(descriptor) = descriptor else {
+            return bad(self, v2::ClaimReason::RequesterLost);
         };
-        let total = windows::total_bytes(&plan);
+        let any_packed = ack.records.iter().any(|record| record.packed.is_some());
+        if any_packed && (claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1) {
+            return bad(self, v2::ClaimReason::CopyError);
+        }
+        if !any_packed && claim.retained {
+            let Some(raw_total) = pages
+                .checked_mul(claim.page_bytes)
+                .and_then(|b| b.checked_add(if claim.want_row { claim.row_bytes } else { 0 }))
+            else {
+                return bad(self, v2::ClaimReason::NoWindows);
+            };
+            if raw_total > claim.reserved_bytes {
+                return bad(self, v2::ClaimReason::NoWindows);
+            }
+        }
+        let max_pages = claim.endpoint.consumed_tokens / descriptor.page_tokens;
+        if pages > max_pages {
+            return bad(self, v2::ClaimReason::CopyError);
+        }
+        let planned: Vec<(PlannedWindow, Option<v2::PackedWindow>)> = if any_packed {
+            let Some(session) = self.sessions.get(&claim.requester_sid) else {
+                return bad(self, v2::ClaimReason::RequesterLost);
+            };
+            let caps = session.codec.as_ref();
+            let Some(descriptor) = self
+                .scopes
+                .get(&session.scope)
+                .map(|s| s.valid.descriptor.clone())
+            else {
+                return bad(self, v2::ClaimReason::CopyError);
+            };
+            if ack
+                .records
+                .iter()
+                .filter_map(|record| record.packed.as_ref())
+                .any(|offer| !flare_selene::shared::packed::permits_offer(caps, offer))
+            {
+                self.count("codec_incompatible_total", "action=\"claim\"");
+                return bad(self, v2::ClaimReason::ChainGap);
+            }
+            let page_bytes = claim.page_bytes;
+            let row_bytes = claim.row_bytes;
+            let mut planned = Vec::new();
+            for (rec_idx, (record, shape)) in ack.records.iter().zip(&shapes).enumerate() {
+                if let Some(offer) = &record.packed {
+                    let Ok(rec_key) = key_from(record.key.as_ref()) else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    let Some(first) = (rec_key.consumed_tokens / descriptor.page_tokens)
+                        .checked_sub(u64::from(record.pages))
+                    else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    let Ok(layout) = flare_selene::shared::packed::Layout::new(
+                        offer.clone(),
+                        &descriptor.ranks,
+                        first,
+                        record.pages,
+                    ) else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    if record.row != (layout.row_bytes() != 0) {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    }
+                    for span in layout.windows(0, record.row, limits.max_window_bytes) {
+                        let Some(units) =
+                            layout.units(span.first as usize, span.pages as usize, span.row)
+                        else {
+                            return bad(self, v2::ClaimReason::CopyError);
+                        };
+                        let first_page = if span.pages == 0 && span.row {
+                            0
+                        } else {
+                            record.first_page + span.first
+                        };
+                        planned.push((
+                            PlannedWindow {
+                                index: planned.len() as u32,
+                                record: rec_idx as u32,
+                                first_page,
+                                page_count: span.pages,
+                                row: span.row,
+                                length: span.length,
+                            },
+                            Some(v2::PackedWindow {
+                                units: units.to_vec(),
+                            }),
+                        ));
+                    }
+                } else {
+                    let Some(mut sub) = windows::plan(
+                        std::slice::from_ref(shape),
+                        page_bytes,
+                        row_bytes,
+                        limits.max_window_bytes,
+                    ) else {
+                        return bad(self, v2::ClaimReason::CopyError);
+                    };
+                    for w in &mut sub {
+                        w.index = planned.len() as u32;
+                        w.record = rec_idx as u32;
+                        planned.push((*w, None));
+                    }
+                }
+            }
+            if planned.is_empty() {
+                return bad(self, v2::ClaimReason::CopyError);
+            }
+            planned
+        } else {
+            let Some(plan) = windows::plan(
+                &shapes,
+                claim.page_bytes,
+                claim.row_bytes,
+                limits.max_window_bytes,
+            ) else {
+                return bad(self, v2::ClaimReason::CopyError);
+            };
+            plan.into_iter().map(|w| (w, None)).collect()
+        };
+        let total: u64 = planned.iter().map(|(w, _)| w.length).sum();
         let claim = self.claims.get_mut(&key).expect("claim exists");
         if claim.retained {
             let capacity = claim
@@ -1106,14 +1558,15 @@ impl Core {
             .as_ref()
             .map_or(0, |block| block.offset() as u64);
         let mut running = 0u64;
-        claim.windows = plan
+        claim.windows = planned
             .into_iter()
-            .map(|plan| {
+            .map(|(plan, packed)| {
                 let offset = base + running;
                 if claim.retained {
                     running += plan.length;
                 }
                 Win {
+                    packed,
                     plan,
                     region: v2::Region::Staging as i32,
                     offset,
@@ -1180,7 +1633,7 @@ impl Core {
                 match staging.allocate(length) {
                     Some(extent) => {
                         claim.windows[index].offset = extent.offset() as u64;
-                        claim.windows[index].extent = Some(std::sync::Arc::new(extent));
+                        claim.windows[index].extent = Some(std::sync::Arc::new(extent).into());
                     }
                     None => {
                         starved = true;
@@ -1240,6 +1693,7 @@ impl Core {
                             shape: shape_for(spec, layout, *rank as usize),
                             region,
                             offset: spec.offset,
+                            packed: spec.packed.is_some(),
                         },
                     );
                 }
@@ -1287,6 +1741,25 @@ impl Core {
         if status != v2::FillStatus::FillOk {
             return Err(Violation::new("WindowFilled without a status"));
         }
+        if window.packed.is_some() {
+            if !m.page_xxh3.is_empty() || m.has_row || !m.rank_sums.is_empty() {
+                self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+                return Ok(());
+            }
+            self.window_parts(
+                ChanOwner::Source(key),
+                m.index,
+                vec![(
+                    0,
+                    SliceSums {
+                        pages: Vec::new(),
+                        row: None,
+                    },
+                )],
+                0,
+            );
+            return Ok(());
+        }
         if claim.mp.src.layout.world() > 1 && (!m.page_xxh3.is_empty() || m.rank_sums.is_empty()) {
             self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
             return Ok(());
@@ -1319,6 +1792,10 @@ impl Core {
         let Some(claim) = self.claims.get_mut(&key) else {
             return Ok(());
         };
+        if claim.channel().is_some() {
+            // A data-channel requester's windows are released when its handler reports them sent.
+            return Ok(());
+        }
         let Some(window) = claim.windows.get_mut(m.index as usize) else {
             return Err(Violation::new(
                 "WindowReleased names a window that was never issued",
@@ -1445,6 +1922,9 @@ impl Core {
                         party,
                         false,
                     );
+                    if party == Party::Quarantined {
+                        self.log_claim_quarantines(key, None);
+                    }
                     self.reclaim(key);
                 }
                 Ok(())
@@ -1484,6 +1964,12 @@ impl Core {
         }
         claim.export = ExportState::Ended;
         attest(&mut claim.parties, Owner::Proc(sender), party, false);
+        if party == Party::Quarantined {
+            self.log_claim_quarantines(key, None);
+        }
+        let Some(claim) = self.claims.get(&key) else {
+            return Ok(());
+        };
         if !claim.is_terminal() {
             let status =
                 v2::ExportEndStatus::try_from(m.status).unwrap_or(v2::ExportEndStatus::Unspecified);
@@ -1578,6 +2064,7 @@ impl Core {
                 source: true,
                 memory: false,
                 state: Party::Pending,
+                quarantine_logged: false,
             });
         }
         for (index, leg) in claim.legs.iter().enumerate() {
@@ -1591,6 +2078,47 @@ impl Core {
     }
 
     // ------------------------------------------------------------------ data channel
+
+    /// Fails the claim or put that owns a failed or quarantined data-channel leg.
+    /// `log_failed` suppresses duplicate stderr failure lines when a quarantine warning was already emitted.
+    fn fail_channel_owner(&mut self, owner: ChanOwner, reason: &str, log_failed: bool) {
+        match owner {
+            ChanOwner::ClaimRank(key, _) => {
+                if log_failed {
+                    eprintln!(
+                        "selene: claim {}: a peer rank's data channel failed: {reason}",
+                        key.2
+                    );
+                }
+                self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+            }
+            ChanOwner::Claim(key) => {
+                if log_failed {
+                    eprintln!(
+                        "selene: claim {} on the data channel failed: {reason}",
+                        key.2
+                    );
+                }
+                self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+            }
+            ChanOwner::Source(key) => {
+                if log_failed {
+                    eprintln!(
+                        "selene: claim {}: its source's data channel failed: {reason}",
+                        key.2
+                    );
+                }
+                self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::SourceLost);
+            }
+            ChanOwner::Put(key) | ChanOwner::PutRank(key, _) => {
+                if log_failed {
+                    self.put_channel_failed(key, reason);
+                } else {
+                    self.put_fail_by_key(key, v2::Reason::Io, reason);
+                }
+            }
+        }
+    }
 
     /// What a data-channel handler reported.
     pub(super) fn channel_event(&mut self, event: channel::Event) {
@@ -1646,31 +2174,55 @@ impl Core {
                     );
                 }
             }
-            E::Failed { transfer, reason } => match self.channels.get(&transfer).copied() {
-                Some(ChanOwner::ClaimRank(key, _)) => {
-                    eprintln!(
-                        "selene: claim {}: a peer rank's data channel failed: {reason}",
-                        key.2
-                    );
-                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+            E::Failed { transfer, reason } => {
+                if let Some(owner) = self.channels.get(&transfer).copied() {
+                    self.fail_channel_owner(owner, &reason, true);
                 }
-                Some(ChanOwner::Claim(key)) => {
-                    eprintln!(
-                        "selene: claim {} on the data channel failed: {reason}",
-                        key.2
-                    );
-                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+            }
+            E::Quarantined { transfer, reason } => match self.channels.get(&transfer).copied() {
+                Some(
+                    owner @ (ChanOwner::Claim(key)
+                    | ChanOwner::ClaimRank(key, _)
+                    | ChanOwner::Source(key)),
+                ) => {
+                    if let Some(claim) = self.claims.get_mut(&key) {
+                        attest(
+                            &mut claim.parties,
+                            Owner::Leg(transfer),
+                            Party::Quarantined,
+                            false,
+                        );
+                    }
+                    if !self.log_claim_quarantines(key, Some((transfer, &reason))) {
+                        self.emit_quarantine_log(format!(
+                            "selene: warning: quarantine channel transfer {transfer}: {reason}"
+                        ));
+                    }
+                    self.fail_channel_owner(owner, &reason, false);
                 }
-                Some(ChanOwner::Source(key)) => {
-                    eprintln!(
-                        "selene: claim {}: its source's data channel failed: {reason}",
-                        key.2
-                    );
-                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::SourceLost);
+                Some(owner @ (ChanOwner::Put(key) | ChanOwner::PutRank(key, _))) => {
+                    if let Some(rec) = self.puts.get_mut(&key) {
+                        attest(
+                            &mut rec.parties,
+                            Owner::Leg(transfer),
+                            Party::Quarantined,
+                            false,
+                        );
+                    }
+                    if !self.log_put_quarantines(key, Some((transfer, &reason))) {
+                        self.emit_quarantine_log(format!(
+                            "selene: warning: quarantine channel transfer {transfer}: {reason}"
+                        ));
+                    }
+                    self.fail_channel_owner(owner, &reason, false);
                 }
-                Some(ChanOwner::Put(key)) => self.put_channel_failed(key, &reason),
-                Some(ChanOwner::PutRank(key, _)) => self.put_channel_failed(key, &reason),
-                None => {}
+                None => {
+                    // A handler sends Event::Quarantined at most once before returning and
+                    // withholding Closed, so this fallback arm runs at most once per transfer.
+                    self.emit_quarantine_log(format!(
+                        "selene: warning: quarantine channel transfer {transfer}: {reason}"
+                    ));
+                }
             },
             E::Closed { transfer } => {
                 if let Some(hub) = &self.cfg.channel {
@@ -1864,7 +2416,8 @@ impl Core {
         {
             claim.block = None;
         }
-        if requester_ok && claim.manager.is_some() {
+        let from_store = claim.manager.is_some();
+        if requester_ok && from_store {
             self.store_release_transfer(key);
         }
     }
@@ -1906,25 +2459,32 @@ impl Core {
     // ------------------------------------------------------------------ rank agents
 
     /// An agent attested that it drained one transfer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn agent_fence(&mut self, agent: ProcKey, kind: i32, id: u64, party: Party) {
+        self.agent_fence_by_id(None, agent, kind, id, party);
+    }
+
+    pub(super) fn agent_fence_by_id(
+        &mut self,
+        aid: Option<u64>,
+        agent: ProcKey,
+        kind: i32,
+        id: u64,
+        party: Party,
+    ) {
         use v2::rank_fence::Kind;
-        let key = match Kind::try_from(kind) {
-            Ok(Kind::Claim) => {
-                // The claim is named by rank 0's id; the agent's instance is its rank 0's.
-                let rank0 = self
-                    .agents
+        let rank0 = aid
+            .and_then(|aid| self.agents.get(&aid).map(|a| a.rank0))
+            .or_else(|| {
+                self.agents
                     .values()
                     .find(|a| a.proc() == agent)
-                    .map(|a| a.rank0);
-                rank0.map(|nonce| (agent.0, nonce, id))
-            }
+                    .map(|a| a.rank0)
+            });
+        let key = match Kind::try_from(kind) {
+            Ok(Kind::Claim) => rank0.map(|nonce| (agent.0, nonce, id)),
             Ok(Kind::Export) => self.exports.get(&id).copied(),
             Ok(Kind::Put) => {
-                let rank0 = self
-                    .agents
-                    .values()
-                    .find(|a| a.proc() == agent)
-                    .map(|a| a.rank0);
                 if let Some(nonce) = rank0 {
                     self.put_agent_fence((agent.0, nonce, id), agent, party);
                 }
@@ -1937,6 +2497,9 @@ impl Core {
             return;
         };
         attest(&mut claim.parties, Owner::Proc(agent), party, false);
+        if party == Party::Quarantined {
+            self.log_claim_quarantines(key, None);
+        }
         self.reclaim(key);
     }
 
@@ -2006,9 +2569,10 @@ impl Core {
                 rec.refused = true;
                 rec.pending_windows = 0;
                 let connection = rec.link.connection;
+                let transfer = rec.transfer;
                 self.store_send(crate::store::StoreCommand::Cancel {
                     connection,
-                    transfer: key.2,
+                    transfer,
                 });
             }
             self.puts_settle(key);
@@ -2018,12 +2582,18 @@ impl Core {
         }
     }
 
-    /// A session ended: its claims, as requester and as source, fail.
+    /// A session ended: fail its active claims and end its unanswered source exports.
     pub(super) fn session_claims_lost(&mut self, sid: u64, session: &Session) {
         let keys: Vec<(ClaimKey, bool)> = self
             .claims
             .iter()
-            .filter(|(_, claim)| !claim.is_terminal())
+            .filter(|(_, claim)| {
+                !claim.is_terminal()
+                    || (claim.source_sid == sid
+                        && (claim.export == ExportState::Requested
+                            || (claim.export == ExportState::Pinned
+                                && claim.source_channel().is_some())))
+            })
             .filter_map(|(key, claim)| {
                 if claim.requester_sid == sid {
                     Some((*key, true))
@@ -2036,11 +2606,10 @@ impl Core {
             .collect();
         for (key, as_requester) in keys {
             if !as_requester {
-                // A source without shared memory reaches the claim's windows only through
-                // the manager's handler, whose exit is the fence. Its session ending
-                // clears what it owed for the export itself.
+                // No windows were issued before PINNED. A channel source reaches them only
+                // through the manager's handler, whose exit fences its accesses.
                 if let Some(claim) = self.claims.get_mut(&key) {
-                    if claim.source_channel().is_some() {
+                    if claim.export == ExportState::Requested || claim.source_channel().is_some() {
                         claim.export = ExportState::Ended;
                         if let Some(proc) = claim.source_proc {
                             attest(&mut claim.parties, Owner::Proc(proc), Party::Drained, false);
@@ -2075,7 +2644,10 @@ pub(super) fn shape_for(
         first_page: spec.first_page,
         page_count: spec.page_count,
         row: spec.row,
-        length: layout.slice_bytes(rank, spec.page_count, spec.row),
+        length: spec.packed.as_ref().map_or_else(
+            || layout.slice_bytes(rank, spec.page_count, spec.row),
+            |_| spec.length,
+        ),
     }
 }
 
@@ -2124,6 +2696,8 @@ mod tests {
         core.sessions.insert(
             1,
             Session {
+                offered_codec: None,
+                codec: None,
                 sid: 1,
                 instance: INSTANCE,
                 nonce: NONCE,
@@ -2177,6 +2751,7 @@ mod tests {
         claim.row = true;
         claim.granted_at = Some(now);
         claim.windows = vec![Win {
+            packed: None,
             plan,
             region: v2::Region::Staging as i32,
             offset: 0,
@@ -2193,15 +2768,18 @@ mod tests {
                 source: false,
                 memory: true,
                 state: Party::Pending,
+                quarantine_logged: false,
             },
             Participant {
                 owner: Owner::Store,
                 source: true,
                 memory: false,
                 state: Party::Pending,
+                quarantine_logged: false,
             },
         ];
         claim.manager = Some(ManagerGet {
+            transfer: 0,
             checks: Default::default(),
             remaining: 0,
             pending: 0,
@@ -2209,6 +2787,150 @@ mod tests {
         });
         core.claims.insert(key, claim);
         key
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pid_zero_exit_reclaims_windows_and_cancels_puts() {
+        use crate::pool::{
+            core::OpenPeer,
+            mp::PutMp,
+            store_bridge::{Link, PutPhase, PutRec},
+        };
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pidfd = std::sync::Arc::new(crate::local::watch_pid(child.id()).0.unwrap());
+        let (mut core, _old_out) = core();
+        core.sessions.clear();
+        let (tx, _out) = mpsc::channel(64);
+        let sid = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: 0,
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: Some(pidfd.clone()),
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: INSTANCE.to_vec(),
+                    process_nonce: NONCE.to_vec(),
+                    scope: Some(v2::Scope {
+                        model_identity: vec![1; 32],
+                        layout_fingerprint: vec![2; 16],
+                        geometry: Some(v2::Geometry {
+                            page_tokens: 64,
+                            ranks: vec![v2::RankPlanes {
+                                plane_bytes: vec![4096],
+                                row_bytes: 4096,
+                            }],
+                            page_record_bytes: 4096,
+                            row_record_bytes: 4096,
+                        }),
+                    }),
+                    export_slots: 2,
+                    claim_slots: 2,
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+        assert!(core.sessions[&sid].shm);
+        let process = (INSTANCE, NONCE);
+        assert!(core.procs[&process].pid.is_none());
+        assert!(std::sync::Arc::ptr_eq(
+            core.procs[&process].pidfd.as_ref().unwrap(),
+            &pidfd
+        ));
+        let key = delivered(&mut core);
+        let window = &mut core.claims.get_mut(&key).unwrap().windows[0];
+        window.phase = Phase::RequesterRead;
+        window.extent = Some(
+            std::sync::Arc::new(core.staging.allocate(6 * 4096).unwrap()).into(),
+        );
+        core.get_answer(key, Ok(GetAnswer::Done));
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        let link = Link {
+            connection: 7,
+            namespace: [0; 32],
+        };
+        let put = (INSTANCE, NONCE, 2);
+        core.puts.insert(
+            put,
+            PutRec {
+                phase: PutPhase::Open,
+                link,
+                transfer: 2,
+                pending_windows: 0,
+                remaining: 0,
+                windows: [(
+                    0,
+                    crate::store::WindowHold::new(std::sync::Arc::new(
+                        core.staging.allocate(4096).unwrap(),
+                    )),
+                )]
+                .into(),
+                parties: vec![Participant {
+                    owner: Owner::Proc(process),
+                    source: true,
+                    memory: true,
+                    state: Party::Quarantined,
+                    quarantine_logged: false,
+                }],
+                refused: false,
+                key: crate::Key::default(),
+                chain_pages: 1,
+                row: true,
+                packed: false,
+                accepted: None,
+                legs: Vec::new(),
+                deferred_commit: None,
+                mp: PutMp {
+                    layout: rank_layout(1),
+                    peers: Vec::new(),
+                    windows: Default::default(),
+                    passes: 0,
+                    whole: Vec::new(),
+                    row: None,
+                },
+            },
+        );
+        let (commands, mut received) = mpsc::channel(64);
+        core.store = Some(crate::pool::store_bridge::StoreHandle {
+            commands,
+            next_connection: 7,
+            next_transfer: 0,
+        });
+        core.tick();
+        assert!(!core.procs[&process].exited);
+        assert_eq!(core.staging.used(), 9 * 4096);
+        assert!(core.puts.contains_key(&put));
+        assert!(received.try_recv().is_err());
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !core.procs[&process].exited {
+            core.tick();
+            assert!(Instant::now() < deadline, "the child exit was not observed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(core.staging.used(), 0);
+        assert!(!core.puts.contains_key(&put));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::Cancel {
+                connection: 7,
+                transfer: 2
+            })
+        ));
+        core.session_lost(sid);
+        core.tick();
+        assert!(!core.procs.contains_key(&process));
+        assert!(child.wait().unwrap().success());
     }
 
     fn copy_ok() -> v2::CopyResult {
@@ -2324,6 +3046,7 @@ mod tests {
             source: claim.legs[0].source,
             memory: true,
             state: Party::Pending,
+            quarantine_logged: false,
         });
         core.channels.insert(transfer, ChanOwner::Claim(key));
         core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
@@ -2402,6 +3125,7 @@ mod tests {
             source: claim.legs[0].source,
             memory: true,
             state: Party::Pending,
+            quarantine_logged: false,
         });
         core.channels.insert(transfer, ChanOwner::Source(key));
         core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
@@ -2493,12 +3217,14 @@ mod tests {
             source: false,
             memory: true,
             state: Party::Pending,
+            quarantine_logged: false,
         });
         claim.parties.push(Participant {
             owner: Owner::Leg(99),
             source: false,
             memory: true,
             state: Party::Pending,
+            quarantine_logged: false,
         });
         key
     }
@@ -2676,5 +3402,1008 @@ mod tests {
         let key = ending_source(&mut core, true);
         core.export_end(1, complete_export()).unwrap();
         assert_eq!(core.claims[&key].reason, v2::ClaimReason::CopyError);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn window_released_from_channel_requester_does_not_drop_extent() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let extent = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.legs = vec![Leg {
+                rank: 0,
+                source: false,
+                ch: Channel {
+                    transfer: 77,
+                    token: [0; flare_selene::shared::frame::TOKEN_BYTES],
+                },
+            }];
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.windows[0].readers = 1;
+            claim.windows[0].extent = Some(extent.into());
+        }
+        core.channels.insert(77, ChanOwner::Claim(key));
+
+        core.window_released(
+            1,
+            v2::WindowReleased {
+                claim_id: key.2,
+                index: 0,
+            },
+        )
+        .unwrap();
+
+        let window = &core.claims[&key].windows[0];
+        assert_eq!(window.phase, Phase::RequesterRead);
+        assert_eq!(window.readers, 1);
+        assert!(window.extent.is_some());
+        assert_eq!(core.staging.used(), 4096);
+
+        core.channel_event(channel::Event::Sent {
+            transfer: 77,
+            index: 0,
+        });
+        let window = &core.claims[&key].windows[0];
+        assert_eq!(window.phase, Phase::Free);
+        assert!(window.extent.is_none());
+        assert_eq!(core.staging.used(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn final_store_window_release_notifies_store() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let (commands, mut received) = mpsc::channel(16);
+        let window_released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        core.store = Some(crate::pool::store_bridge::StoreHandle {
+            commands: commands.clone(),
+            next_connection: 1,
+            next_transfer: 0,
+        });
+        let store_hold = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        let make_hold = || {
+            crate::store::WindowHold::with_release(
+                std::sync::Arc::clone(&store_hold),
+                crate::store::WindowReleaseSignal::for_test(
+                    std::sync::Arc::clone(&window_released),
+                    commands.clone(),
+                ),
+            )
+        };
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            let mut second_plan = claim.windows[0].plan;
+            second_plan.index = 1;
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.windows[0].readers = 1;
+            claim.windows[0].extent = Some(make_hold());
+            claim.windows.push(Win {
+                packed: None,
+                plan: second_plan,
+                region: v2::Region::Arena as i32,
+                offset: 0,
+                phase: Phase::RequesterRead,
+                extent: Some(make_hold()),
+                readers: 1,
+                writers: 0,
+                stated: Vec::new(),
+                arrived: false,
+            });
+            claim.manager.as_mut().unwrap().pending = 2;
+        }
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 3);
+
+        // Dropping the first window signals the store while the second window still references
+        // the extent; clearing the coalesced flag mirrors a store pump between releases.
+        core.reader_done(key, 0, 0);
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 2);
+        assert!(window_released.swap(false, std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::WindowReleased)
+        ));
+
+        // Dropping the final window decrements strong_count to 1 and signals the store again.
+        core.reader_done(key, 1, 0);
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 1);
+        assert!(window_released.swap(false, std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::WindowReleased)
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_get_answer_ready_on_terminal_claim_notifies_store() {
+        let (mut core, _out) = core();
+        let key = delivered(&mut core);
+        let (commands, mut received) = mpsc::channel(1);
+        let window_released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        core.store = Some(crate::pool::store_bridge::StoreHandle {
+            commands: commands.clone(),
+            next_connection: 1,
+            next_transfer: 0,
+        });
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        assert!(core.claims[&key].is_terminal());
+
+        let store_hold = std::sync::Arc::new(core.staging.allocate(4096).unwrap());
+        let make_grant = |index| crate::store::WindowGrant {
+            hold: crate::store::WindowHold::with_release(
+                std::sync::Arc::clone(&store_hold),
+                crate::store::WindowReleaseSignal::for_test(
+                    std::sync::Arc::clone(&window_released),
+                    commands.clone(),
+                ),
+            ),
+            transfer: 1,
+            index,
+            record: 0,
+            packed: None,
+            record_offset: 0,
+            length: 4096,
+            region: v2::Region::Arena as i32,
+            offset: 0,
+            page_first: 0,
+            page_count: 1,
+            row: false,
+        };
+        let grant = make_grant(0);
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 2);
+        core.get_answer(key, Ok(GetAnswer::Ready(grant)));
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 1);
+        assert!(window_released.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::WindowReleased)
+        ));
+
+        // Even when the bounded command channel is full, the coalesced flag records the release
+        // when a late `GetAnswer::Ready` drops on a terminal claim.
+        window_released.store(false, std::sync::atomic::Ordering::SeqCst);
+        commands.try_send(crate::store::StoreCommand::Tick).unwrap();
+        core.get_answer(key, Ok(GetAnswer::Ready(make_grant(1))));
+        assert_eq!(std::sync::Arc::strong_count(&store_hold), 1);
+        assert!(
+            window_released.load(std::sync::atomic::Ordering::SeqCst),
+            "coalesced flag must be set even when command queue is full"
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Ok(crate::store::StoreCommand::Tick)
+        ));
+    }
+
+    fn register_live_proc(core: &mut Core, proc_key: ProcKey, pid: Option<u32>) {
+        core.procs.insert(
+            proc_key,
+            super::super::core::Proc {
+                pid,
+                pidfd: None,
+                exited: false,
+                claim_hw: 0,
+                put_hw: 0,
+                idle_since: None,
+                link: None,
+            },
+        );
+    }
+
+    fn make_test_put(core: &Core, party: Participant) -> super::super::store_bridge::PutRec {
+        use super::super::{
+            mp::PutMp,
+            store_bridge::{Link, PutPhase, PutRec},
+        };
+        PutRec {
+            phase: PutPhase::Open,
+            link: Link {
+                connection: 1,
+                namespace: [0; 32],
+            },
+            transfer: 1,
+            pending_windows: 0,
+            remaining: 0,
+            windows: [(
+                0,
+                crate::store::WindowHold::new(std::sync::Arc::new(
+                    core.staging.allocate(4096).unwrap(),
+                )),
+            )]
+            .into(),
+            parties: vec![party],
+            refused: false,
+            key: crate::Key::default(),
+            chain_pages: 1,
+            row: false,
+            packed: false,
+            accepted: None,
+            legs: Vec::new(),
+            deferred_commit: None,
+            mp: PutMp {
+                layout: rank_layout(1),
+                peers: Vec::new(),
+                windows: std::collections::BTreeMap::new(),
+                passes: 0,
+                whole: Vec::new(),
+                row: None,
+            },
+        }
+    }
+
+    fn open_test_session(
+        core: &mut Core,
+        instance: InstanceId,
+        nonce: Nonce,
+        model_byte: u8,
+    ) -> u64 {
+        let (tx, _rx) = mpsc::channel(64);
+        core.open(
+            super::super::core::OpenPeer {
+                unix: true,
+                pid: std::process::id(),
+                uid: core.euid,
+                gid: core.egid,
+                pidfd: None,
+            },
+            v2::OpenSession {
+                manager_incarnation: core.incarnation,
+                instance_id: instance.to_vec(),
+                process_nonce: nonce.to_vec(),
+                scope: Some(v2::Scope {
+                    model_identity: vec![model_byte; 32],
+                    layout_fingerprint: vec![2; 16],
+                    geometry: Some(v2::Geometry {
+                        page_tokens: 64,
+                        ranks: vec![v2::RankPlanes {
+                            plane_bytes: vec![4096],
+                            row_bytes: 4096,
+                        }],
+                        page_record_bytes: 4096,
+                        row_record_bytes: 4096,
+                    }),
+                }),
+                export_slots: 2,
+                claim_slots: 2,
+                ..Default::default()
+            },
+            tx,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_claim_and_put_quarantine_attestations_log_once() {
+        // 1. Requester FenceAck{ClaimId, QUARANTINED} logs once even on duplicates and ticks.
+        let (mut core, _out) = self::core();
+        let pid = std::process::id();
+        register_live_proc(&mut core, (INSTANCE, NONCE), Some(pid));
+        let key = delivered(&mut core);
+        core.claims.get_mut(&key).unwrap().windows[0].phase = Phase::RequesterRead;
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        assert!(core.quarantine_logs.is_empty());
+        let fence = v2::FenceAck {
+            subject: Some(v2::fence_ack::Subject::ClaimId(1)),
+            outcome: v2::FenceOutcome::Quarantined as i32,
+        };
+        core.fence_ack(1, fence).unwrap();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (requester,")
+                && core.quarantine_logs[0].contains(&format!("pid {pid}"))
+                && core.quarantine_logs[0].contains("24576 bytes): party attested QUARANTINED"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.fence_ack(1, fence).unwrap();
+        core.fence_ack(
+            1,
+            v2::FenceAck {
+                subject: Some(v2::fence_ack::Subject::ClaimId(1)),
+                outcome: v2::FenceOutcome::Drained as i32,
+            },
+        )
+        .unwrap();
+        core.reclaim(key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 2. Put FenceAck{PutId, QUARANTINED} routed through fence_ack logs once.
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let put_key = (INSTANCE, NONCE, 10);
+        let rec = make_test_put(
+            &core,
+            Participant {
+                owner: Owner::Proc((INSTANCE, NONCE)),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(put_key, rec);
+        let put_fence = v2::FenceAck {
+            subject: Some(v2::fence_ack::Subject::PutId(10)),
+            outcome: v2::FenceOutcome::Quarantined as i32,
+        };
+        core.fence_ack(1, put_fence).unwrap();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine put 10 (")
+                && core.quarantine_logs[0]
+                    .contains("1 windows, 4096 bytes): party attested QUARANTINED"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.fence_ack(1, put_fence).unwrap();
+        core.puts_settle(put_key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 3. Source ExportEnd{QUARANTINED} logs once immediately even before the claim is terminal.
+        let (mut core, _out) = self::core();
+        let source_proc = ([2; 16], [9; 16]);
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        register_live_proc(&mut core, source_proc, None);
+        let (src_tx, _src_rx) = mpsc::channel(16);
+        core.sessions.insert(
+            2,
+            Session {
+                offered_codec: None,
+                codec: None,
+                sid: 2,
+                instance: source_proc.0,
+                nonce: source_proc.1,
+                scope: [3; 32],
+                tx: src_tx,
+                shm: true,
+                pid: 2,
+                export_slots: 2,
+                claim_slots: 2,
+                need_resync: false,
+                syncing: false,
+                lookups: HashSet::new(),
+                goodbye: None,
+                overflowed: false,
+                ranks: None,
+            },
+        );
+        let key = delivered(&mut core);
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.source_proc = Some(source_proc);
+            claim.source_sid = 2;
+            claim.export_id = 77;
+            claim.export = ExportState::Pinned;
+            claim.parties.push(Participant {
+                owner: Owner::Proc(source_proc),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            });
+            claim.windows[0].phase = Phase::RequesterRead;
+        }
+        core.exports.insert(77, key);
+        core.export_end(
+            2,
+            v2::ExportEnd {
+                export_id: 77,
+                status: v2::ExportEndStatus::ExportComplete as i32,
+                fence: v2::FenceOutcome::Quarantined as i32,
+            },
+        )
+        .unwrap();
+        assert!(!core.claims[&key].is_terminal());
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (source,")
+                && core.quarantine_logs[0].contains("party attested QUARANTINED"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        core.reclaim(key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 4. RankFence{Claim, Export, Put} through Core::rank_message each log once.
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let key = ranked(&mut core, Phase::RequesterRead);
+        let (agent_tx, _agent_rx) = mpsc::channel(16);
+        core.agents.insert(
+            1,
+            super::super::ranks::Agent {
+                aid: 1,
+                instance: AGENT_1.0,
+                rank0: NONCE,
+                rank: 1,
+                nonce: AGENT_1.1,
+                mode: v2::RankMode::RankShared,
+                drain_only: false,
+                tx: agent_tx,
+                goodbye: None,
+            },
+        );
+        let send_rank_fence = |core: &mut Core, aid: u64, kind: v2::rank_fence::Kind, id: u64| {
+            core.rank_message(
+                aid,
+                v2::RankClientMessage {
+                    m: Some(v2::rank_client_message::M::Fence(v2::RankFence {
+                        kind: kind as i32,
+                        id,
+                        outcome: v2::FenceOutcome::Quarantined as i32,
+                    })),
+                },
+            );
+        };
+        send_rank_fence(&mut core, 1, v2::rank_fence::Kind::Claim, 1);
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (requester,")
+                && core.quarantine_logs[0].contains("24576 bytes): party attested QUARANTINED"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        send_rank_fence(&mut core, 1, v2::rank_fence::Kind::Claim, 1);
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        core.reclaim(key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // RankFence{Export, QUARANTINED}
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let src_agent: ProcKey = ([4; 16], [11; 16]);
+        register_live_proc(&mut core, src_agent, None);
+        let key = delivered(&mut core);
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.export_id = 88;
+            claim.windows[0].phase = Phase::SourceWrite;
+            claim.parties.push(Participant {
+                owner: Owner::Proc(src_agent),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            });
+        }
+        core.exports.insert(88, key);
+        let (src_agent_tx, _src_agent_rx) = mpsc::channel(16);
+        core.agents.insert(
+            2,
+            super::super::ranks::Agent {
+                aid: 2,
+                instance: src_agent.0,
+                rank0: [12; 16],
+                rank: 1,
+                nonce: src_agent.1,
+                mode: v2::RankMode::RankShared,
+                drain_only: false,
+                tx: src_agent_tx,
+                goodbye: None,
+            },
+        );
+        send_rank_fence(&mut core, 2, v2::rank_fence::Kind::Export, 88);
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (source,")
+                && core.quarantine_logs[0].contains("24576 bytes): party attested QUARANTINED"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        send_rank_fence(&mut core, 2, v2::rank_fence::Kind::Export, 88);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // RankFence{Put, QUARANTINED} through Core::rank_message
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, AGENT_1, None);
+        let put_key = (AGENT_1.0, NONCE, 11);
+        let rec = make_test_put(
+            &core,
+            Participant {
+                owner: Owner::Proc(AGENT_1),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(put_key, rec);
+        let (put_agent_tx, _put_agent_rx) = mpsc::channel(16);
+        core.agents.insert(
+            3,
+            super::super::ranks::Agent {
+                aid: 3,
+                instance: AGENT_1.0,
+                rank0: NONCE,
+                rank: 1,
+                nonce: AGENT_1.1,
+                mode: v2::RankMode::RankShared,
+                drain_only: false,
+                tx: put_agent_tx,
+                goodbye: None,
+            },
+        );
+        send_rank_fence(&mut core, 3, v2::rank_fence::Kind::Put, 11);
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine put 11 (")
+                && core.quarantine_logs[0]
+                    .contains("1 windows, 4096 bytes): party attested QUARANTINED"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        send_rank_fence(&mut core, 3, v2::rank_fence::Kind::Put, 11);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 5. Explicit QUARANTINED attestation still logs once even if proc is marked exited.
+        let (mut core, _out) = self::core();
+        core.procs.insert(
+            (INSTANCE, NONCE),
+            super::super::core::Proc {
+                pid: None,
+                pidfd: None,
+                exited: true,
+                claim_hw: 0,
+                put_hw: 0,
+                idle_since: None,
+                link: None,
+            },
+        );
+        let key = delivered(&mut core);
+        core.claims.get_mut(&key).unwrap().windows[0].phase = Phase::RequesterRead;
+        core.fence_ack(
+            1,
+            v2::FenceAck {
+                subject: Some(v2::fence_ack::Subject::ClaimId(1)),
+                outcome: v2::FenceOutcome::Quarantined as i32,
+            },
+        )
+        .unwrap();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(core.quarantine_logs[0].contains("party attested QUARANTINED"));
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+    }
+
+    #[test]
+    fn inferred_claim_disconnect_quarantine_and_guards() {
+        // 1. Requester disconnecting while alive with RequesterRead windows logs once on tick.
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let key = delivered(&mut core);
+        core.claims.get_mut(&key).unwrap().windows[0].phase = Phase::RequesterRead;
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        core.tick();
+        assert!(
+            core.quarantine_logs.is_empty(),
+            "connected session waiting to fence is not yet quarantined"
+        );
+        core.session_lost(1);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (requester,")
+                && core.quarantine_logs[0]
+                    .contains("24576 bytes): process disconnected without fencing"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.reclaim(key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 2. Source disconnecting while alive with SourceWrite windows logs once on tick.
+        let (mut core, _out) = self::core();
+        let source_proc = ([2; 16], [9; 16]);
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        register_live_proc(&mut core, source_proc, None);
+        let (src_tx, _src_rx) = mpsc::channel(16);
+        core.sessions.insert(
+            2,
+            Session {
+                offered_codec: None,
+                codec: None,
+                sid: 2,
+                instance: source_proc.0,
+                nonce: source_proc.1,
+                scope: [3; 32],
+                tx: src_tx,
+                shm: true,
+                pid: 2,
+                export_slots: 2,
+                claim_slots: 2,
+                need_resync: false,
+                syncing: false,
+                lookups: HashSet::new(),
+                goodbye: None,
+                overflowed: false,
+                ranks: None,
+            },
+        );
+        let key = delivered(&mut core);
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.source_proc = Some(source_proc);
+            claim.source_sid = 2;
+            claim.export = ExportState::Pinned;
+            claim.windows[0].phase = Phase::SourceWrite;
+            claim.parties.push(Participant {
+                owner: Owner::Proc(source_proc),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            });
+        }
+        core.session_lost(2);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (source,")
+                && core.quarantine_logs[0]
+                    .contains("24576 bytes): process disconnected without fencing"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 3a. Real pidfd crash ordering: socket EOF arrives before poll_exits runs in tick.
+        //     An explicit source ExportEnd{QUARANTINED} before tick logs ONLY the source, not
+        //     the crashed requester, and poll_exits observes the child exit before inferred scan.
+        let (mut core, _out) = self::core();
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pidfd = std::sync::Arc::new(crate::local::watch_pid(child.id()).0.unwrap());
+        let source_proc = ([2; 16], [9; 16]);
+        register_live_proc(&mut core, source_proc, None);
+        core.procs.insert(
+            (INSTANCE, NONCE),
+            super::super::core::Proc {
+                pid: None,
+                pidfd: Some(pidfd),
+                exited: false,
+                claim_hw: 0,
+                put_hw: 0,
+                idle_since: None,
+                link: None,
+            },
+        );
+        let (src_tx, _src_rx) = mpsc::channel(16);
+        core.sessions.insert(
+            2,
+            Session {
+                offered_codec: None,
+                codec: None,
+                sid: 2,
+                instance: source_proc.0,
+                nonce: source_proc.1,
+                scope: [3; 32],
+                tx: src_tx,
+                shm: true,
+                pid: 2,
+                export_slots: 2,
+                claim_slots: 2,
+                need_resync: false,
+                syncing: false,
+                lookups: HashSet::new(),
+                goodbye: None,
+                overflowed: false,
+                ranks: None,
+            },
+        );
+        let key = delivered(&mut core);
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.source_proc = Some(source_proc);
+            claim.source_sid = 2;
+            claim.export_id = 55;
+            claim.export = ExportState::Pinned;
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.parties.push(Participant {
+                owner: Owner::Proc(source_proc),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            });
+        }
+        core.exports.insert(55, key);
+        // Child exits on the OS, but Core has not polled pidfd yet (`exited` is still false).
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        core.session_lost(1);
+        assert!(core.quarantine_logs.is_empty());
+        // Source attests QUARANTINED before tick: must log ONLY the source, NOT the requester.
+        core.export_end(
+            2,
+            v2::ExportEnd {
+                export_id: 55,
+                status: v2::ExportEndStatus::ExportComplete as i32,
+                fence: v2::FenceOutcome::Quarantined as i32,
+            },
+        )
+        .unwrap();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("quarantine claim 1 (source,"),
+            "immediate attestation must not log inferred disconnect for another party: {}",
+            core.quarantine_logs[0]
+        );
+        // Tick runs poll_exits() first, observes child exit, and frees windows without logging requester.
+        core.tick();
+        assert!(core.procs[&(INSTANCE, NONCE)].exited);
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 3b. Transient case: if a tick lands before exit is observed, one warning is logged
+        //     and a later exit clears the windows without emitting a second line.
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let key = delivered(&mut core);
+        core.claims.get_mut(&key).unwrap().windows[0].phase = Phase::RequesterRead;
+        core.session_lost(1);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        core.procs.get_mut(&(INSTANCE, NONCE)).unwrap().exited = true;
+        core.proc_exited((INSTANCE, NONCE));
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 4. Disconnecting when all windows are already Free emits zero quarantine logs.
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let key = delivered(&mut core);
+        core.claims.get_mut(&key).unwrap().windows[0].phase = Phase::Free;
+        core.finish(key, v2::ClaimState::Copied, v2::ClaimReason::ReasonNone);
+        core.session_lost(1);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+
+        // 5. A drain-only rank agent closing without fencing logs once on tick.
+        let (mut core, _out) = self::core();
+        register_live_proc(&mut core, (INSTANCE, NONCE), None);
+        let key = ranked(&mut core, Phase::RequesterRead);
+        let (agent_tx, _agent_rx) = mpsc::channel(16);
+        core.agents.insert(
+            1,
+            super::super::ranks::Agent {
+                aid: 1,
+                instance: AGENT_1.0,
+                rank0: NONCE,
+                rank: 1,
+                nonce: AGENT_1.1,
+                mode: v2::RankMode::RankShared,
+                drain_only: true,
+                tx: agent_tx,
+                goodbye: None,
+            },
+        );
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+        core.handle(super::super::core::Event::RankClosed { aid: 1 });
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0].contains("process disconnected without fencing"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 6. Same-process reconnect (both compatible and incompatible scope) via Core::open
+        //    emits zero logs; different-nonce takeover logs once for the old live process.
+        for second_model_byte in [1u8, 2u8] {
+            let (mut core, _out) = self::core();
+            core.sessions.clear();
+            let sid1 = open_test_session(&mut core, INSTANCE, NONCE, 1);
+            let key = delivered(&mut core);
+            {
+                let claim = core.claims.get_mut(&key).unwrap();
+                claim.requester_sid = sid1;
+                claim.windows[0].phase = Phase::RequesterRead;
+            }
+            let _sid2 = open_test_session(&mut core, INSTANCE, NONCE, second_model_byte);
+            assert!(
+                core.claims[&key].is_terminal(),
+                "superseding old session must make the claim terminal so tick exercises the connected guard"
+            );
+            assert_eq!(core.claims[&key].windows[0].phase, Phase::RequesterRead);
+            core.tick();
+            assert!(
+                core.quarantine_logs.is_empty(),
+                "same-process reconnect (model_byte={second_model_byte}) must not log quarantine"
+            );
+        }
+
+        let (mut core, _out) = self::core();
+        core.sessions.clear();
+        let sid1 = open_test_session(&mut core, INSTANCE, NONCE, 1);
+        let key = delivered(&mut core);
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.requester_sid = sid1;
+            claim.windows[0].phase = Phase::RequesterRead;
+        }
+        let _sid2 = open_test_session(&mut core, INSTANCE, [99; 16], 1);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(core.quarantine_logs[0].contains("process disconnected without fencing"));
+    }
+
+    #[test]
+    fn channel_leg_quarantine_all_owners_and_normal_teardown_guard() {
+        // 1. Normal async TCP/TLS handler teardown before Event::Closed emits zero logs.
+        let (mut core, _out) = self::core();
+        let key = delivered(&mut core);
+        let transfer = 42;
+        {
+            let claim = core.claims.get_mut(&key).unwrap();
+            claim.windows[0].phase = Phase::RequesterRead;
+            claim.parties.clear();
+            claim.parties.push(Participant {
+                owner: Owner::Leg(transfer),
+                source: false,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            });
+        }
+        core.channels.insert(transfer, ChanOwner::Claim(key));
+        core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
+        core.reclaim(key);
+        core.tick();
+        assert!(
+            core.quarantine_logs.is_empty(),
+            "normal async handler teardown must not emit false-positive quarantine logs"
+        );
+        core.channel_event(channel::Event::Closed { transfer });
+        assert_eq!(core.claims[&key].windows[0].phase, Phase::Free);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+        assert!(!core.claims.contains_key(&key));
+
+        // 2. Event::Quarantined on Claim, ClaimRank, and Source each log once with exact reason.
+        for (idx, (source, owner_kind)) in
+            [(false, "claim"), (false, "claim_rank"), (true, "source")]
+                .into_iter()
+                .enumerate()
+        {
+            let (mut core, _out) = self::core();
+            let key = delivered(&mut core);
+            let tid = 100 + idx as u64;
+            {
+                let claim = core.claims.get_mut(&key).unwrap();
+                if source {
+                    claim.source_proc = Some(([0xaa; 16], [0xbb; 16]));
+                }
+                claim.windows[0].phase = if source {
+                    Phase::SourceWrite
+                } else {
+                    Phase::RequesterRead
+                };
+                claim.parties.clear();
+                claim.parties.push(Participant {
+                    owner: Owner::Leg(tid),
+                    source,
+                    memory: true,
+                    state: Party::Pending,
+                    quarantine_logged: false,
+                });
+            }
+            let owner = match owner_kind {
+                "claim" => ChanOwner::Claim(key),
+                "claim_rank" => ChanOwner::ClaimRank(key, 0),
+                _ => ChanOwner::Source(key),
+            };
+            core.channels.insert(tid, owner);
+            core.channel_event(channel::Event::Quarantined {
+                transfer: tid,
+                reason: "RDMA teardown failed; transfer quarantined".into(),
+            });
+            assert_eq!(core.quarantine_logs.len(), 1);
+            let expected_side = if source { "source" } else { "requester" };
+            let expected_inst = if source {
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            } else {
+                "01010101010101010101010101010101"
+            };
+            assert!(
+                core.quarantine_logs[0].contains(&format!(
+                    "quarantine claim 1 ({expected_side}, channel transfer {tid} (instance {expected_inst}), 24576 bytes): RDMA teardown failed; transfer quarantined"
+                )),
+                "unexpected log for {owner_kind}: {}",
+                core.quarantine_logs[0]
+            );
+            assert_eq!(
+                party_state(&core.claims[&key].parties, Owner::Leg(tid)),
+                Party::Quarantined
+            );
+            let expected_reason = if source {
+                v2::ClaimReason::SourceLost
+            } else {
+                v2::ClaimReason::CopyError
+            };
+            assert_eq!(core.claims[&key].state, v2::ClaimState::Failed);
+            assert_eq!(core.claims[&key].reason, expected_reason);
+            core.reclaim(key);
+            core.tick();
+            assert_eq!(core.quarantine_logs.len(), 1);
+        }
+
+        // 3. Event::Quarantined on Put and PutRank each log once and retain the put.
+        for (idx, is_rank) in [false, true].into_iter().enumerate() {
+            let (mut core, _out) = self::core();
+            let put_key = ([12; 16], [13; 16], 20 + idx as u64);
+            let tid = 200 + idx as u64;
+            let rec = make_test_put(
+                &core,
+                Participant {
+                    owner: Owner::Leg(tid),
+                    source: true,
+                    memory: true,
+                    state: Party::Pending,
+                    quarantine_logged: false,
+                },
+            );
+            core.puts.insert(put_key, rec);
+            let owner = if is_rank {
+                ChanOwner::PutRank(put_key, 0)
+            } else {
+                ChanOwner::Put(put_key)
+            };
+            core.channels.insert(tid, owner);
+            core.puts_settle(put_key);
+            core.tick();
+            assert!(core.quarantine_logs.is_empty());
+
+            core.channel_event(channel::Event::Quarantined {
+                transfer: tid,
+                reason: "RDMA teardown failed; transfer quarantined".into(),
+            });
+            assert_eq!(core.quarantine_logs.len(), 1);
+            assert!(
+                core.quarantine_logs[0].contains(&format!(
+                    "quarantine put {} (channel transfer {tid}",
+                    put_key.2
+                )) && core.quarantine_logs[0]
+                    .contains("RDMA teardown failed; transfer quarantined"),
+                "unexpected log: {}",
+                core.quarantine_logs[0]
+            );
+            assert!(core.puts.contains_key(&put_key));
+            assert_eq!(
+                core.puts[&put_key].phase,
+                super::super::store_bridge::PutPhase::Finished
+            );
+            assert!(core.puts[&put_key].refused);
+            core.puts_settle(put_key);
+            core.tick();
+            assert_eq!(core.quarantine_logs.len(), 1);
+        }
+
+        // 4. Event::Quarantined for an unknown transfer still logs the fallback warning.
+        let (mut core, _out) = self::core();
+        core.channel_event(channel::Event::Quarantined {
+            transfer: 999,
+            reason: "RDMA teardown failed; transfer quarantined".into(),
+        });
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert_eq!(
+            core.quarantine_logs[0],
+            "selene: warning: quarantine channel transfer 999: RDMA teardown failed; transfer quarantined"
+        );
     }
 }

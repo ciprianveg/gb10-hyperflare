@@ -15,6 +15,10 @@ fn history(blocks: u32) -> PrefixHistory {
     history
 }
 
+fn tail(publication: &PublishedCheckpoint) -> &[PageId] {
+    &publication.chain_pages[publication.chain_pages.len() - publication.tail_pages..]
+}
+
 /// Publishes a checkpoint ending at `end` tokens with the given tail pages.
 fn publish(
     s: &mut RequestScheduler,
@@ -44,6 +48,41 @@ fn publish(
         )
         .unwrap()
         .id()
+}
+
+#[test]
+fn publication_keeps_the_nearest_256_offered_ancestors() {
+    let mut scheduler = scheduler(1, 8, 260);
+    scheduler.enable_publications();
+    let history = history(5);
+    let mut parent = None;
+    for end in 1..=260 {
+        let tail: Vec<_> = ((end - 1) as u32 / 64..end as u32 / 64).collect();
+        let id = publish(&mut scheduler, &history, parent, end, &tail, 0);
+        scheduler.record_publication(id);
+        parent = Some(id);
+    }
+    let publication = scheduler.publication(parent.unwrap()).unwrap();
+    let nearest: Vec<_> = (4..260).rev().map(|n| history.key_at(n).unwrap()).collect();
+    assert_eq!(publication.ancestors, nearest);
+    assert_eq!(publication.parent(), nearest.first().copied());
+}
+
+#[test]
+fn offered_ancestors_skip_keys_at_or_above_the_child() {
+    let mut scheduler = scheduler(1, 8, 4);
+    scheduler.enable_publications();
+    let history = history(1);
+    let root = publish(&mut scheduler, &history, None, 10, &[], 0);
+    let middle = publish(&mut scheduler, &history, Some(root), 20, &[], 0);
+    let tip = publish(&mut scheduler, &history, Some(middle), 30, &[], 0);
+    for id in [root, middle, tip] {
+        scheduler.record_publication(id);
+    }
+    assert_eq!(
+        scheduler.offered_ancestors(Some(tip), 20).unwrap(),
+        [history.key_at(10).unwrap()]
+    );
 }
 
 #[test]
@@ -88,14 +127,14 @@ fn compaction_and_leaf_eviction_are_reported_with_the_heir() {
         pages: 0,
         snapshots: 1,
     });
-    let heir = s.publication(c).unwrap();
-    assert_eq!(heir.chain_pages, [PageId(0), PageId(1), PageId(2)]);
-    assert_eq!(heir.parent, Some(keys[0]));
+    let heir = s.publication(b).unwrap();
+    assert_eq!(heir.chain_pages, [PageId(0), PageId(1)]);
+    assert_eq!(heir.parent(), None);
     assert_eq!(heir.tail_pages, 2);
     assert_eq!(
         s.take_evictions(),
         [EvictedCheckpoint {
-            key: keys[1],
+            key: keys[0],
             heir: Some(heir),
         }]
     );
@@ -108,7 +147,7 @@ fn compaction_and_leaf_eviction_are_reported_with_the_heir() {
     }
     let notices = s.take_evictions();
     assert_eq!(notices.len(), 2);
-    assert_eq!(notices[0].key, keys[0]);
+    assert_eq!(notices[0].key, keys[1]);
     assert_eq!(notices[0].heir.as_ref().unwrap().key, keys[2]);
     assert_eq!(notices[1].key, keys[2]);
     assert_eq!(notices[1].heir, None);
@@ -127,16 +166,16 @@ fn deferred_heirs_are_not_announced_and_offered_descendants_skip_them() {
     s.record_publication(a);
     s.record_publication(d);
     let offered = s.take_publications();
-    assert_eq!(offered[1].parent, Some(h.key_at(64).unwrap()));
-    assert_eq!(offered[1].tail(), &[PageId(1), PageId(2), PageId(3)]);
+    assert_eq!(offered[1].parent(), Some(h.key_at(64).unwrap()));
+    assert_eq!(tail(&offered[1]), &[PageId(1), PageId(2), PageId(3)]);
     s.evict(EvictionTarget {
         pages: 1,
         snapshots: 1,
     });
     assert!(s.cache.checkpoint(a).is_err());
     let heir = s.publication(d).unwrap();
-    assert_eq!(heir.parent, None);
-    assert_eq!(heir.tail(), &[PageId(0), PageId(1), PageId(2), PageId(3)]);
+    assert_eq!(heir.parent(), None);
+    assert_eq!(tail(&heir), &[PageId(0), PageId(1), PageId(2), PageId(3)]);
     assert_eq!(
         s.take_evictions(),
         [EvictedCheckpoint {
@@ -172,15 +211,15 @@ fn a_deferred_branch_point_is_offered_as_the_heir() {
     assert!(
         offered[1..]
             .iter()
-            .all(|node| node.parent == Some(offered[0].key))
+            .all(|node| node.parent() == Some(offered[0].key))
     );
     s.evict(EvictionTarget {
         pages: 0,
         snapshots: 1,
     });
     let heir = s.publication(b).unwrap();
-    assert_eq!(heir.parent, None);
-    assert_eq!(heir.tail(), &[PageId(0), PageId(1)]);
+    assert_eq!(heir.parent(), None);
+    assert_eq!(tail(&heir), &[PageId(0), PageId(1)]);
     let refreshed = s.take_publications();
     assert_eq!(refreshed[0], heir);
     assert_eq!(
@@ -198,7 +237,7 @@ fn a_deferred_branch_point_is_offered_as_the_heir() {
         }]
     );
     for child in &refreshed[1..] {
-        assert_eq!(child.parent, Some(heir.key));
+        assert_eq!(child.parent(), Some(heir.key));
         assert_eq!(child.tail_pages, 1);
     }
 }
@@ -487,4 +526,80 @@ fn a_key_republished_under_a_new_checkpoint_id_can_be_pinned() {
     s.pin_checkpoint(current).unwrap();
     assert!(s.export_chain(current, 0, true).is_some());
     s.unpin_checkpoint(current).unwrap();
+}
+
+#[test]
+fn export_headroom_protects_anchor_guard_rows_and_their_alias_pages() {
+    let mut s = scheduler(2, 16, 3);
+    s.share_snapshot_pages(&[8..12, 10..14, 0..0]).unwrap();
+    let h = history(1);
+    let checkpoint = publish(&mut s, &h, None, 64, &[0], 0);
+    let mut request = spec(64, 1);
+    request.prompt.fill(999);
+    let handle = s.admit(request).unwrap();
+    assert!(s.export_fits(checkpoint, Some(next(8))));
+    let guard = s.reserve_snapshot(0).unwrap();
+    s.request_mut(handle).unwrap().anchor_guard = Some(guard);
+    assert!(!s.export_fits(checkpoint, Some(next(8))));
+    assert!(s.export_fits(checkpoint, Some(next(7))));
+    assert_eq!(s.request(handle).unwrap().anchor_guard, Some(guard));
+    assert!(!s.free_snapshots.contains(&guard));
+}
+
+#[test]
+fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publications() {
+    // (a) Unready child C absorbs offered B while keeping `heir: None` on the
+    // eviction notice; once C becomes ready, `compacted_ancestors(c)` reports B.
+    let h = history(4);
+    let mut s = scheduler(2, 16, 4);
+    s.enable_publications();
+    s.enable_evictions();
+    let a = publish(&mut s, &h, None, 64, &[0], 0);
+    let b = publish(&mut s, &h, Some(a), 128, &[1], 0);
+    s.record_publication(a);
+    s.record_publication(b);
+    let _ = s.take_publications();
+    let c = publish(&mut s, &h, Some(b), 192, &[2], 9);
+    s.cache.pin(a).unwrap();
+    s.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices = s.take_evictions();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].key, h.key_at(128).unwrap());
+    assert_eq!(notices[0].heir, None);
+    assert_eq!(s.compacted_ancestors(c), [h.key_at(128).unwrap()]);
+    let update = s.cache.advance_completed(Fence(9)).unwrap();
+    s.apply_completion(update);
+    let pub_c = s.publication(c).unwrap();
+    assert_eq!(pub_c.ancestors, [h.key_at(64).unwrap()]);
+    assert_eq!(s.compacted_ancestors(c), [h.key_at(128).unwrap()]);
+
+    // (b) Deferred ready child C absorbs offered B (no offered descendant yet),
+    // and later offered grandchild D inherits B's compaction lineage through C.
+    let mut s2 = scheduler(2, 16, 4);
+    s2.enable_publications();
+    s2.enable_evictions();
+    let a2 = publish(&mut s2, &h, None, 64, &[0], 0);
+    let b2 = publish(&mut s2, &h, Some(a2), 128, &[1], 0);
+    let c2 = publish(&mut s2, &h, Some(b2), 192, &[2], 0);
+    s2.record_publication(a2);
+    s2.record_publication(b2);
+    let _ = s2.take_publications();
+    s2.cache.pin(a2).unwrap();
+    s2.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    let notices2 = s2.take_evictions();
+    assert_eq!(notices2.len(), 1);
+    assert_eq!(notices2[0].key, h.key_at(128).unwrap());
+    assert_eq!(notices2[0].heir, None);
+
+    let d2 = publish(&mut s2, &h, Some(c2), 256, &[3], 0);
+    s2.record_publication(d2);
+    let pub_d2 = s2.publication(d2).unwrap();
+    assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
+    assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
 }

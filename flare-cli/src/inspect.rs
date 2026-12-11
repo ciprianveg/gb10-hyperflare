@@ -37,6 +37,7 @@ pub fn run(mut args: Inspect) -> Result<()> {
             all: options.all,
             rank: args.rank,
             tensor_parallel: args.tensor_parallel,
+            deployment: args.deployment.clone(),
             publisher_keys: args.publisher_keys.clone(),
             trust_store: args.trust_store.clone(),
         },
@@ -233,6 +234,98 @@ pub(crate) fn text(value: &Value) -> String {
     output
 }
 
+const DYNAMIC_RANK_KEYS: [&str; 5] = [
+    "device_pools",
+    "async_transfers",
+    "external_extents",
+    "tuning_graphs",
+    "persistent_workers",
+];
+
+fn has_dynamic_rank_metadata(rank: &Value) -> bool {
+    DYNAMIC_RANK_KEYS
+        .iter()
+        .any(|key| rank[key].as_array().is_some_and(|items| !items.is_empty()))
+}
+
+fn render_dynamic_rank_rows(canvas: &mut Canvas, rank: &Value, capitalized: bool) {
+    let labels = if capitalized {
+        [
+            "Device pool",
+            "Async transfer",
+            "External extents",
+            "Tuning graph",
+            "Persistent worker",
+        ]
+    } else {
+        [
+            "device pool",
+            "async transfer",
+            "external extents",
+            "tuning graph",
+            "persistent worker",
+        ]
+    };
+    for pool in rank["device_pools"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[0],
+            &format!(
+                "{} · {} × {} (up to {})",
+                text(&pool["name"]),
+                bytes(u64_of(&pool["unit_bytes"])),
+                thousands(u64_of(&pool["maximum"])),
+                bytes(u64_of(&pool["max_bytes"])),
+            ),
+        );
+    }
+    for ch in rank["async_transfers"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[1],
+            &format!(
+                "{} · pool {} · ring {} · slots {} · host cap {}",
+                text(&ch["name"]),
+                text(&ch["device_pool"]),
+                thousands(u64_of(&ch["ring_capacity"])),
+                thousands(u64_of(&ch["completion_slots"])),
+                bytes(u64_of(&ch["max_host_pool_bytes"])),
+            ),
+        );
+    }
+    for ext in rank["external_extents"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[2],
+            &format!(
+                "{} · {} segments ({}) · dir {}",
+                text(&ext["channel"]),
+                thousands(u64_of(&ext["segments"])),
+                bytes(u64_of(&ext["segment_bytes"])),
+                bytes(u64_of(&ext["directory_bytes"])),
+            ),
+        );
+    }
+    for tuner in rank["tuning_graphs"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[3],
+            &format!(
+                "{} -> [{}] (status {})",
+                text(&tuner["name"]),
+                list(&tuner["outputs"]),
+                text(&tuner["status_buffer"]),
+            ),
+        );
+    }
+    for worker in rank["persistent_workers"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[4],
+            &format!(
+                "{} · {} SMs",
+                text(&worker["graph"]),
+                thousands(u64_of(&worker["worker_sm_count"])),
+            ),
+        );
+    }
+}
+
 /// Deliberate plain rendering for payload-format metadata: per-deployment capacities and native
 /// per-rank graph/allocation sections, with no invented single-model values.
 fn render_payload(value: &Value, mut canvas: Canvas) -> String {
@@ -257,6 +350,23 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
         canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        let has_pool = deployment["has_device_pool"].as_bool() == Some(true);
+        let has_async = deployment["has_async_transfers"].as_bool() == Some(true);
+        let has_extents = deployment["has_external_extents"].as_bool() == Some(true);
+        let capabilities = match (has_pool, has_async, has_extents) {
+            (false, false, false) => "resident".to_string(),
+            (true, true, true) => "pooled + async offload".to_string(),
+            (true, true, false) => "pooled + async".to_string(),
+            (true, false, _) => "pooled".to_string(),
+            (false, true, _) => "async".to_string(),
+            (false, false, true) => "external extents".to_string(),
+        };
+        canvas.row("Capabilities", &capabilities);
+        if let Some(strided) = deployment["strided_initializers"].as_u64()
+            && strided > 0
+        {
+            canvas.row("Strided loads", &thousands(strided));
+        }
         canvas.row("Vocabulary", &number(&deployment["vocabulary"]));
         canvas.row(
             "Context",
@@ -276,8 +386,21 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
         if !deployment["vision"].is_null() {
             canvas.row("Vision", &text(&deployment["vision"]));
         }
+        if let Some(command) = reproduction_command(&deployment["preparation"])
+            .or_else(|| reproduction_command(&deployment["rebuild"]))
+        {
+            canvas.row("Reproduction", &command);
+        }
     }
     for rank in value["ranks"].as_array().into_iter().flatten() {
+        if has_dynamic_rank_metadata(rank) {
+            canvas.heading(&format!(
+                "Dynamic pools & transfers · rank {} · deployment {}",
+                text(&rank["rank"]),
+                text(&rank["deployment"])
+            ));
+            render_dynamic_rank_rows(&mut canvas, rank, true);
+        }
         if let Some(graphs) = rank["graphs"].as_array() {
             canvas.heading(&format!(
                 "Graphs · rank {} · deployment {}",
@@ -445,6 +568,27 @@ fn list(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn reproduction_command(rebuild: &Value) -> Option<String> {
+    let args = rebuild.get("reproduction_args")?.as_array()?;
+    if args.is_empty() {
+        return None;
+    }
+    let formatted: Vec<String> = args
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|arg| {
+            if arg.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || b"-_./@:=,+".contains(&b)
+            }) {
+                arg.to_owned()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect();
+    (!formatted.is_empty()).then(|| formatted.join(" "))
+}
+
 pub(crate) struct Canvas {
     out: String,
     width: usize,
@@ -465,6 +609,20 @@ impl Canvas {
             color: !plain && terminal && !std::env::var("TERM").is_ok_and(|t| t == "dumb"),
             panel: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sized(width: usize, color: bool) -> Self {
+        Self {
+            out: String::new(),
+            width,
+            color,
+            panel: None,
+        }
+    }
+
+    pub(crate) fn is_color(&self) -> bool {
+        self.color
     }
 
     pub(crate) fn finish(mut self) -> String {
@@ -547,7 +705,7 @@ impl Canvas {
         self.width - if self.panel.is_some() { 4 } else { 0 }
     }
 
-    fn open(&mut self, title: &str) {
+    pub(crate) fn open(&mut self, title: &str) {
         self.close();
         if !self.out.is_empty() && !self.out.ends_with("\n\n") {
             self.out.push('\n');
@@ -648,7 +806,7 @@ impl Canvas {
         }
     }
 
-    fn table(&mut self, head: &[&str], rows: &[Vec<String>]) {
+    pub(crate) fn table(&mut self, head: &[&str], rows: &[Vec<String>]) {
         if rows.is_empty() {
             return;
         }
@@ -798,14 +956,15 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         &if list(&speculation["widths"]).is_empty() {
             "disabled".into()
         } else {
-            format!(
-                "{} · widths {}",
-                text(&speculation["proposal_source"]),
-                list(&speculation["widths"])
-            )
+            format!("widths {}", list(&speculation["widths"]))
         },
     );
     sampling(&mut canvas, &value["sampling_defaults"]);
+    if let Some(command) = reproduction_command(&value["preparation"])
+        .or_else(|| reproduction_command(&value["rebuild"]))
+    {
+        canvas.row("reproduction", &command);
+    }
     canvas.open("Rank resources");
     canvas.table(
         &["Rank", "Device", "Mapped host", "Peer views", "Graphs"],
@@ -823,6 +982,33 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             .collect::<Vec<_>>(),
     );
     canvas.note("Fixed allocations; serving chooses cache backing at load time.");
+    let dynamic_ranks: Vec<&Value> = ranks
+        .iter()
+        .filter(|rank| has_dynamic_rank_metadata(rank))
+        .collect();
+    if let Some(&first) = dynamic_ranks.first() {
+        let uniform = dynamic_ranks.len() == ranks.len()
+            && dynamic_ranks
+                .iter()
+                .all(|rank| DYNAMIC_RANK_KEYS.iter().all(|key| rank[key] == first[key]));
+        if ranks.len() == 1 || uniform {
+            let title = if ranks.len() > 1 {
+                "Dynamic pools & transfers (per rank)"
+            } else {
+                "Dynamic pools & transfers"
+            };
+            canvas.open(title);
+            render_dynamic_rank_rows(&mut canvas, first, false);
+        } else {
+            for rank in dynamic_ranks {
+                canvas.open(&format!(
+                    "Dynamic pools & transfers · rank {}",
+                    text(&rank["rank"])
+                ));
+                render_dynamic_rank_rows(&mut canvas, rank, false);
+            }
+        }
+    }
     if value.get("contract").is_some() {
         canvas.open("CORE");
         canvas.row("file", &text(&core["path"]));
@@ -1076,14 +1262,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         if widths.is_empty() && u64_of(&speculation["token_capacity"]) == 0 {
             canvas.note("no speculative graphs prepared; every step decodes one token per request");
         } else {
-            canvas.row(
-                "proposal source",
-                match text(&speculation["proposal_source"]).as_str() {
-                    "mtp" => "multi-token prediction head",
-                    "copy" => "copy drafts from shared decoded history",
-                    other => other,
-                },
-            );
             canvas.number("verification widths", &widths);
             canvas.number(
                 "fixed width",
@@ -1099,12 +1277,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                     thousands(u64_of(&speculation["token_capacity"]))
                 ),
             );
-            if speculation["history_drafts"].as_bool().unwrap_or(false) {
-                canvas.row(
-                    "recorded history default",
-                    "enabled; override with --no-history-drafts",
-                );
-            }
         }
         canvas.close();
     }
@@ -1526,8 +1698,7 @@ mod tests {
                                    "stride_bytes": 36864, "nbytes": 1},
                                   {"kind": "SLIDING_WINDOW", "tokens_per_record": 1, "window_tokens": 4096,
                                    "stride_bytes": 512, "nbytes": 1}]},
-            "speculation": {"proposal_source": "mtp", "widths": [5, 3], "fixed_width": null,
-                            "token_capacity": 192, "history_drafts": false},
+            "speculation": {"widths": [5, 3], "fixed_width": null, "token_capacity": 192},
             "sampling_defaults": {"seed": 0, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
                                   "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
                                   "frequency_penalty": 0.0},
@@ -1722,5 +1893,189 @@ mod tests {
         assert_eq!(duration(0), "–");
         assert_eq!(Canvas::wrap("abc def ghi", 7), vec!["abc def", "ghi"]);
         assert_eq!(Canvas::wrap("abcdefghijkl", 8), vec!["abcdefgh", "ijkl"]);
+    }
+
+    #[test]
+    fn reproduction_command_renders_when_present_and_omits_when_empty() {
+        assert_eq!(reproduction_command(&Value::Null), None);
+        assert_eq!(
+            reproduction_command(&json!({"reproduction_args": []})),
+            None
+        );
+        assert_eq!(
+            reproduction_command(&json!({
+                "reproduction_args": [
+                    "ignition", "export", "org/model@abc123", "--gpus", "0-15", "a b"
+                ]
+            }))
+            .as_deref(),
+            Some("ignition export org/model@abc123 --gpus 0-15 'a b'")
+        );
+        let mut value = document();
+        value["preparation"] = json!({
+            "reproduction_args": ["ignition", "export", "org/model@abc123", "--gpus", "0"]
+        });
+        let rendered = render(&value, 100, false);
+        assert!(
+            rendered.contains("reproduction")
+                && rendered.contains("ignition export org/model@abc123 --gpus 0"),
+            "{rendered}"
+        );
+        // Legacy cores without `preparation` still render `rebuild.reproduction_args`.
+        let mut legacy = document();
+        legacy["rebuild"] = json!({
+            "reproduction_args": ["ignition", "export", "org/legacy@def456", "--gpus", "0"]
+        });
+        let legacy_rendered = render(&legacy, 100, false);
+        assert!(
+            legacy_rendered.contains("reproduction")
+                && legacy_rendered.contains("ignition export org/legacy@def456 --gpus 0"),
+            "{legacy_rendered}"
+        );
+    }
+
+    fn populate_dynamic_rank(rank: &mut Value) {
+        rank["device_pools"] = json!([{
+            "name": "tiered_moe_device_pool",
+            "unit_bytes": 2_097_152u64,
+            "maximum": 24_576u64,
+            "max_bytes": 51_539_607_552u64,
+            "memory": "DEVICE",
+        }]);
+        rank["async_transfers"] = json!([{
+            "name": "tiered_moe",
+            "device_pool": "tiered_moe_device_pool",
+            "ring_capacity": 1024u64,
+            "completion_slots": 8192u64,
+            "max_host_pool_bytes": 68_719_476_736u64,
+        }]);
+        rank["external_extents"] = json!([{
+            "channel": "tiered_moe",
+            "segments": 2u64,
+            "segment_bytes": 5_368_709_120u64,
+            "directory_bytes": 589_824u64,
+        }]);
+        rank["tuning_graphs"] = json!([{
+            "name": "tiered_moe_init",
+            "outputs": ["tiered_moe_dir_meta"],
+            "status_buffer": "tiered_moe_init_status",
+        }]);
+        rank["persistent_workers"] = json!([{
+            "graph": "worker_graph",
+            "worker_sm_count": 2u64,
+            "metrics_count": 8u64,
+        }]);
+    }
+
+    #[test]
+    fn dynamic_pools_panel_renders_verified_multi_rank_and_narrow_widths() {
+        let empty = render(&document(), 100, false);
+        assert!(!empty.contains("Dynamic pools & transfers"), "{empty}");
+
+        let mut single = document();
+        populate_dynamic_rank(&mut single["ranks"][0]);
+        for width in [MIN_WIDTH, 80, MAX_WIDTH] {
+            let rendered = render(&single, width, false);
+            let normalized = rendered
+                .lines()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(rendered.contains("╭─ Dynamic pools & transfers ─"), "{rendered}");
+            assert!(normalized.contains("tiered_moe_device_pool · 2.0 MiB × 24,576 (up to 48.00 GiB)"), "{rendered}");
+            assert!(normalized.contains("ring 1,024 · slots 8,192 · host cap 64.00 GiB"), "{rendered}");
+            assert!(normalized.contains("2 segments (5.00 GiB) · dir 576 KiB"), "{rendered}");
+            assert!(normalized.contains("tiered_moe_init -> [tiered_moe_dir_meta] (status tiered_moe_init_status)"), "{rendered}");
+            assert!(normalized.contains("worker_graph · 2 SMs"), "{rendered}");
+            for line in rendered.lines() {
+                assert!(visible(line) <= width, "{width}: {line:?}");
+            }
+        }
+
+        // Uniform multi-rank metadata collapses into one per-rank panel.
+        let mut uniform = document();
+        populate_dynamic_rank(&mut uniform["ranks"][0]);
+        let rank1 = {
+            let mut copy = uniform["ranks"][0].clone();
+            copy["rank"] = json!(1);
+            copy
+        };
+        uniform["ranks"].as_array_mut().unwrap().push(rank1);
+        let uniform_rendered = render(&uniform, MIN_WIDTH, false);
+        assert_eq!(
+            uniform_rendered
+                .matches("Dynamic pools & transfers (per rank)")
+                .count(),
+            1,
+            "{uniform_rendered}"
+        );
+        for line in uniform_rendered.lines() {
+            assert!(visible(line) <= MIN_WIDTH, "{line:?}");
+        }
+
+        // Diverging multi-rank metadata renders each rank separately.
+        let mut diverging = uniform;
+        diverging["ranks"][1]["external_extents"][0]["segments"] = json!(4);
+        let diverging_rendered = render(&diverging, 100, false);
+        assert!(
+            diverging_rendered.contains("Dynamic pools & transfers · rank 0"),
+            "{diverging_rendered}"
+        );
+        assert!(
+            diverging_rendered.contains("Dynamic pools & transfers · rank 1"),
+            "{diverging_rendered}"
+        );
+        assert!(diverging_rendered.contains("4 segments"), "{diverging_rendered}");
+    }
+
+    #[test]
+    fn unverified_payload_plain_renders_dynamic_pools_only_when_present() {
+        let mut payload = json!({
+            "core": {
+                "path": "/cores/model.safetensors",
+                "format": "payload",
+                "signatures_verified": false,
+                "publisher": {
+                    "namespace": "local-development",
+                    "official_source": "https://huggingface.co/org/model",
+                },
+            },
+            "model": {
+                "identity": "org/model",
+                "hardware": "sm_120",
+            },
+            "deployments": [],
+            "ranks": [{
+                "rank": 0,
+                "deployment": "sm120-tp1",
+                "device_pools": [],
+                "async_transfers": [],
+                "tuning_graphs": [],
+                "persistent_workers": [],
+                "external_extents": [],
+            }],
+            "assets": [],
+        });
+        let empty = render_payload(&payload, Canvas::sized(80, false));
+        assert!(!empty.contains("Dynamic pools & transfers"), "{empty}");
+
+        populate_dynamic_rank(&mut payload["ranks"][0]);
+        for width in [MIN_WIDTH, 100] {
+            let rendered = render_payload(&payload, Canvas::sized(width, false));
+            assert!(
+                rendered.contains("Dynamic pools & transfers · rank 0 · deployment sm120-tp1"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("Device pool"), "{rendered}");
+            assert!(rendered.contains("Async transfer"), "{rendered}");
+            assert!(rendered.contains("External extents"), "{rendered}");
+            assert!(rendered.contains("Tuning graph"), "{rendered}");
+            assert!(rendered.contains("Persistent worker"), "{rendered}");
+            assert!(rendered.contains("tiered_moe_device_pool"), "{rendered}");
+            assert!(rendered.contains("worker_graph · 2 SMs"), "{rendered}");
+            for line in rendered.lines() {
+                assert!(visible(line) <= width, "{width}: {line:?}");
+            }
+        }
     }
 }

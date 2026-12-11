@@ -16,11 +16,16 @@
 //!
 #[cfg(all(test, feature = "runtime-core"))]
 mod gpu_tests;
+pub mod copy_gate;
 #[cfg(feature = "runtime-core")]
 pub(crate) mod pool;
 mod registrar;
 pub mod shard;
 pub mod transfer;
+#[cfg(test)]
+pub(crate) use transfer::GpuRankCodec;
+
+pub use copy_gate::{CopyEngineGate, PeerGraphGuard, PeerGraphLeases};
 
 pub use flare_selene::pool::{PoolOptions, parse_pool_address};
 use flare_selene::{CacheGeometry, HostStore};
@@ -28,45 +33,149 @@ use flare_selene::{CacheGeometry, HostStore};
 use crate::Result;
 
 pub use flare_selene::offload::{
-    Binding, PrefixCacheOffload, Preparation, Prepared, Resolved, Shared, input_memory_bytes,
-    parse_drain_on_shutdown, parse_max_age, parse_size,
+    KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, PrepareTimings, Prepared,
+    Resolved, Shared, input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
 };
 
-pub fn prepare(
-    options: &PrefixCacheOffload,
-    core: &std::path::Path,
-    identity: [u8; 32],
-    geometry: Vec<CacheGeometry>,
-    contexts: Vec<(usize, i32)>,
-) -> Result<Preparation> {
-    prepare_with_inputs(options, core, identity, geometry, contexts, 1, 0, None)
+#[derive(Clone, Debug)]
+pub struct Binding {
+    inner: flare_selene::offload::Binding,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+}
+
+impl Binding {
+    pub(crate) fn new(
+        inner: flare_selene::offload::Binding,
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+    ) -> Self {
+        Self {
+            inner,
+            gpu_cubins,
+            copy_gate,
+        }
+    }
+
+    pub(crate) fn copy_gate(&self) -> Option<std::sync::Arc<CopyEngineGate>> {
+        self.copy_gate.clone()
+    }
+
+    pub fn inputs(&self) -> Option<flare_selene::input::InputStore> {
+        self.inner.inputs()
+    }
+
+    pub fn rank(&self) -> usize {
+        self.inner.rank()
+    }
+
+    pub fn shares(&self, other: &Self) -> bool {
+        self.inner.shares(&other.inner)
+    }
+
+    pub fn sharded(&self) -> bool {
+        self.inner.sharded()
+    }
+
+    /// Whether this prepared store can serve ranks running in separate processes:
+    /// either mirrored disk shards or a joined multi-host pool-only client with
+    /// the exact expected number of peer ranks.
+    pub fn supports_rank_processes(&self, peer_count: usize) -> bool {
+        self.inner.supports_rank_processes(peer_count)
+    }
+
+    pub fn take(&self) -> Option<(Prepared, Vec<std::sync::Arc<Vec<u8>>>)> {
+        self.inner
+            .take()
+            .map(|prepared| (prepared, self.gpu_cubins.clone()))
+    }
 }
 
 pub fn prepare_with_inputs(
     options: &PrefixCacheOffload,
-    core: &std::path::Path,
     identity: [u8; 32],
     geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
-    max_active: usize,
-    input_staging: u64,
-    shard: Option<(usize, usize)>,
+    inputs: PrepareInputs,
 ) -> Result<Preparation> {
-    Ok(flare_selene::offload::prepare_with_inputs(
+    prepare_with_inputs_budget(options, identity, geometry, contexts, inputs, None)
+}
+
+pub fn prepare_with_inputs_budget(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_progress(
         options,
-        core,
         identity,
         geometry,
         contexts,
-        max_active,
-        input_staging,
-        shard,
+        inputs,
+        host_budget,
+        |_| {},
+    )
+}
+
+pub use flare_selene::offload::ScanObserver;
+
+pub fn prepare_with_inputs_budget_with_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    on_step: impl FnMut(&str),
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_scan_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        on_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_scan_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    Ok(flare_selene::offload::prepare_with_inputs_budget_with_scan_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
         &registrar::CudaRegistrar,
+        on_step,
+        scan_observer,
     )?)
 }
 
-pub fn open(prepared: Prepared) -> Result<Box<dyn HostStore>> {
-    Ok(flare_selene::offload::open(prepared, &transfer::Copiers)?)
+pub fn open(
+    prepared: Prepared,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+) -> Result<Box<dyn HostStore>> {
+    Ok(flare_selene::offload::open(
+        prepared,
+        &transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+    )?)
 }
 
 /// One bounded ordinary-memory window for serialized prepared inputs and disk-read leases.
@@ -100,7 +209,7 @@ pub fn input_staging_bytes(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupOutcome {
     NoMatch,
     CostRejected,

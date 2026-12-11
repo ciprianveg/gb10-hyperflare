@@ -6,7 +6,7 @@
 
 use std::{
     fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 pub(super) mod scheduler;
@@ -88,7 +88,7 @@ pub struct Snapshot {
     pub active: u64,
     /// Requests waiting inside the model scheduler, excluding its ingress channel.
     pub pending: u64,
-    /// Requests whose generation completed successfully.
+    /// Served HTTP and Decisions requests whose generation and output validation completed successfully, plus direct `ModelRuntime::generate*` requests whose model generation completed successfully.
     pub completed: u64,
     /// Requests whose reasoning was closed by their hard token budget.
     pub reasoning_budget_cuts: u64,
@@ -110,9 +110,9 @@ pub struct Snapshot {
     pub total_pages: u64,
     /// Logical history tokens per KV page.
     pub page_tokens: u64,
-    /// Host prefix store lookups whose chain admission fetched.
+    /// Requests attached to a successfully restored host prefix.
     pub host_hits: u64,
-    /// Tokens covered by host prefix store chains beyond the GPU checkpoint.
+    /// Successfully restored tokens beyond each request's admission GPU prefix.
     pub host_reused_tokens: u64,
     /// Checkpoint records resident in the host store's registered memory.
     pub host_memory_records: u64,
@@ -211,11 +211,15 @@ const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144,
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
-    pub history_drafts: bool,
+    pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
     total_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
-    pub engram: Option<std::sync::Arc<crate::engram::Stats>>,
+    pub engram: Vec<std::sync::Arc<crate::engram::Stats>>,
+    pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
+    #[cfg(feature = "runtime-core")]
+    pub async_transfers:
+        std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
@@ -233,8 +237,8 @@ pub(super) struct Metrics {
     replay_readiness_samples: AtomicU64,
     launches: [AtomicU64; 9],
     sampling_launches: [AtomicU64; 5],
-    speculative: [Vec<RoundMetrics>; 7],
-    draft_sources: Vec<[[AtomicU64; 2]; 2]>,
+    speculative: Vec<Vec<RoundMetrics>>,
+    draft_sources: Vec<[AtomicU64; 2]>,
     mixed_grammar_decode_steps: AtomicU64,
     constrained_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
@@ -246,6 +250,11 @@ pub(super) struct Metrics {
     preemptions: AtomicU64,
     message_checkpoints: AtomicU64,
     prompt_checkpoints: AtomicU64,
+    checkpoint_captures: [AtomicU64; 3],
+    checkpoint_skips: [AtomicU64; 3],
+    checkpoint_extra_work_ns: AtomicU64,
+    checkpoint_anchor_guards: AtomicU64,
+    pub(super) copyout_headroom_deferrals: AtomicU64,
     active_requests: AtomicU64,
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
@@ -261,8 +270,12 @@ pub(super) struct Metrics {
     host_reused_tokens: AtomicU64,
     host_stored: AtomicU64,
     host_row_refills: AtomicU64,
+    host_retirement: [AtomicU64; 4],
+    host_retirement_buckets: [AtomicU64; 8],
+    host_retirement_pinned: AtomicU64,
+    host_restores_by_tier: [AtomicU64; 3],
     host_lookup_outcomes: [AtomicU64; 5],
-    host_store_reasons: [AtomicU64; 6],
+    host_store_reasons: [AtomicU64; 7],
     pub(super) host_retry_success: AtomicU64,
     pub(super) host_retry_abandoned: [AtomicU64; 6],
     host_cost_sums: [AtomicU64; 3],
@@ -274,11 +287,22 @@ pub(super) struct Metrics {
     host_held: [AtomicU64; 2],
     host_expired: [AtomicU64; 2],
     host_rows_thinned: [AtomicU64; 2],
+    host_spill_skipped_unprofitable: [AtomicU64; 2],
+    host_spill_skipped_unprofitable_bytes: [AtomicU64; 2],
     host_packed_records: [AtomicU64; 2],
     host_per_rank_records: [AtomicU64; 2],
     host_abandoned_stores: AtomicU64,
+    host_root_records: [[AtomicU64; flare_selene::RootReason::COUNT]; 2],
+    host_root_pages: [[AtomicU64; flare_selene::RootReason::COUNT]; 2],
+    host_deeper_link_records: [AtomicU64; 2],
+    host_deeper_link_pages: [AtomicU64; 2],
     host_slots: [AtomicU64; 3],
-    host_dropped: [AtomicU64; 6],
+    host_dropped: [AtomicU64; 8],
+    decode: std::sync::Mutex<flare_selene::codec_copy::DecodeStats>,
+    codec_state: std::sync::OnceLock<crate::offload::KvCompression>,
+    host_refusal_drops: [AtomicU64; 5],
+    pub(super) host_reoffer_calls: AtomicU64,
+    pub(super) host_reoffer_present: AtomicU64,
     host_parked: AtomicU64,
     host_fetched: AtomicU64,
     host_fetch_failed: AtomicU64,
@@ -290,8 +314,12 @@ pub(super) struct Metrics {
     host_memory_bytes: AtomicU64,
     host_disk_records: AtomicU64,
     host_disk_bytes: AtomicU64,
+    host_disk_reserved_records: AtomicU64,
+    host_disk_reserved_bytes: AtomicU64,
     host_outbound_rate: AtomicU64,
     host_inbound_rate: AtomicU64,
+    host_pool_rates_present: AtomicBool,
+    host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
 }
@@ -302,7 +330,9 @@ impl Metrics {
             total_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
-            speculative: std::array::from_fn(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect()),
+            speculative: (0..=crate::execution::REQUEST_LANES)
+                .map(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect())
+                .collect(),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
         }
@@ -322,6 +352,12 @@ impl Metrics {
                 counter.fetch_add(value, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
+        self.persistent_worker
+            .as_ref()
+            .map(crate::execution::PersistentWorkerReader::snapshot)
     }
 
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
@@ -364,9 +400,12 @@ impl Metrics {
         snapshot
     }
 
-    pub fn replay_completed(&self, timing: crate::execution::ExecutionTiming) {
+    pub fn replay_completed(&self, completed_at_ns: u64, timing: crate::execution::ExecutionTiming, prefill: u64) {
         let raw = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
         self.replay_gpu_ns.fetch_add(raw, Ordering::Relaxed);
+        if prefill > 0 && self.scheduler_trace.is_enabled() && let Some(plot) = self.prefill_plot.get() {
+            plot.record(completed_at_ns, raw, prefill);
+        }
         if let Some(intervals) = timing.readiness {
             self.replay_readiness_wait_ns.fetch_add(intervals.wait_ns(), Ordering::Relaxed);
             self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
@@ -378,7 +417,7 @@ impl Metrics {
             GraphKind::Init => 0,
             GraphKind::Restore => 1,
             GraphKind::Resume => 2,
-            GraphKind::Prefill | GraphKind::ScoredPrefill => 3,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 3,
             GraphKind::Decode => 4,
             GraphKind::Vision => 5,
             GraphKind::Snapshot => 6,
@@ -387,7 +426,7 @@ impl Metrics {
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
-            GraphKind::Prefill | GraphKind::ScoredPrefill => 0,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 0,
             GraphKind::Decode => 1,
             GraphKind::Resume => 2,
             GraphKind::Speculative => 3,
@@ -406,7 +445,7 @@ impl Metrics {
         records: &[CompletionRecord],
     ) {
         self.learned_draft_steps.fetch_add(drafts as u64, Ordering::Relaxed);
-        let counters = &self.speculative[batch.trailing_zeros() as usize][width - 1];
+        let Some(counters) = self.speculative.get(batch).and_then(|widths| widths.get(width - 1)) else { return; };
         counters.rounds.fetch_add(1, Ordering::Relaxed);
         counters.gpu_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
         for record in records.iter().filter(|r| r.status != 0) {
@@ -423,11 +462,9 @@ impl Metrics {
                 .accepted
                 .fetch_add(v.accepted_drafts as u64, Ordering::Relaxed);
             for depth in 0..v.offered_drafts as usize {
-                let source = usize::from(depth < crate::scheduler::speculation::COPY_DRAFT_CAPACITY
-                    && v.copy_offered_mask & (1i64 << depth) != 0);
-                self.draft_sources[depth][source][0].fetch_add(1, Ordering::Relaxed);
+                self.draft_sources[depth][0].fetch_add(1, Ordering::Relaxed);
                 if depth < v.accepted_drafts as usize {
-                    self.draft_sources[depth][source][1].fetch_add(1, Ordering::Relaxed);
+                    self.draft_sources[depth][1].fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -463,6 +500,14 @@ impl Metrics {
             (&self.preemptions, stats.preemptions),
             (&self.message_checkpoints, stats.message_checkpoints),
             (&self.prompt_checkpoints, stats.prompt_checkpoints),
+            (&self.checkpoint_captures[0], stats.checkpoint_anchor_captures),
+            (&self.checkpoint_captures[1], stats.checkpoint_message_captures),
+            (&self.checkpoint_captures[2], stats.checkpoint_endpoint_captures),
+            (&self.checkpoint_skips[0], stats.checkpoint_skip_unknown_cost),
+            (&self.checkpoint_skips[1], stats.checkpoint_skip_work_budget),
+            (&self.checkpoint_skips[2], stats.checkpoint_skip_storage),
+            (&self.checkpoint_extra_work_ns, stats.checkpoint_extra_work_ns),
+            (&self.checkpoint_anchor_guards, stats.checkpoint_anchor_guards as u64),
             (&self.active_requests, stats.active_requests as u64),
             (&self.free_slots, stats.free_slots as u64),
             (&self.retiring_slots, stats.retiring_slots as u64),
@@ -491,22 +536,27 @@ impl Metrics {
             StoreOutcome::Present => 0,
             StoreOutcome::Retry(reason) => reason as usize + 1,
             StoreOutcome::Oversize => 5,
+            StoreOutcome::Unprofitable => 6,
         };
         self.host_store_reasons[reason].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn host_lookup_cost(&self, hit: &flare_selene::HostHit, rate: f64) {
-        let missing = hit.consumed_tokens - hit.resident_tokens;
+    pub(super) fn host_lookup_cost(
+        &self,
+        missing_tokens: u64,
+        transfer_seconds: f64,
+        prefill_saved_seconds: f64,
+    ) {
         for (index, (buckets, value, limits)) in [
-            (&self.host_missing_tokens, missing, HOST_TOKEN_BUCKETS),
+            (&self.host_missing_tokens, missing_tokens, HOST_TOKEN_BUCKETS),
             (
                 &self.host_transfer_ns,
-                (hit.estimated_seconds * 1e9) as u64,
+                (transfer_seconds * 1e9) as u64,
                 HOST_TIME_BUCKETS,
             ),
             (
                 &self.host_prefill_ns,
-                (missing as f64 / rate.max(1.0) * 1e9) as u64,
+                (prefill_saved_seconds * 1e9) as u64,
                 HOST_TIME_BUCKETS,
             ),
         ]
@@ -519,13 +569,45 @@ impl Metrics {
         }
     }
 
+    pub(super) fn codec_placement(&self, placement: crate::offload::KvCompression) {
+        let _ = self.codec_state.set(placement);
+    }
+
     /// Host prefix store counters and gauges, written from the model thread.
     /// Lookups, hits, and reused tokens come from the scheduler, which applies
     /// the fetch policy.
     pub fn store(&self, stats: StoreStats) {
+        if self.codec_state.get().is_some_and(|placement| *placement != crate::offload::KvCompression::Off) {
+            *self.decode.lock().unwrap() = stats.decode;
+        }
+        for (gauge, value) in self
+            .host_retirement_buckets
+            .iter()
+            .zip(stats.retirement_latency_buckets)
+        {
+            gauge.store(value, Ordering::Relaxed);
+        }
+        self.host_retirement_pinned
+            .store(stats.retirement_pinned_bytes, Ordering::Relaxed);
+        for (gauge, count) in self
+            .host_restores_by_tier
+            .iter()
+            .zip(stats.restores_by_tier)
+        {
+            gauge.store(count, Ordering::Relaxed);
+        }
+        for (gauge, value) in self.host_retirement.iter().zip([
+            stats.retirement_paths,
+            stats.retirement_max_depth,
+            stats.retirement_ns,
+            stats.retirement_max_ns,
+        ]) {
+            gauge.store(value, Ordering::Relaxed);
+        }
         for (counter, value) in self
             .host_held
             .iter()
+            .chain(&self.host_refusal_drops)
             .chain(&self.host_dropped)
             .chain(&self.host_expired)
             .chain(&self.host_rows_thinned)
@@ -535,6 +617,7 @@ impl Metrics {
                 stats
                     .held
                     .into_iter()
+                    .chain(stats.refusal_drops)
                     .chain(stats.dropped)
                     .chain(stats.expired)
                     .chain(stats.rows_thinned)
@@ -543,6 +626,24 @@ impl Metrics {
             )
         {
             counter.store(value, Ordering::Relaxed);
+        }
+        for tier in 0..stats.root_records.len() {
+            self.host_deeper_link_records[tier]
+                .store(stats.deeper_link_records[tier], Ordering::Relaxed);
+            self.host_deeper_link_pages[tier]
+                .store(stats.deeper_link_pages[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable[tier]
+                .store(stats.spill_skipped_unprofitable[tier], Ordering::Relaxed);
+            self.host_spill_skipped_unprofitable_bytes[tier].store(
+                stats.spill_skipped_unprofitable_bytes[tier],
+                Ordering::Relaxed,
+            );
+            for reason in 0..flare_selene::RootReason::COUNT {
+                self.host_root_records[tier][reason]
+                    .store(stats.root_records[tier][reason], Ordering::Relaxed);
+                self.host_root_pages[tier][reason]
+                    .store(stats.root_pages[tier][reason], Ordering::Relaxed);
+            }
         }
         for (target, value) in [
             (&self.host_stored, stats.stored),
@@ -568,6 +669,11 @@ impl Metrics {
             (&self.host_disk_records, stats.disk_records as u64),
             (&self.host_disk_bytes, stats.disk_bytes),
             (
+                &self.host_disk_reserved_records,
+                stats.disk_reserved_records as u64,
+            ),
+            (&self.host_disk_reserved_bytes, stats.disk_reserved_bytes),
+            (
                 &self.host_outbound_rate,
                 stats.outbound_rate.max(0.0) as u64,
             ),
@@ -575,11 +681,121 @@ impl Metrics {
         ] {
             target.store(value, Ordering::Relaxed);
         }
+        if let Some(rates) = stats.pool_inbound_rates {
+            for (target, rate) in self.host_pool_inbound_rates.iter().zip(rates) {
+                target.store(rate.max(0.0) as u64, Ordering::Relaxed);
+            }
+            self.host_pool_rates_present.store(true, Ordering::Release);
+        } else {
+            self.host_pool_rates_present.store(false, Ordering::Release);
+        }
     }
 
     pub fn render(&self) -> String {
         let mut text = String::with_capacity(4096);
-        text.push_str("# HELP flare_host_cache_held_total Records held because the next tier could not accept them.\n# TYPE flare_host_cache_held_total counter\n# HELP flare_host_cache_dropped_total Host records dropped at the local end or through oversize or I/O errors.\n# TYPE flare_host_cache_dropped_total counter\n");
+        use crate::offload::KvCompression;
+        let placement = self.codec_state.get().copied().unwrap_or_default();
+        if placement != KvCompression::Off {
+            let _ = writeln!(text, "# HELP flare_kv_codec_active Active lossless KV checkpoint codec placement.");
+            let _ = writeln!(text, "# TYPE flare_kv_codec_active gauge");
+            let _ = writeln!(text, "flare_kv_codec_active{{placement=\"{placement}\"}} 1");
+            let stats = *self.decode.lock().unwrap();
+            for (name, help, value) in [
+                (
+                    "original_bytes_total",
+                    "Logical uncompressed KV checkpoint bytes processed by the codec.",
+                    stats.original_bytes,
+                ),
+                (
+                    "stored_bytes_total",
+                    "Compressed or literal stored KV checkpoint bytes processed by the codec.",
+                    stats.stored_bytes,
+                ),
+                (
+                    "failed_windows_total",
+                    "KV checkpoint codec windows that failed encode or decode.",
+                    stats.failed_windows,
+                ),
+                (
+                    "transform_nanoseconds_total",
+                    "Cumulative time spent in KV checkpoint codec transforms and coding.",
+                    stats.transform_ns,
+                ),
+            ] {
+                let _ = writeln!(text, "# HELP flare_kv_codec_{name} {help}");
+                let _ = writeln!(text, "# TYPE flare_kv_codec_{name} counter");
+                let _ = writeln!(text, "flare_kv_codec_{name}{{placement=\"{placement}\"}} {value}");
+            }
+            let _ = writeln!(
+                text,
+                "# HELP flare_kv_codec_verification_failures_total CRC-32/IEEE verification failures during KV checkpoint decode."
+            );
+            let _ = writeln!(text, "# TYPE flare_kv_codec_verification_failures_total counter");
+            for (stage, value) in [("stored", stats.stored_failures), ("original", stats.original_failures)] {
+                let _ = writeln!(text, "flare_kv_codec_verification_failures_total{{stage=\"{stage}\"}} {value}");
+            }
+        }
+        for (tier, count) in ["gpu", "dram", "nvme"]
+            .iter()
+            .zip(&self.host_restores_by_tier)
+        {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_restores_total{{tier=\"{tier}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(text, "# TYPE flare_host_cache_retirement_seconds histogram");
+        for (ms, count) in flare_selene::RETIREMENT_LATENCY_MS
+            .iter()
+            .zip(&self.host_retirement_buckets)
+        {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_retirement_seconds_bucket{{le=\"{}\"}} {}",
+                *ms as f64 / 1000.0,
+                count.load(Ordering::Relaxed)
+            );
+        }
+        let [paths, max_depth, elapsed_ns, max_ns] = self
+            .host_retirement
+            .each_ref()
+            .map(|value| value.load(Ordering::Relaxed));
+        let _ = writeln!(
+            text,
+            "flare_host_cache_retirement_seconds_bucket{{le=\"+Inf\"}} {paths}"
+        );
+        let _ = writeln!(text, "flare_host_cache_retirement_seconds_count {paths}");
+        let _ = writeln!(
+            text,
+            "flare_host_cache_retirement_seconds_sum {}",
+            elapsed_ns as f64 / 1e9
+        );
+        let _ = writeln!(
+            text,
+            "flare_host_cache_retirement_pinned_bytes {}",
+            self.host_retirement_pinned.load(Ordering::Relaxed)
+        );
+        for (name, value) in [
+            ("paths_total", paths),
+            ("max_depth", max_depth),
+            ("nanoseconds_total", elapsed_ns),
+            ("max_nanoseconds", max_ns),
+        ] {
+            let _ = writeln!(text, "flare_host_cache_retirement_{name} {value}");
+        }
+        text.push_str("# HELP flare_host_cache_held_total Records held because the next tier could not accept them.\n# TYPE flare_host_cache_held_total counter\n# HELP flare_host_cache_dropped_total Host records dropped at the local end, through oversize or I/O errors, or by a refused pool put.\n# TYPE flare_host_cache_dropped_total counter\n");
+        text.push_str("# TYPE flare_host_cache_pool_refusal_drops_total counter\n");
+        for (reason, count) in ["invalid", "unlinked", "oversize", "budget", "inflight"]
+            .iter()
+            .zip(&self.host_refusal_drops)
+        {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_pool_refusal_drops_total{{reason=\"{reason}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
         text.push_str("# TYPE flare_host_cache_expired_total counter\n");
         text.push_str("# HELP flare_host_cache_rows_thinned_total Rows eagerly dropped after a child commits.\n# TYPE flare_host_cache_rows_thinned_total counter\n");
         text.push_str("# HELP flare_host_cache_packed_records_total Records stored with identical rank bytes packed once.\n# TYPE flare_host_cache_packed_records_total counter\n# HELP flare_host_cache_per_rank_records_total Records stored with separate rank bytes.\n# TYPE flare_host_cache_per_rank_records_total counter\n# HELP flare_host_cache_abandoned_stores_total Stores abandoned after later rank bytes differed.\n# TYPE flare_host_cache_abandoned_stores_total counter\n");
@@ -588,6 +804,34 @@ impl Metrics {
             "flare_host_cache_abandoned_stores_total {}",
             self.host_abandoned_stores.load(Ordering::Relaxed)
         );
+        text.push_str("# HELP flare_host_cache_root_records_total Records copied as roots.\n# TYPE flare_host_cache_root_records_total counter\n");
+        text.push_str("# HELP flare_host_cache_root_pages_total Pages copied in root records.\n# TYPE flare_host_cache_root_pages_total counter\n");
+        text.push_str("# HELP flare_host_cache_deeper_link_records_total Records linked under a later offered ancestor.\n# TYPE flare_host_cache_deeper_link_records_total counter\n");
+        text.push_str("# HELP flare_host_cache_deeper_link_pages_total Pages copied in records linked under a later offered ancestor.\n# TYPE flare_host_cache_deeper_link_pages_total counter\n");
+        for (tier, name) in ["dram", "pool"].into_iter().enumerate() {
+            for (metric, counters) in [
+                ("deeper_link_records", &self.host_deeper_link_records),
+                ("deeper_link_pages", &self.host_deeper_link_pages),
+            ] {
+                let _ = writeln!(
+                    text,
+                    "flare_host_cache_{metric}_total{{tier=\"{name}\"}} {}",
+                    counters[tier].load(Ordering::Relaxed)
+                );
+            }
+            for (reason, label) in ["first", "no_held_ancestor"].into_iter().enumerate() {
+                let _ = writeln!(
+                    text,
+                    "flare_host_cache_root_records_total{{tier=\"{name}\",reason=\"{label}\"}} {}",
+                    self.host_root_records[tier][reason].load(Ordering::Relaxed)
+                );
+                let _ = writeln!(
+                    text,
+                    "flare_host_cache_root_pages_total{{tier=\"{name}\",reason=\"{label}\"}} {}",
+                    self.host_root_pages[tier][reason].load(Ordering::Relaxed)
+                );
+            }
+        }
         for (i, tier) in ["dram", "nvme"].into_iter().enumerate() {
             for (name, counters) in [
                 ("packed_records", &self.host_packed_records),
@@ -614,16 +858,49 @@ impl Metrics {
                 "flare_host_cache_held_total{{tier=\"{tier}\"}} {}",
                 self.host_held[i].load(Ordering::Relaxed)
             );
-            for (reason, counter) in ["end_of_chain", "oversize", "io_error"]
-                .into_iter()
-                .zip(&self.host_dropped[i * 3..i * 3 + 3])
+            for (reason, index) in [
+                ("end_of_chain", i * 3),
+                ("oversize", i * 3 + 1),
+                ("io_error", i * 3 + 2),
+                ("pool_refused", 6 + i),
+            ]
             {
                 let _ = writeln!(
                     text,
                     "flare_host_cache_dropped_total{{tier=\"{tier}\",reason=\"{reason}\"}} {}",
-                    counter.load(Ordering::Relaxed)
+                    self.host_dropped[index].load(Ordering::Relaxed)
                 );
             }
+        }
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_total Spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n");
+        text.push_str("# HELP flare_host_cache_spill_skipped_unprofitable_bytes_total Bytes of spills skipped because standalone restore latency exceeds the profitability threshold.\n# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n");
+        for (i, tier) in ["nvme", "pool"].into_iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable[i].load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                text,
+                "flare_host_cache_spill_skipped_unprofitable_bytes_total{{tier=\"{tier}\"}} {}",
+                self.host_spill_skipped_unprofitable_bytes[i].load(Ordering::Relaxed)
+            );
+        }
+        for (name, label, names, counters) in [
+            ("checkpoint_captures_total", "role", &["anchor", "message", "endpoint"][..], &self.checkpoint_captures[..]),
+            ("checkpoint_skips_total", "reason", &["unknown_cost", "work_budget", "storage"][..], &self.checkpoint_skips[..]),
+        ] {
+            let _ = writeln!(text, "# TYPE flare_{name} counter");
+            for (value, counter) in names.iter().zip(counters) {
+                let _ = writeln!(text, "flare_{name}{{{label}=\"{value}\"}} {}", counter.load(Ordering::Relaxed));
+            }
+        }
+        for (name, kind, counter) in [
+            ("checkpoint_extra_work_nanoseconds_total", "counter", &self.checkpoint_extra_work_ns),
+            ("checkpoint_anchor_reservations", "gauge", &self.checkpoint_anchor_guards),
+            ("host_cache_copyout_headroom_deferrals_total", "counter", &self.copyout_headroom_deferrals),
+        ] {
+            let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {}", counter.load(Ordering::Relaxed));
         }
         for (name, labels, counters) in [
             (
@@ -647,7 +924,13 @@ impl Metrics {
             (
                 "host_cache_store_reasons_total",
                 &[
-                    "present", "inflight", "slabs", "queue", "budget", "oversize",
+                    "present",
+                    "inflight",
+                    "slabs",
+                    "queue",
+                    "budget",
+                    "oversize",
+                    "unprofitable",
                 ][..],
                 &self.host_store_reasons[..],
             ),
@@ -715,9 +998,6 @@ impl Metrics {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
                              count.load(Ordering::Relaxed));
         }
-        let _ = writeln!(text,
-            "# HELP flare_history_drafts_enabled Shared decoded history augments learned proposals.\n# TYPE flare_history_drafts_enabled gauge\nflare_history_drafts_enabled {}",
-            u8::from(self.history_drafts));
         text.push_str("# HELP flare_http_requests_total HTTP generation or token-count requests by API, before request validation.\n# TYPE flare_http_requests_total counter\n");
         for (api, count) in [
             "chat",
@@ -736,8 +1016,15 @@ impl Metrics {
             );
         }
 
-        if let Some(stats) = &self.engram {
-            stats.render(&mut text);
+        crate::engram::Stats::render_all(&self.engram, &mut text);
+        if let Some(worker) = self.persistent_worker_snapshot() {
+            render_persistent_worker_metrics(&mut text, &worker);
+        }
+        #[cfg(feature = "runtime-core")]
+        if let Some(channels) = self.async_transfers.get() {
+            if !channels.is_empty() {
+                render_async_transfer_metrics(&mut text, channels);
+            }
         }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
@@ -776,10 +1063,10 @@ impl Metrics {
                 text,
                 "# HELP flare_speculative_{metric} {help}\n# TYPE flare_speculative_{metric} counter"
             );
-            for (batch, widths) in crate::execution::BATCH_CAPACITIES
-                .into_iter()
-                .zip(&self.speculative)
-            {
+            for (batch, widths) in self.speculative.iter().enumerate().skip(1) {
+                if widths.iter().all(|counts| counts.rounds.load(Ordering::Relaxed) == 0) {
+                    continue;
+                }
                 for (width, counts) in (1..).zip(widths) {
                     let value = match metric {
                         "rounds_total" => &counts.rounds,
@@ -796,17 +1083,15 @@ impl Metrics {
                 }
             }
         }
-        text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and actual proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
-        for (index, sources) in self.draft_sources.iter().enumerate() {
+        text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
+        for (index, outcomes) in self.draft_sources.iter().enumerate() {
             let depth = index + 1;
-            for (source, outcomes) in ["mtp", "copy"].into_iter().zip(sources) {
-                for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
-                    let value = count.load(Ordering::Relaxed);
-                    let _ = writeln!(
-                        text,
-                        "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"{source}\",outcome=\"{outcome}\"}} {value}"
-                    );
-                }
+            for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
+                let value = count.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    text,
+                    "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
+                );
             }
         }
         for (name, help, value) in [
@@ -847,7 +1132,7 @@ impl Metrics {
             ),
             (
                 "requests_completed_total",
-                "Requests whose model generation completed successfully, including explicit token stops.",
+                "Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.",
                 &self.completed,
             ),
             (
@@ -857,7 +1142,7 @@ impl Metrics {
             ),
             (
                 "requests_cancelled_total",
-                "Queued or active model requests cancelled before completion.",
+                "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
                 &self.cancelled,
             ),
             (
@@ -867,7 +1152,7 @@ impl Metrics {
             ),
             (
                 "mixed_grammar_decode_steps_total",
-                "Successful decode submissions containing both grammar-constrained and unconstrained request lanes.",
+                "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
                 &self.mixed_grammar_decode_steps,
             ),
             (
@@ -917,18 +1202,28 @@ impl Metrics {
             ),
             (
                 "host_cache_hits_total",
-                "Host prefix store lookups whose chain the admission fetched.",
+                "Requests attached to a successfully restored host prefix.",
                 &self.host_hits,
             ),
             (
                 "host_cache_reused_tokens_total",
-                "Tokens covered by host prefix store chains beyond the GPU checkpoint.",
+                "Successfully restored tokens beyond each request's admission GPU prefix.",
                 &self.host_reused_tokens,
             ),
             (
                 "host_cache_row_refills_total",
                 "Compacted endpoints restored by complete record replacement.",
                 &self.host_row_refills,
+            ),
+            (
+                "host_cache_reoffer_calls_total",
+                "Store calls for reoffered publications.",
+                &self.host_reoffer_calls,
+            ),
+            (
+                "host_cache_reoffer_present_total",
+                "Reoffered publication calls answered PRESENT.",
+                &self.host_reoffer_present,
             ),
             (
                 "host_cache_retry_success_total",
@@ -1110,13 +1405,23 @@ impl Metrics {
             ),
             (
                 "host_cache_disk_records",
-                "Checkpoint records in the host store's record directory.",
+                "Ready indexed checkpoint records in the host store's record directory.",
                 &self.host_disk_records,
             ),
             (
                 "host_cache_disk_bytes",
-                "Bytes of record files in the host store's record directory.",
+                "Logical bytes of ready indexed checkpoint records in the host store's record directory.",
                 &self.host_disk_bytes,
+            ),
+            (
+                "host_cache_disk_reserved_records",
+                "Uncommitted checkpoint records reserved against the disk cache budget.",
+                &self.host_disk_reserved_records,
+            ),
+            (
+                "host_cache_disk_reserved_bytes",
+                "Disk cache budget bytes reserved for uncommitted checkpoint records.",
+                &self.host_disk_reserved_bytes,
             ),
             (
                 "host_cache_outbound_bytes_per_second",
@@ -1136,6 +1441,26 @@ impl Metrics {
                 help,
                 value.load(Ordering::Relaxed),
             );
+        }
+        if self.host_pool_rates_present.load(Ordering::Acquire) {
+            let _ = writeln!(
+                text,
+                "# HELP flare_host_cache_pool_inbound_bytes_per_second Pool restore rate estimate used for source ranking."
+            );
+            let _ = writeln!(
+                text,
+                "# TYPE flare_host_cache_pool_inbound_bytes_per_second gauge"
+            );
+            for ((_, level), value) in flare_selene::levels::POOL_LEVELS
+                .iter()
+                .zip(&self.host_pool_inbound_rates)
+            {
+                let _ = writeln!(
+                    text,
+                    "flare_host_cache_pool_inbound_bytes_per_second{{level=\"{level}\"}} {}",
+                    value.load(Ordering::Relaxed)
+                );
+            }
         }
         for (name, help, value) in [
             (
@@ -1186,13 +1511,193 @@ pub(super) fn metric(text: &mut String, name: &str, kind: &str, help: &str, valu
     );
 }
 
+fn escape_prometheus_label(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn render_persistent_worker_metrics(
+    text: &mut String,
+    worker: &crate::execution::PersistentWorkerSnapshot,
+) {
+    let label = escape_prometheus_label(&worker.name);
+    let active = u8::from(worker.state.is_active());
+    let _ = writeln!(
+        text,
+        "# HELP flare_persistent_worker_active Whether the core's persistent GPU worker is actively running (1) or not (0).\n\
+         # TYPE flare_persistent_worker_active gauge\n\
+         flare_persistent_worker_active{{worker=\"{label}\"}} {active}\n\
+         # HELP flare_persistent_worker_sm_count Streaming multiprocessors partitioned for the persistent GPU worker.\n\
+         # TYPE flare_persistent_worker_sm_count gauge\n\
+         flare_persistent_worker_sm_count{{worker=\"{label}\"}} {}",
+        worker.worker_sm_count
+    );
+    if !worker.counters.is_empty() {
+        text.push_str(
+            "# HELP flare_persistent_worker_counter Raw 64-bit counter values reported by the persistent worker in mapped-host memory.\n\
+             # TYPE flare_persistent_worker_counter gauge\n",
+        );
+        for (index, value) in worker.counters.iter().enumerate() {
+            let _ = writeln!(
+                text,
+                "flare_persistent_worker_counter{{worker=\"{label}\",index=\"{index}\"}} {value}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "runtime-core")]
+fn render_async_transfer_metrics(
+    text: &mut String,
+    channels: &[std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>],
+) {
+    let snapshots: Vec<_> = channels.iter().map(|c| c.snapshot()).collect();
+    render_async_transfer_snapshots(text, &snapshots);
+}
+
+#[cfg(feature = "runtime-core")]
+fn render_async_transfer_snapshots(
+    text: &mut String,
+    snapshots: &[crate::async_transfer::AsyncTransferSnapshot],
+) {
+    text.push_str(
+        "# HELP flare_async_transfer_device_pool_bytes Mapped device pool capacity in bytes.\n\
+         # TYPE flare_async_transfer_device_pool_bytes gauge\n\
+         # HELP flare_async_transfer_host_pool_bytes Mapped pinned host pool capacity in bytes.\n\
+         # TYPE flare_async_transfer_host_pool_bytes gauge\n\
+         # HELP flare_async_transfer_submitted_cmds_total Validated commands enqueued on the channel.\n\
+         # TYPE flare_async_transfer_submitted_cmds_total counter\n\
+         # HELP flare_async_transfer_completed_cmds_total Completed commands on the channel.\n\
+         # TYPE flare_async_transfer_completed_cmds_total counter\n\
+         # HELP flare_async_transfer_canceled_cmds_total Canceled commands on the channel.\n\
+         # TYPE flare_async_transfer_canceled_cmds_total counter\n\
+         # HELP flare_async_transfer_rejected_cmds_total Rejected commands on the channel.\n\
+         # TYPE flare_async_transfer_rejected_cmds_total counter\n\
+         # HELP flare_async_transfer_bytes_disk_to_host_total Total direct-IO bytes read from storage into host pool.\n\
+         # TYPE flare_async_transfer_bytes_disk_to_host_total counter\n\
+         # HELP flare_async_transfer_bytes_host_to_dev_total Total Copy Engine bytes copied from host pool into device pool.\n\
+         # TYPE flare_async_transfer_bytes_host_to_dev_total counter\n\
+         # HELP flare_async_transfer_bytes_disk_to_dev_total Total fused direct-IO plus Copy Engine bytes transferred to device pool.\n\
+         # TYPE flare_async_transfer_bytes_disk_to_dev_total counter\n\
+         # HELP flare_async_transfer_last_error Most recent non-zero async transfer error code (0 when error-free).\n\
+         # TYPE flare_async_transfer_last_error gauge\n",
+    );
+    for s in snapshots {
+        let rank = s.rank;
+        let label = escape_prometheus_label(&s.name);
+        let _ = writeln!(
+            text,
+            "flare_async_transfer_device_pool_bytes{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_host_pool_bytes{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_submitted_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_completed_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_canceled_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_rejected_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_bytes_disk_to_host_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_bytes_host_to_dev_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_bytes_disk_to_dev_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_last_error{{channel=\"{label}\",rank=\"{rank}\"}} {}",
+            s.device_pool_bytes,
+            s.host_pool_bytes,
+            s.submitted_cmds,
+            s.completed_cmds,
+            s.canceled_cmds,
+            s.rejected_cmds,
+            s.bytes_disk_to_host,
+            s.bytes_host_to_dev,
+            s.bytes_disk_to_dev,
+            s.last_error,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn async_transfer_metrics_label_true_rank_ids_not_flat_vector_indices() {
+        use crate::async_transfer::{AsyncTransferSnapshot, ChannelState};
+
+        let make = |name: &str, rank: usize, submitted: u64| AsyncTransferSnapshot {
+            name: name.into(),
+            rank,
+            state: ChannelState::Running,
+            device_pool_bytes: 1024,
+            host_pool_bytes: 2048,
+            extent_count: 4,
+            submitted_cmds: submitted,
+            completed_cmds: submitted,
+            canceled_cmds: 0,
+            rejected_cmds: 0,
+            bytes_disk_to_host: 0,
+            bytes_host_to_dev: 0,
+            bytes_disk_to_dev: 0,
+            last_error: 0,
+        };
+        let snapshots = vec![
+            make("experts_a", 0, 11),
+            make("experts_b", 0, 22),
+            make("experts_a", 3, 33),
+        ];
+        let mut text = String::new();
+        render_async_transfer_snapshots(&mut text, &snapshots);
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_a\",rank=\"0\"} 11\n"
+        ));
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_b\",rank=\"0\"} 22\n"
+        ));
+        assert!(text.contains(
+            "flare_async_transfer_submitted_cmds_total{channel=\"experts_a\",rank=\"3\"} 33\n"
+        ));
+        assert!(!text.contains("rank=\"1\""));
+        assert!(!text.contains("rank=\"2\""));
+    }
+
+    #[test]
+    fn checkpoint_metrics_report_capture_roles_rejection_reasons_work_and_reservations() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        metrics.scheduler(SchedulerStats {
+            checkpoint_anchor_captures: 2,
+            checkpoint_message_captures: 3,
+            checkpoint_endpoint_captures: 4,
+            checkpoint_skip_unknown_cost: 5,
+            checkpoint_skip_work_budget: 6,
+            checkpoint_skip_storage: 7,
+            checkpoint_extra_work_ns: 800,
+            checkpoint_anchor_guards: 1,
+            ..Default::default()
+        });
+        metrics.copyout_headroom_deferrals.fetch_add(9, Ordering::Relaxed);
+        let text = metrics.render();
+        for expected in [
+            "flare_checkpoint_captures_total{role=\"anchor\"} 2\n",
+            "flare_checkpoint_captures_total{role=\"message\"} 3\n",
+            "flare_checkpoint_captures_total{role=\"endpoint\"} 4\n",
+            "flare_checkpoint_skips_total{reason=\"unknown_cost\"} 5\n",
+            "flare_checkpoint_skips_total{reason=\"work_budget\"} 6\n",
+            "flare_checkpoint_skips_total{reason=\"storage\"} 7\n",
+            "flare_checkpoint_extra_work_nanoseconds_total 800\n",
+            "flare_checkpoint_anchor_reservations 1\n",
+            "flare_host_cache_copyout_headroom_deferrals_total 9\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+    }
+
     #[test]
     fn host_outcomes_and_capacity_have_bounded_labels_and_cost_histograms() {
-        use flare_selene::{HostHit, StoreOutcome, StoreReason, Tier};
+        use flare_selene::{StoreOutcome, StoreReason};
         use crate::offload::LookupOutcome;
         let metrics = Metrics::new(0, 0, 0, 16);
         for outcome in [
@@ -1214,31 +1719,7 @@ mod tests {
         ] {
             metrics.host_store_outcome(outcome);
         }
-        let key = crate::cache::PrefixKey {
-            consumed_tokens: 1024,
-            digest: [0; 16],
-        };
-        let chain = flare_selene::index::Match {
-            key,
-            consumed_tokens: 1024,
-            resident_tokens: 0,
-            nodes: vec![key],
-            skip_pages: 0,
-            pages: 16,
-        };
-        metrics.host_lookup_cost(
-            &HostHit {
-                key,
-                consumed_tokens: 1024,
-                resident_tokens: 0,
-                pages: 16,
-                bytes: 1 << 20,
-                tier: Tier::Nvme,
-                estimated_seconds: 0.001,
-                chain,
-            },
-            1024.0,
-        );
+        metrics.host_lookup_cost(1024, 0.001, 1.0);
         metrics.scheduler(SchedulerStats {
             snapshot_capacity: 256,
             ..Default::default()
@@ -1267,23 +1748,15 @@ mod tests {
     }
 
     #[test]
-    fn history_metric_reports_the_serving_setting() {
-        for history_drafts in [false, true] {
-            let metrics = Metrics { history_drafts, ..Default::default() };
-            assert!(metrics.render().contains(&format!("flare_history_drafts_enabled {}\n", u8::from(history_drafts))));
-        }
-    }
-
-    #[test]
     fn readiness_metrics_retain_raw_gpu_time_and_count_only_measured_waits() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut timing = crate::execution::ExecutionTiming::default();
         timing.gpu_ns[0] = Some(10_000);
         timing.gpu_ns[1] = Some(9_000);
-        metrics.replay_completed(timing);
+        metrics.replay_completed(0, timing, 0);
         let bytes = [1000u64, 3000, 3100].into_iter().flat_map(u64::to_ne_bytes).collect::<Vec<_>>();
         timing.readiness = Some(crate::execution::ReadinessIntervals::decode(&bytes).unwrap());
-        metrics.replay_completed(timing);
+        metrics.replay_completed(0, timing, 0);
         let snapshot = metrics.snapshot(false);
         assert_eq!(snapshot.replay_gpu_ns, 20_000);
         assert_eq!(snapshot.replay_readiness_wait_ns, 2_000);
@@ -1315,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn speculative_metrics_preserve_depth_source_and_clipped_progress() {
+    fn speculative_metrics_preserve_depth_and_clipped_progress() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut records = vec![CompletionRecord::default(); 4];
         records[2] = CompletionRecord {
@@ -1325,7 +1798,7 @@ mod tests {
                 emitted_count: 2,
                 offered_drafts: 7,
                 accepted_drafts: 2,
-                copy_offered_mask: 0b101,
+                copy_offered_mask: 0,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1341,13 +1814,14 @@ mod tests {
             "flare_speculative_gpu_nanoseconds_total{batch=\"1\",width=\"8\"} 1000",
             "flare_speculative_emitted_tokens_total{batch=\"1\",width=\"8\"} 2",
             "flare_speculative_offered_drafts_total{batch=\"1\",width=\"8\"} 7",
-            "flare_speculative_drafts_total{depth=\"1\",source=\"copy\",outcome=\"accepted\"} 1",
+            "flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"accepted\"} 1",
             "flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 1",
-            "flare_speculative_drafts_total{depth=\"3\",source=\"copy\",outcome=\"offered\"} 1",
-            "flare_speculative_drafts_total{depth=\"3\",source=\"copy\",outcome=\"accepted\"} 0",
+            "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 1",
+            "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0",
         ] {
             assert!(text.lines().any(|value| value == line), "{line}");
         }
+        assert!(!text.contains("source=\"copy\""));
     }
 
     #[test]
@@ -1477,7 +1951,19 @@ mod tests {
             per_rank_records: [9, 10],
             abandoned_stores: 11,
             held: [3, 4],
-            dropped: [1, 2, 3, 4, 5, 6],
+            dropped: [1, 2, 3, 4, 5, 6, 7, 8],
+            refusal_drops: [1, 2, 3, 4, 5],
+            root_records: [[1, 2], [3, 4]],
+            deeper_link_records: [5, 6],
+            deeper_link_pages: [50, 60],
+            root_pages: [[10, 20], [30, 40]],
+            retirement_paths: 2,
+            retirement_ns: 1_250_000_000,
+            retirement_latency_buckets: [0, 0, 0, 1, 2, 2, 2, 2],
+            disk_records: 4,
+            disk_bytes: 4096,
+            disk_reserved_records: 2,
+            disk_reserved_bytes: 2048,
             outbound_rate: 2.5e9,
             ..StoreStats::default()
         });
@@ -1493,10 +1979,18 @@ mod tests {
             ("host_cache_slots_in_use", 3),
             ("host_cache_slots_total", 8),
             ("host_cache_intake_slots", 2),
+            ("host_cache_disk_records", 4),
+            ("host_cache_disk_bytes", 4096),
+            ("host_cache_disk_reserved_records", 2),
+            ("host_cache_disk_reserved_bytes", 2048),
         ] {
             assert!(text.contains(&format!("# TYPE flare_{name} gauge\n")));
             assert!(text.contains(&format!("\nflare_{name} {value}\n")));
         }
+        assert!(
+            !text.contains("flare_host_cache_pool_inbound_bytes_per_second"),
+            "non-pooled store must omit pool inbound rate gauges"
+        );
         assert!(text.contains("flare_host_cache_lookups_total 4\n"));
         assert!(text.contains("flare_host_cache_hits_total 1\n"));
         assert!(text.contains("flare_host_cache_reused_tokens_total 640\n"));
@@ -1510,6 +2004,26 @@ mod tests {
         assert!(text.contains("flare_host_cache_per_rank_records_total{tier=\"dram\"} 9\n"));
         assert!(text.contains("flare_host_cache_per_rank_records_total{tier=\"nvme\"} 10\n"));
         assert!(text.contains("flare_host_cache_abandoned_stores_total 11\n"));
+        for (tier, name) in ["dram", "pool"].into_iter().enumerate() {
+            for (metric, value) in [
+                ("deeper_link_records", 5 + tier),
+                ("deeper_link_pages", (5 + tier) * 10),
+            ] {
+                assert!(text.contains(&format!(
+                    "flare_host_cache_{metric}_total{{tier=\"{name}\"}} {value}\n"
+                )));
+            }
+            for (reason, label) in ["first", "no_held_ancestor"].into_iter().enumerate() {
+                let records = (tier * flare_selene::RootReason::COUNT + reason + 1) as u64;
+                assert!(text.contains(&format!(
+                    "flare_host_cache_root_records_total{{tier=\"{name}\",reason=\"{label}\"}} {records}\n"
+                )));
+                assert!(text.contains(&format!(
+                    "flare_host_cache_root_pages_total{{tier=\"{name}\",reason=\"{label}\"}} {}\n",
+                    records * 10
+                )));
+            }
+        }
         assert!(text.contains("flare_host_cache_rows_thinned_total{tier=\"dram\"} 5\n"));
         assert!(text.contains("flare_host_cache_rows_thinned_total{tier=\"nvme\"} 6\n"));
         for reason in [
@@ -1519,20 +2033,34 @@ mod tests {
                 "flare_host_cache_retry_abandoned_total{{reason=\"{reason}\"}} 0\n"
             )));
         }
+        assert!(text.contains("# TYPE flare_host_cache_retirement_seconds histogram\n"));
+        assert!(text.contains("flare_host_cache_retirement_seconds_bucket{le=\"0.5\"} 1\n"));
+        assert!(text.contains("flare_host_cache_retirement_seconds_bucket{le=\"+Inf\"} 2\n"));
+        assert!(text.contains("flare_host_cache_retirement_seconds_count 2\n"));
+        assert!(text.contains("flare_host_cache_retirement_seconds_sum 1.25\n"));
+        assert!(text.contains("flare_host_cache_retirement_paths_total 2\n"));
+        assert!(text.contains("flare_host_cache_retirement_nanoseconds_total 1250000000\n"));
+        assert!(!text.contains("flare_host_cache_replay_tokens_total"));
         assert!(text.contains("# TYPE flare_host_cache_parked_records gauge\n"));
         assert!(text.contains("flare_host_cache_parked_records 2\n"));
+        for (i, reason) in ["invalid", "unlinked", "oversize", "budget", "inflight"].iter().enumerate() {
+            assert!(text.contains(&format!("flare_host_cache_pool_refusal_drops_total{{reason=\"{reason}\"}} {}\n", i + 1)));
+        }
         for (i, tier) in ["dram", "nvme"].into_iter().enumerate() {
             assert!(text.contains(&format!(
                 "flare_host_cache_held_total{{tier=\"{tier}\"}} {}\n",
                 i + 3
             )));
-            for (j, reason) in ["end_of_chain", "oversize", "io_error"]
-                .into_iter()
-                .enumerate()
+            for (reason, value) in [
+                ("end_of_chain", i * 3 + 1),
+                ("oversize", i * 3 + 2),
+                ("io_error", i * 3 + 3),
+                ("pool_refused", 7 + i),
+            ]
             {
                 assert!(text.contains(&format!(
                     "flare_host_cache_dropped_total{{tier=\"{tier}\",reason=\"{reason}\"}} {}\n",
-                    i * 3 + j + 1
+                    value
                 )));
             }
         }
@@ -1553,6 +2081,106 @@ mod tests {
             9
         );
     }
+    #[test]
+    fn persistent_worker_prometheus_metrics_render_only_when_present() {
+        use crate::execution::{PersistentWorkerReader, PersistentWorkerSnapshot, WorkerState};
+        use std::sync::{Arc, Mutex};
+
+        let mut metrics = Metrics::new(0, 0, 0, 16);
+        let without_worker = metrics.render();
+        assert!(!without_worker.contains("flare_persistent_worker_"));
+
+        let state = Arc::new(Mutex::new(PersistentWorkerSnapshot {
+            name: "sm103_expert_mover".into(),
+            worker_sm_count: 8,
+            state: WorkerState::Running,
+            counters: vec![12, 4096, 1, 3, (2u64 << 32) | 19, 95, 5, 16],
+        }));
+        let state_ref = Arc::clone(&state);
+        metrics.persistent_worker = Some(PersistentWorkerReader::new(Arc::new(move || {
+            state_ref.lock().unwrap().clone()
+        })));
+
+        let text = metrics.render();
+        for expected in [
+            "# TYPE flare_persistent_worker_active gauge\n",
+            "flare_persistent_worker_active{worker=\"sm103_expert_mover\"} 1\n",
+            "# TYPE flare_persistent_worker_sm_count gauge\n",
+            "flare_persistent_worker_sm_count{worker=\"sm103_expert_mover\"} 8\n",
+            "# TYPE flare_persistent_worker_counter gauge\n",
+            "flare_persistent_worker_counter{worker=\"sm103_expert_mover\",index=\"0\"} 12\n",
+            "flare_persistent_worker_counter{worker=\"sm103_expert_mover\",index=\"1\"} 4096\n",
+            "flare_persistent_worker_counter{worker=\"sm103_expert_mover\",index=\"7\"} 16\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+
+        // Transitioning to Draining/Stopped flips active gauge to 0 and preserves label escaping.
+        {
+            let mut snap = state.lock().unwrap();
+            snap.state = WorkerState::Stopped;
+            snap.name = "custom\"worker".into();
+            snap.counters.clear();
+        }
+        let stopped = metrics.render();
+        assert!(stopped.contains("flare_persistent_worker_active{worker=\"custom\\\"worker\"} 0\n"));
+        assert!(stopped.contains("flare_persistent_worker_sm_count{worker=\"custom\\\"worker\"} 8\n"));
+        assert!(!stopped.contains("flare_persistent_worker_counter{"));
+    }
+
+    #[test]
+    fn pool_inbound_rates_render_only_when_present() {
+        let metrics = Metrics::new(10, 64, 0, 8);
+        metrics.store(StoreStats {
+            inbound_rate: 1.5e9,
+            pool_inbound_rates: None,
+            ..StoreStats::default()
+        });
+        let unpooled = metrics.render();
+        assert!(unpooled.contains("flare_host_cache_inbound_bytes_per_second 1500000000\n"));
+        assert!(!unpooled.contains("flare_host_cache_pool_inbound_bytes_per_second"));
+
+        metrics.store(StoreStats {
+            inbound_rate: 1.5e9,
+            pool_inbound_rates: Some([2.0e10, 1.8e10, 3.0e9, 4.0e8]),
+            ..StoreStats::default()
+        });
+        let pooled = metrics.render();
+        for expected in [
+            "# HELP flare_host_cache_pool_inbound_bytes_per_second Pool restore rate estimate used for source ranking.\n",
+            "# TYPE flare_host_cache_pool_inbound_bytes_per_second gauge\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"neighbour_gpu\"} 20000000000\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"host_dram\"} 18000000000\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"host_nvme\"} 3000000000\n",
+            "flare_host_cache_pool_inbound_bytes_per_second{level=\"remote_nvme\"} 400000000\n",
+            "flare_host_cache_inbound_bytes_per_second 1500000000\n",
+        ] {
+            assert!(pooled.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn spill_skipped_unprofitable_metrics_and_store_reason_render() {
+        let metrics = Metrics::new(10, 64, 0, 8);
+        metrics.host_store_outcome(flare_selene::StoreOutcome::Unprofitable);
+        metrics.store(StoreStats {
+            spill_skipped_unprofitable: [3, 5],
+            spill_skipped_unprofitable_bytes: [1024, 4096],
+            ..StoreStats::default()
+        });
+        let text = metrics.render();
+        for expected in [
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_total counter\n",
+            "# TYPE flare_host_cache_spill_skipped_unprofitable_bytes_total counter\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"nvme\"} 3\n",
+            "flare_host_cache_spill_skipped_unprofitable_total{tier=\"pool\"} 5\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"nvme\"} 1024\n",
+            "flare_host_cache_spill_skipped_unprofitable_bytes_total{tier=\"pool\"} 4096\n",
+            "flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1561,17 +2189,17 @@ fn sixteen_width_metrics_include_fifteenth_draft() {
     let metrics = Metrics::new(0, 0, 0, 16);
     let record = CompletionRecord { status: 1,
         vector: Some(crate::execution::TokenVector { verification_width: 16, emitted_count: 16,
-            offered_drafts: 15, accepted_drafts: 15, copy_offered_mask: 1 << 14,
+            offered_drafts: 15, accepted_drafts: 15, copy_offered_mask: 0,
             ..Default::default() }), ..Default::default() };
     metrics.speculative_completed(1, 16, 15, 1000, &[record]);
     let text = metrics.render();
     assert!(text.contains("flare_speculative_rounds_total{batch=\"1\",width=\"16\"} 1"));
-    assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"copy\",outcome=\"accepted\"} 1"));
+    assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 1"));
 }
 
 #[cfg(test)]
 #[test]
-fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
+fn core_capacity_sizes_metrics_to_declared_draft_depth() {
     for capacity in [8, 13, 16, 32, 65] {
         let metrics = Metrics::new(0, 0, 0, capacity);
         let drafts = capacity - 1;
@@ -1584,7 +2212,6 @@ fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
         metrics.speculative_completed(1, capacity, drafts, 1000, &[record]);
         assert_eq!(metrics.speculative[0].len(), capacity);
         assert_eq!(metrics.draft_sources.len(), drafts);
-        assert_eq!(metrics.draft_sources[drafts - 1][0][1].load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.draft_sources[drafts - 1][1][1].load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
 }

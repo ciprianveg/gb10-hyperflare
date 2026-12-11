@@ -115,17 +115,22 @@ def test_compiler_pools_leave_host_headroom(pools, gib):
     assert pools * workers * (2 << 30) + (8 << 30) <= gib << 30
 
 
-def test_insufficient_host_ram_fails_before_workers_start():
-    with pytest.raises(MemoryError, match="available host memory"):
-        worker_limit(8, pools=4, available=15 << 30)
+@pytest.mark.parametrize("limit,pools,available", [
+    (8, 4, 15 << 30),
+    (1, 16, 19903 << 20),
+    (8, 16, 19903 << 20),
+    (8, 16, 7 << 30),
+    (8, 16, 0),
+])
+def test_low_host_ram_keeps_one_compiler_per_pool(limit, pools, available):
+    assert worker_limit(limit, pools=pools, available=available) == 1
 
 
 def test_unified_memory_budgets_host_and_device_storage_together():
     assert worker_limit(8, available=24 << 30) == 8
     assert worker_limit(8, available=24 << 30, device_bytes=2 << 30) == 4
     assert worker_limit(8, pools=2, available=24 << 30, device_bytes=2 << 30) == 2
-    with pytest.raises(MemoryError, match="available host memory"):
-        worker_limit(8, available=11 << 30, device_bytes=2 << 30)
+    assert worker_limit(8, available=11 << 30, device_bytes=2 << 30) == 1
 
 
 @pytest.mark.parametrize("platform", ["posix", "nt"])
@@ -218,6 +223,17 @@ def test_discrete_small_workloads_keep_a_positive_race_budget_without_workers(mo
     assert host_memory.tuning_limits("cuda:0", 0, headroom_bytes=1 << 30) == (0, 1)
 
 
+@pytest.mark.parametrize("race_budget,expected_race", [(None, 512 << 20), (1 << 20, 1 << 20)])
+def test_discrete_tuning_keeps_one_worker_per_rank_with_low_host_ram(monkeypatch, race_budget, expected_race):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (4 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 19903 << 20)
+    assert host_memory.tuning_limits("cuda:0", 1, pools=16,
+        headroom_bytes=1 << 30, race_budget=race_budget) == (1, expected_race)
+
+
 @pytest.mark.parametrize("pools", [1, 2, 4])
 @pytest.mark.parametrize("headroom", [0, 16 << 30])
 @pytest.mark.parametrize("race_budget", [None, 1 << 20, 64 << 30])
@@ -236,3 +252,152 @@ def test_tuning_races_and_compilers_share_one_ram_budget(monkeypatch, pools, hea
         assert race <= race_budget
     if race_budget == 1 << 20:
         assert race == race_budget
+
+
+@pytest.mark.parametrize("total_gib,pools,available_mib,headroom_mib,expected_scratch_mib,expected_workers", [
+    # 8 GiB unified SoC with ~520 MiB free (e.g. Gemma 4 E4B): positive scratch; 0 extra workers
+    # (TuningSession enforces at least 1 subprocess on integrated GPUs when workers are enabled).
+    (7.37, 1, 520, 128, 264, 0),
+    # 8 GiB unified SoC with ~1980 MiB free (e.g. Gemma 4 E2B): 1 tuning worker at 1 GiB/worker.
+    (7.37, 1, 1980, 128, 1724, 1),
+    # Exact 16 GiB boundary still uses the small-SoC tier (3840 - 960 = 2880 MiB -> 2 workers).
+    (16, 1, 4096, 128, 3840, 2),
+    # Multiple local pools divide available memory after the shared OS floor.
+    (16, 2, 4096, 128, 1856, 1),
+])
+def test_small_integrated_tuning_and_scratch_scale_down(
+    monkeypatch, total_gib, pools, available_mib, headroom_mib, expected_scratch_mib, expected_workers
+):
+    import torch
+
+    available = available_mib << 20
+    total = int(total_gib * (1 << 30))
+    headroom = headroom_mib << 20
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, total))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+    assert host_memory.candidate_scratch_limit(0, pools=pools, headroom_bytes=headroom) == expected_scratch_mib << 20
+    workers, race = host_memory.tuning_limits("cuda:0", 8, pools=pools, headroom_bytes=headroom)
+    assert workers == expected_workers
+    assert race == (expected_scratch_mib << 20) // 4
+
+
+@pytest.mark.parametrize("available_mib,headroom_mib", [
+    # At or below 128 MiB OS floor + 128 MiB tuning growth (usable <= 0).
+    (256, 0),
+    # Explicit reserve/headroom is honored verbatim on small integrated SoCs.
+    (1500, 1400),
+])
+def test_small_integrated_tuning_still_rejects_insufficient_memory_and_honors_explicit_headroom(
+    monkeypatch, available_mib, headroom_mib
+):
+    import torch
+
+    available = available_mib << 20
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, 8 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+    assert host_memory.candidate_scratch_limit(0, headroom_bytes=headroom_mib << 20) == 0
+    with pytest.raises(MemoryError, match="available shared memory"):
+        host_memory.tuning_limits("cuda:0", 6, headroom_bytes=headroom_mib << 20)
+
+
+def test_tuning_boundary_keeps_large_integrated_windows_and_16gib_discrete_unchanged(monkeypatch):
+    import torch
+
+    # > 16 GiB Linux integrated (even 1 byte above) keeps the 8 GiB OS floor and 1 GiB tuning growth.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (8 << 30, (16 << 30) + 1))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 8 << 30)
+    with pytest.raises(MemoryError, match="9216 MiB"):
+        host_memory.tuning_limits("cuda:0", 8)
+
+    # Windows WDDM iGPU reporting <= 16 GiB GPU budget keeps the full 8 GiB OS floor and 1 GiB growth.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (8 << 30, 16 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 8 << 30)
+    with pytest.raises(MemoryError, match="9216 MiB"):
+        host_memory.tuning_limits("cuda:0", 8)
+
+    # 16 GiB discrete GPU keeps the 1 GiB discrete tuning growth unchanged.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (2 << 30, 16 << 30))
+    assert host_memory.candidate_scratch_limit(0, headroom_bytes=512 << 20) == 512 << 20
+
+
+@pytest.mark.parametrize(
+    ("requested_workers", "default_workers", "expected_configured", "expected_final"),
+    [
+        (None, 4, [None, 1], 1),
+        (None, 0, [None], 0),
+        (4, 4, [4, 1], 1),
+    ],
+)
+def test_integrated_tuning_keeps_one_worker_when_small_soc_limit_is_zero(
+    monkeypatch, requested_workers, default_workers, expected_configured, expected_final,
+):
+    from contextlib import nullcontext
+    import torch
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    configured = []
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix", cpu_count=lambda: 8))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda ordinal: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(torch.cuda, "device", lambda ordinal: nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator.memory, "empty_host_cache", lambda: None)
+    monkeypatch.setattr("ignition.preparation.tuning.release_unused", lambda: None)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (520 << 20, 8 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 520 << 20)
+
+    session = object.__new__(RecordedPreparationSession)
+    session._require_collecting = lambda: None
+    session._recorded_requests = {
+        "req": SimpleNamespace(
+            name="req",
+            plan=SimpleNamespace(
+                component_id="c",
+                selection=SimpleNamespace(source="cache", config=1),
+                contract=SimpleNamespace(config_payload=lambda cfg: SimpleNamespace(to_dict=lambda: {})),
+            ),
+        ),
+    }
+    session.is_cancelled = lambda: False
+    session.tuning_replica = None
+    session._replica_coordinator = None
+    session.autotune = True
+    session._coordinator = None
+    session.device = SimpleNamespace(ordinal=0, identity=None)
+    session._reserve_scratch = lambda reqs: {}
+    session.requested_compile_workers = requested_workers
+    session.compile_workers = default_workers
+
+    def set_workers(count):
+        configured.append(count)
+        session.compile_workers = default_workers if count is None else count
+
+    session.configure_compile_workers = set_workers
+    session.headroom_bytes = 128 << 20
+    session.race_budget = None
+    session._jobs = lambda reqs: []
+    session._tuning_clocks = lambda: nullcontext()
+    session._scratch_arena = None
+    session._finalizers = []
+    session.synchronize = lambda: None
+    session._workload_schema = 1
+    session.namespace = SimpleNamespace(to_dict=lambda: {})
+    session.autotune_effort = "default"
+    session.native_dense_activations = False
+    session._benchmark_resources = {}
+    session._benchmark_restorers = {}
+    session._restore_benchmark_resources = lambda: None
+    session._search_limits = {}
+
+    session.tune()
+    assert configured == expected_configured
+    assert session.compile_workers == expected_final
+    assert session.race_budget == 66 << 20

@@ -130,12 +130,22 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Ok(8192)), None],
+                invalidated: false,
                 path: Some(third.clone()),
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(3), 1, Err(invalid("no space")));
+        transport.record(
+            Kind::Stored,
+            JobId(3),
+            1,
+            Err(invalid("no space")),
+            Duration::ZERO,
+        );
         match events(&mut transport, 1).as_slice() {
             [
                 TransportEvent::StoreInvalidated {
@@ -157,12 +167,16 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Err(invalid("short write"))), None],
+                invalidated: false,
                 path: Some(fourth.clone()),
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(4), 1, Ok(8192));
+        transport.record(Kind::Stored, JobId(4), 1, Ok(8192), Duration::ZERO);
         let (tag, payload) = reply(&mut peer);
         let mut reader = Reader(&payload);
         let internal = reader.u64().unwrap();
@@ -192,12 +206,16 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Err(invalid("no space"))), None],
+                invalidated: false,
                 path: Some(sixth.clone()),
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(6), 1, Ok(8192));
+        transport.record(Kind::Stored, JobId(6), 1, Ok(8192), Duration::ZERO);
         let (tag, payload) = reply(&mut peer);
         let mut reader = Reader(&payload);
         let internal = reader.u64().unwrap();
@@ -230,12 +248,22 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Stored,
                 results: vec![Some(Err(invalid("write failed"))), None],
+                invalidated: false,
                 path: Some(seventh.clone()),
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(7), 1, Err(invalid("disk full")));
+        transport.record(
+            Kind::Stored,
+            JobId(7),
+            1,
+            Err(invalid("disk full")),
+            Duration::ZERO,
+        );
         assert!(matches!(
             events(&mut transport, 1).as_slice(),
             [TransportEvent::Stored {
@@ -294,8 +322,8 @@ use std::net::TcpListener;
                 _lock: lock,
             };
             let outcome = peer.run();
-            let shutdown = peer.shutdown();
-            if shutdown.is_err() {
+            let (drained, shutdown) = peer.shutdown();
+            if !drained {
                 std::mem::forget(peer);
             }
             outcome.and(shutdown)
@@ -313,7 +341,29 @@ use std::net::TcpListener;
         transport
             .truncate(JobId(2), kept_ours.clone(), 4096)
             .unwrap();
-        let mut events = events(&mut transport, 2);
+        let capture = key(134, 0x5a);
+        let header = Header::new(
+            &[geometry(64, &[("kv", 4096)], 4096)],
+            [7; 32],
+            [2; 16],
+            capture,
+            Some(key(128, 0x5a)),
+            [0; 16],
+            0,
+            SystemTime::now(),
+        )
+        .unwrap()
+        .with_capture_role(crate::CaptureRole::Endpoint);
+        let file = record::file_name(&capture);
+        transport
+            .store_empty(
+                JobId(3),
+                header.clone(),
+                zero_directory.join(record::temporary_name(&capture)),
+                zero_directory.join(&file),
+            )
+            .unwrap();
+        let mut events = events(&mut transport, 3);
         events.sort_by_key(|event| Kind::of(event).1);
         assert!(matches!(
             events.as_slice(),
@@ -326,8 +376,21 @@ use std::net::TcpListener;
                     id: JobId(2),
                     result: Ok(())
                 },
+                TransportEvent::Stored {
+                    id: JobId(3),
+                    result: Ok(_),
+                    ..
+                },
             ]
         ));
+        for (directory, fingerprint) in [(&zero_directory, [2; 16]), (&peer_directory, [3; 16])] {
+            let bytes = std::fs::read(directory.join(&file)).unwrap();
+            assert_eq!(bytes.len() as u64, header.length(false));
+            let stored = Header::decode(&bytes).unwrap();
+            assert_eq!(stored.parent, header.parent);
+            assert_eq!(stored.capture_role(), crate::CaptureRole::Endpoint);
+            assert_eq!(stored.fingerprint, fingerprint);
+        }
         assert!(!ours.exists() && !theirs.exists());
         assert_eq!(std::fs::metadata(&kept_ours).unwrap().len(), 4096);
         assert_eq!(std::fs::metadata(&kept_theirs).unwrap().len(), 4096);
@@ -389,7 +452,9 @@ use std::net::TcpListener;
         // caller must retain the transport rather than release its staging
         // under copies that may still run.
         peer.link.fail(invalid("rank zero closed the connection"));
-        assert!(peer.shutdown().is_err());
+        let (drained, result) = peer.shutdown();
+        assert!(drained, "staged transport drained cleanly despite broken link");
+        assert!(result.is_err(), "cannot report CLOSED over broken link");
         drop(zero);
     }
 
@@ -402,8 +467,12 @@ use std::net::TcpListener;
             Pending {
                 kind: Kind::Unlinked,
                 results: vec![Some(Ok(0)), None],
+                invalidated: false,
                 path: None,
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
                 started: Instant::now() - JOB_TIMEOUT - Duration::from_secs(1),
             },
         );
@@ -554,20 +623,39 @@ use std::net::TcpListener;
             id: JobId(11),
             error: invalid("partial store"),
         };
-        let (kind, id, result) = Kind::of(&event);
-        let frame = encode_event(kind, id, &result);
-        let (kind, id, result) = decode_event(&frame[5..]).unwrap();
+        let (kind, id, result, excluded_wait) = Kind::of(&event);
+        let frame = encode_event_with_wait(kind, id, &result, excluded_wait);
+        let (kind, id, result, decoded_wait) = decode_event_with_wait(&frame[5..]).unwrap();
+        assert_eq!(decoded_wait, Duration::ZERO);
         assert!(matches!(
-            kind.event(id, result),
+            kind.event(id, result, decoded_wait),
             TransportEvent::StoreInvalidated { id: JobId(11), .. }
         ));
-        for result in [Ok(42u64), Err(invalid("disk full"))] {
+        let fetched_frame = encode_event_with_wait(
+            Kind::Fetched,
+            JobId(12),
+            &Ok(4096),
+            Duration::from_millis(123),
+        );
+        let (fkind, fid, fresult, fwait) = decode_event_with_wait(&fetched_frame[5..]).unwrap();
+        assert_eq!((fkind, fid, fresult.unwrap(), fwait), (Kind::Fetched, JobId(12), 4096, Duration::from_millis(123)));
+        for result in [
+            Ok(42u64),
+            Err(invalid("disk full")),
+            Err(Error::caused_by(
+                "rank 1: page checksum mismatch",
+                invalid("page checksum mismatch").with_record_read(),
+            )),
+        ] {
             let frame = encode_event(Kind::Fetched, JobId(9), &result);
             let (kind, id, decoded) = decode_event(&frame[5..]).unwrap();
             assert_eq!((kind, id), (Kind::Fetched, JobId(9)));
             match (result, decoded) {
                 (Ok(a), Ok(b)) => assert_eq!(a, b),
-                (Err(a), Err(b)) => assert!(b.to_string().contains(&a.to_string())),
+                (Err(a), Err(b)) => {
+                    assert!(b.to_string().contains(&a.to_string()));
+                    assert_eq!(a.is_record_read(), b.is_record_read());
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -593,6 +681,43 @@ use std::net::TcpListener;
     }
 
 #[test]
+fn record_read_failure_survives_rank_events_and_aggregation() {
+    let results = [
+        Err(invalid("copy cancelled")),
+        Err(invalid("page checksum mismatch").with_record_read()),
+    ]
+    .into_iter()
+    .map(|result| {
+        let frame = encode_event(Kind::Fetched, JobId(9), &result);
+        let (kind, id, result) = decode_event(&frame[5..]).unwrap();
+        assert_eq!((kind, id), (Kind::Fetched, JobId(9)));
+        Some(result)
+    })
+    .collect();
+    let mut transport = Sharded::new(staged(), Vec::new()).unwrap();
+    transport.finish(
+        JobId(9),
+        Pending {
+            kind: Kind::Fetched,
+            results,
+            invalidated: false,
+            path: None,
+            cleanup: None,
+            max_active: Duration::ZERO,
+            saw_excluded_wait: false,
+            header: None,
+            started: Instant::now(),
+        },
+    );
+    assert!(matches!(
+        &transport.events[..],
+        [TransportEvent::Fetched { id: JobId(9), result: Err(error), .. }]
+            if error.is_record_read() && error.to_string().contains("rank 1: page checksum mismatch")
+    ));
+    transport.close().unwrap();
+}
+
+#[test]
 fn space_pressure_survives_rank_events_and_aggregation() {
     for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
         let frame = encode_event(
@@ -608,8 +733,12 @@ fn space_pressure_survives_rank_events_and_aggregation() {
             Pending {
                 kind,
                 results: vec![Some(result)],
+                invalidated: false,
                 path: None,
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
                 started: Instant::now(),
             },
         );
@@ -618,4 +747,331 @@ fn space_pressure_survives_rank_events_and_aggregation() {
         );
         transport.close().unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_readable_wakes_promptly_on_incoming_frame() {
+    let (a, b) = connected();
+    let mut reader = Link::new(a).unwrap();
+    let mut writer = Link::new(b).unwrap();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        writer.send(&Writer::new(CLOSE).finish()).unwrap();
+        writer
+    });
+    let started = Instant::now();
+    reader.wait_readable(Duration::from_millis(500));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "wait_readable took {elapsed:?} instead of waking on incoming data"
+    );
+    let _writer = sender.join().unwrap();
+    assert_eq!(reader.receive().unwrap(), Some((CLOSE, Vec::new())));
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_readable_waits_out_timeout_when_idle() {
+    let (a, b) = connected();
+    let mut reader = Link::new(a).unwrap();
+    let mut writer = Link::new(b).unwrap();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        writer.send(&Writer::new(CLOSE).finish()).unwrap();
+        writer
+    });
+    let started = Instant::now();
+    reader.wait_readable(Duration::from_millis(25));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(15) && elapsed < Duration::from_millis(75),
+        "wait_readable returned after {elapsed:?} instead of waiting out its 25 ms timeout"
+    );
+    assert_eq!(reader.receive().unwrap(), None);
+    let _writer = sender.join().unwrap();
+    assert_eq!(reader.receive().unwrap(), Some((CLOSE, Vec::new())));
+}
+
+#[test]
+fn agree_prunes_page_only_leaves_after_row_intersection() {
+    let dir = PathBuf::from("agree-test");
+    let k1 = key(64, 1);
+    let k2 = key(128, 2);
+    let h1 = Header::new(
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        [7; 32],
+        [2; 16],
+        k1,
+        None,
+        [0; 16],
+        1,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let h2 = Header::new(
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        [7; 32],
+        [2; 16],
+        k2,
+        Some(k1),
+        [0; 16],
+        1,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let scanned = vec![
+        Scanned {
+            path: dir.join("1.ckpt"),
+            header: h1.clone(),
+            row: true,
+            bytes: h1.length(true),
+            modified: SystemTime::now(),
+        },
+        Scanned {
+            path: dir.join("2.ckpt"),
+            header: h2.clone(),
+            row: true,
+            bytes: h2.length(true),
+            modified: SystemTime::now(),
+        },
+    ];
+    let mut peer = HashMap::new();
+    peer.insert(k1, (shape(&h1).unwrap(), true));
+    // Peer lacks k2's row: intersecting drops k2's row, leaving k2 as a page-only leaf.
+    peer.insert(k2, (shape(&h2).unwrap(), false));
+    let agreed = agree(&scanned, &[peer]).unwrap();
+    assert_eq!(agreed.get(&k1), Some(&true));
+    assert!(!agreed.contains_key(&k2), "page-only leaf must be pruned");
+}
+
+fn insert_pending_store(
+    transport: &mut Sharded,
+    id: JobId,
+    rank0: Result<u64>,
+    path: PathBuf,
+) {
+    transport.pending.insert(
+        (Kind::Stored, id),
+        Pending {
+            kind: Kind::Stored,
+            results: vec![Some(rank0), None],
+            invalidated: false,
+            path: Some(path),
+            cleanup: None,
+            max_active: Duration::ZERO,
+            saw_excluded_wait: false,
+            header: None,
+            started: Instant::now(),
+        },
+    );
+}
+
+fn assert_invalidated(transport: &mut Sharded, expected_id: JobId) -> Error {
+    match events(transport, 1).as_slice() {
+        [TransportEvent::StoreInvalidated { id, error }] if *id == expected_id => {
+            assert!(transport.pending.is_empty());
+            error.clone()
+        }
+        other => panic!("expected StoreInvalidated for {expected_id:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn store_invalidated_matches_pending_store_and_propagates_across_ranks() {
+    let dir = directory("store-invalidated");
+    let fail_dir_sync = dir.join("fail-dir-sync");
+    let (zero, peer) = connected();
+    let mut peer = Link::new(peer).unwrap();
+    let transfers = StoppedCopier::shared(&[geometry(64, &[("kv", 4096)], 4096)]).unwrap();
+    let local = Staged::new(
+        None,
+        transfers,
+        DiskThread::start_with_faults(
+            "flare-shard-invalidated",
+            crate::disk::Faults {
+                fail_dir_sync: Some(fail_dir_sync.clone()),
+                ..crate::disk::Faults::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut transport = Sharded::new(local, vec![Link::new(zero).unwrap()]).unwrap();
+
+    // Case 1: Peer sends `Kind::StoreInvalidated` over the wire while rank 0 failed pre-rename.
+    // The pending `(Kind::Stored, id)` entry must match, complete, and surface `StoreInvalidated`.
+    let first = record_file(&dir, 128);
+    insert_pending_store(&mut transport, JobId(11), Err(invalid("pre-rename error")), first);
+    peer.send(&encode_event(
+        Kind::StoreInvalidated,
+        JobId(11),
+        &Err(invalid("dir sync failed")),
+    ))
+    .unwrap();
+    let error = assert_invalidated(&mut transport, JobId(11));
+    assert!(error.to_string().contains("pre-rename error"), "{error}");
+
+    // Case 2: Peer sends `Kind::StoreInvalidated` while rank 0 wrote the record.
+    // Rank 0 must clean up its file and surface `StoreInvalidated`.
+    let second = record_file(&dir, 256);
+    insert_pending_store(&mut transport, JobId(12), Ok(8192), second.clone());
+    peer.send(&encode_event(
+        Kind::StoreInvalidated,
+        JobId(12),
+        &Err(invalid("peer dir sync failed")),
+    ))
+    .unwrap();
+    let error = assert_invalidated(&mut transport, JobId(12));
+    assert!(
+        error.to_string().contains("rank 1: peer dir sync failed"),
+        "{error}"
+    );
+    assert!(!second.exists());
+
+    // Case 3: Rank 0's local `Staged` emits `TransportEvent::StoreInvalidated` via fault injection
+    // (`fail_dir_sync` on `store_empty`), and peer replies with a pre-rename failure.
+    // `Sharded` must absorb rank 0's invalidation under `(Kind::Stored, id)` and emit
+    // `StoreInvalidated` once the peer finishes.
+    std::fs::write(&fail_dir_sync, b"fail").unwrap();
+    let k3 = key(32, 0x33);
+    let hdr = Header::new(
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        [7; 32],
+        [2; 16],
+        k3,
+        None,
+        [0; 16],
+        0,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let tmp = dir.join(record::temporary_name(&k3));
+    let final_path = dir.join(record::file_name(&k3));
+    transport
+        .store_empty(JobId(13), hdr, tmp, final_path)
+        .unwrap();
+    assert_eq!(reply(&mut peer).0, STORE_EMPTY);
+    peer.send(&encode_event(
+        Kind::Stored,
+        JobId(13),
+        &Err(invalid("peer write failed")),
+    ))
+    .unwrap();
+    let error = assert_invalidated(&mut transport, JobId(13));
+    assert!(
+        error.to_string().contains("rank 0:") || error.to_string().contains("rank 1:"),
+        "{error}"
+    );
+
+    drop(peer);
+    let _ = transport.close();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
+    let (zero, peer) = connected();
+    let mut transport = Sharded::new(staged(), vec![Link::new(zero).unwrap()]).unwrap();
+    let insert_pending_fetch = |transport: &mut Sharded, id: JobId, elapsed: Duration| {
+        transport.pending.insert(
+            (Kind::Fetched, id),
+            Pending {
+                kind: Kind::Fetched,
+                results: vec![None, None],
+                invalidated: false,
+                path: None,
+                cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
+                header: None,
+                started: Instant::now() - elapsed,
+            },
+        );
+    };
+
+    // Case 1: Rank 1 finishes quickly without gate wait (10 ms wall, 0 ms wait) while rank 0
+    // waits 140 ms at CopyEngineGate (150 ms wall, 10 ms active). Collective excluded_wait must
+    // preserve rank 0's gate wait instead of collapsing to zero.
+    insert_pending_fetch(&mut transport, JobId(101), Duration::from_millis(10));
+    transport.record(Kind::Fetched, JobId(101), 1, Ok(4096), Duration::ZERO);
+    transport
+        .pending
+        .get_mut(&(Kind::Fetched, JobId(101)))
+        .unwrap()
+        .started -= Duration::from_millis(140);
+    transport.record(
+        Kind::Fetched,
+        JobId(101),
+        0,
+        Ok(4096),
+        Duration::from_millis(140),
+    );
+    match transport.events.pop() {
+        Some(TransportEvent::Fetched {
+            id: JobId(101),
+            result: Ok(4096),
+            excluded_wait,
+        }) => {
+            assert!(
+                excluded_wait >= Duration::from_millis(120)
+                    && excluded_wait <= Duration::from_millis(150),
+                "expected ~140 ms excluded_wait, got {excluded_wait:?}"
+            );
+        }
+        other => panic!("unexpected event for case 1: {other:?}"),
+    }
+
+    // Case 2: Rank 1 finishes fast (10 ms wall, 0 ms wait) while rank 0 has a slow disk
+    // (150 ms wall, 0 ms wait). No rank waited at a gate, so collective excluded_wait is zero.
+    insert_pending_fetch(&mut transport, JobId(102), Duration::from_millis(10));
+    transport.record(Kind::Fetched, JobId(102), 1, Ok(4096), Duration::ZERO);
+    transport
+        .pending
+        .get_mut(&(Kind::Fetched, JobId(102)))
+        .unwrap()
+        .started -= Duration::from_millis(140);
+    transport.record(Kind::Fetched, JobId(102), 0, Ok(4096), Duration::ZERO);
+    assert!(matches!(
+        transport.events.pop(),
+        Some(TransportEvent::Fetched {
+            id: JobId(102),
+            result: Ok(4096),
+            excluded_wait,
+        }) if excluded_wait.is_zero()
+    ));
+
+    // Case 3: Rank 1 waited 50 ms at a gate (60 ms wall, 10 ms active) while rank 0 has a slow
+    // disk (150 ms wall, 0 ms wait). Collective excluded_wait must stay near zero so the slow
+    // peer disk is never masked.
+    insert_pending_fetch(&mut transport, JobId(103), Duration::from_millis(60));
+    transport.record(
+        Kind::Fetched,
+        JobId(103),
+        1,
+        Ok(4096),
+        Duration::from_millis(50),
+    );
+    transport
+        .pending
+        .get_mut(&(Kind::Fetched, JobId(103)))
+        .unwrap()
+        .started -= Duration::from_millis(90);
+    transport.record(Kind::Fetched, JobId(103), 0, Ok(4096), Duration::ZERO);
+    match transport.events.pop() {
+        Some(TransportEvent::Fetched {
+            id: JobId(103),
+            result: Ok(4096),
+            excluded_wait,
+        }) => {
+            assert!(
+                excluded_wait <= Duration::from_millis(10),
+                "slow peer disk must not be masked, got excluded_wait={excluded_wait:?}"
+            );
+        }
+        other => panic!("unexpected event for case 3: {other:?}"),
+    }
+
+    drop(peer);
+    let _ = transport.close();
 }

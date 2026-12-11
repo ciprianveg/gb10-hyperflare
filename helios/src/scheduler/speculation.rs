@@ -4,43 +4,30 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Request-local speculative acceptance and copy proposal metadata.
+//! Request-local speculative acceptance metadata.
 
-use crate::{Result, execution::BATCH_CAPACITIES};
+use crate::Result;
 
-/// Copy provenance uses the nonnegative bits of its signed 64-bit mask.
-pub const COPY_DRAFT_CAPACITY: usize = i64::BITS as usize - 1;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ProposalSource {
-    #[default]
-    Mtp,
-    Copy,
-}
-
-impl ProposalSource {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "mtp" => Ok(Self::Mtp),
-            "copy" => Ok(Self::Copy),
-            _ => Err("speculative_proposal_source must be mtp or copy".into()),
-        }
+pub fn graph_catalog(
+    batches: &[usize],
+    widths: &[usize],
+    fixed: Option<usize>,
+    capacity: usize,
+) -> Vec<(usize, Vec<usize>)> {
+    if widths.is_empty() {
+        return Vec::new();
     }
-}
-
-/// Host-validated continuation and masks for the corresponding committed prefix.
-#[derive(Clone, Debug)]
-pub struct CopyProposal {
-    pub consumed: u64,
-    pub tokens: Vec<i64>,
-    pub count: usize,
-    pub grammar_masks: Vec<i32>,
-}
-
-pub fn graph_catalog(widths: &[usize], fixed: Option<usize>, capacity: usize) -> [Vec<usize>; 7] {
-    BATCH_CAPACITIES.map(|batch| if batch <= capacity {
-        fixed.map_or_else(|| widths.to_vec(), |width| vec![width])
-    } else { Vec::new() })
+    batches
+        .iter()
+        .copied()
+        .filter(|&batch| batch >= 1 && batch <= capacity)
+        .map(|batch| {
+            (
+                batch,
+                fixed.map_or_else(|| widths.to_vec(), |width| vec![width]),
+            )
+        })
+        .collect()
 }
 
 pub fn validate_widths(widths: &[usize]) -> Result<()> {
@@ -79,54 +66,27 @@ impl PrefixEstimate {
     }
 
     pub fn observe(&mut self, value: f64, generated: u32) {
+        self.observe_weighted(value, 1.0, generated);
+    }
+
+    pub fn observe_weighted(&mut self, value: f64, sample_weight: f64, generated: u32) {
         debug_assert!(value.is_finite() && (0.0..=1.0).contains(&value));
-        self.weight = (self.weight_at(generated) + 1.0).min(128.0);
-        self.mean += (value - self.mean) / self.weight;
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
+        self.weight = (self.weight_at(generated) + sample_weight).min(128.0);
+        self.mean += sample_weight * (value - self.mean) / self.weight;
         self.observed_at = generated;
     }
 }
 
-/// Observations per draft depth that one request contributes to the acceptance
-/// population. The fixed prior carries the same weight, so the first request
-/// moves a population mean at most halfway.
-const POPULATION_REQUEST_SHARE: u8 = 8;
-/// Observation weight at which the population becomes a moving average. One
-/// request then holds at most `1 - (1 - 1/128)^8`, about 6%, of a mean.
-const POPULATION_WEIGHT_CAP: f64 = 128.0;
-
-/// Verified prefix survival by proposal source and draft depth across requests.
-/// Each request contributes its first observations at a depth, which describe
-/// the rounds a request's initial estimate governs.
-pub(super) struct AcceptancePopulation {
-    /// Mean and observation weight per source and depth.
-    prefixes: [Vec<(f64, f64)>; 2],
-}
-
-impl AcceptancePopulation {
-    pub fn new(token_capacity: usize) -> Self {
-        Self { prefixes: std::array::from_fn(|_| (0..token_capacity.saturating_sub(1))
-            .map(|i| (0.5f64.powi(i as i32 + 1), f64::from(POPULATION_REQUEST_SHARE))).collect()) }
-    }
-
-    #[cfg(test)]
-    pub fn mean(&self, source: ProposalSource, depth: usize) -> f64 {
-        self.prefixes[source as usize][depth].0
-    }
-
-    pub fn observe(&mut self, source: ProposalSource, depth: usize, value: f64) {
-        debug_assert!(value.is_finite() && (0.0..=1.0).contains(&value));
-        let (mean, weight) = &mut self.prefixes[source as usize][depth];
-        *weight = (*weight + 1.0).min(POPULATION_WEIGHT_CAP);
-        *mean += (value - *mean) / *weight;
-    }
-}
-
-/// Prefix survival of the complete proposal program, including copy overrides.
+/// Conditional per-step acceptance of the learned proposal program.
+/// Prefix survival at depth `d` is the cumulative product of step probabilities `0..=d`,
+/// keeping unobserved deeper prefixes proportional to observed shallower acceptance.
 #[derive(Clone)]
 pub struct AcceptanceProfile {
-    prefixes: [Vec<PrefixEstimate>; 2],
-    /// Observations per source and depth already counted in the population.
-    shared: [Vec<u8>; 2],
+    steps: Vec<PrefixEstimate>,
     rounds: u64,
 }
 
@@ -138,89 +98,87 @@ impl Default for AcceptanceProfile {
 
 impl AcceptanceProfile {
     pub fn new(token_capacity: usize) -> Self {
-        Self::seeded(&AcceptancePopulation::new(token_capacity))
-    }
-
-    /// A profile whose initial means are the population's, at the initial
-    /// weight of a `PrefixEstimate`.
-    pub(super) fn seeded(population: &AcceptancePopulation) -> Self {
         Self {
-            prefixes: std::array::from_fn(|source| population.prefixes[source].iter()
-                .map(|&(mean, _)| PrefixEstimate::new(mean, 0)).collect()),
-            shared: std::array::from_fn(|source| vec![0; population.prefixes[source].len()]),
+            steps: (0..token_capacity.saturating_sub(1))
+                .map(|_| PrefixEstimate::new(0.5, 0))
+                .collect(),
             rounds: 0,
         }
     }
 
-    /// Depth zero is the first draft after the pending target token.
-    pub fn prefix_probability(&self, source: ProposalSource, depth: usize) -> Option<f64> {
-        self.prefixes[source as usize]
-            .get(depth)
-            .map(|_| self.curve(source, 0, false)[depth])
+    /// Starts the acceptance estimates from the cumulative prefix survival that earlier requests observed.
+    pub(super) fn seeded(token_capacity: usize, population: &[f32]) -> Self {
+        debug_assert_eq!(population.len(), token_capacity - 1);
+        let mut profile = Self::new(token_capacity);
+        let mut prev = 1.0f64;
+        for (estimate, &mean) in profile.steps.iter_mut().zip(population) {
+            let target = f64::from(mean).clamp(0.0, prev);
+            let conditional = if prev > 1e-6 { (target / prev).clamp(0.0, 1.0) } else { 0.0 };
+            *estimate = PrefixEstimate::new(conditional, 0);
+            prev = target;
+        }
+        profile
     }
 
-    pub(super) fn curve(&self, source: ProposalSource, generated: u32, optimistic: bool) -> Vec<f64> {
-        let mut bound = 1.0f64;
-        self.prefixes[source as usize].iter().map(|p| {
-            bound = bound.min(if optimistic { p.upper(generated) } else { p.mean() });
-            bound
+    /// Depth zero is the first draft after the pending target token.
+    pub fn prefix_probability(&self, depth: usize) -> Option<f64> {
+        self.steps
+            .get(depth)
+            .map(|_| self.curve(0, false)[depth])
+    }
+
+    pub(super) fn curve(&self, generated: u32, optimistic: bool) -> Vec<f64> {
+        let mut survival = 1.0f64;
+        self.steps.iter().map(|step| {
+            let conditional = if optimistic { step.upper(generated) } else { step.mean() };
+            survival *= conditional.clamp(0.0, 1.0);
+            survival
         }).collect()
     }
 
-    pub fn expected_tokens(&self, source: ProposalSource, width: usize) -> f64 {
-        f64::from(width != 0) + self.curve(source, 0, false)[..width.saturating_sub(1).min(self.prefixes[source as usize].len())].iter().sum::<f64>()
+    pub fn expected_tokens(&self, width: usize) -> f64 {
+        f64::from(width != 0) + self.curve(0, false)[..width.saturating_sub(1).min(self.steps.len())].iter().sum::<f64>()
     }
 
     pub fn rounds(&self) -> u64 {
         self.rounds
     }
 
-    pub(super) fn information(&self, source: ProposalSource, depth: usize, generated: u32) -> f64 {
-        self.prefixes[source as usize][depth].weight_at(generated)
+    pub(super) fn information(&self, depth: usize, generated: u32) -> f64 {
+        self.steps[depth].weight_at(generated)
     }
 
-    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
-        source: ProposalSource,
         generated: u32,
         offered: usize,
         accepted: usize,
         rejected: bool,
         survival: Option<&[f32]>,
     ) {
-        self.observe_shared(source, generated, offered, accepted, rejected, survival, None);
-    }
-
-    /// Rejection falsifies every longer offered prefix; termination censors its suffix.
-    /// `population` receives the depth and value of each observation within
-    /// this request's population share.
-    pub(super) fn observe_shared(
-        &mut self,
-        source: ProposalSource,
-        generated: u32,
-        offered: usize,
-        accepted: usize,
-        rejected: bool,
-        survival: Option<&[f32]>,
-        mut population: Option<&mut dyn FnMut(usize, f64)>,
-    ) {
-        debug_assert!(accepted <= offered && offered <= self.prefixes[source as usize].len());
+        debug_assert!(accepted <= offered && offered <= self.steps.len());
         if offered == 0 {
             return;
         }
-        let observed = if rejected { offered } else { accepted };
-        for depth in 0..observed {
-            let value = survival.map_or(f64::from(depth < accepted), |p| f64::from(p[depth]));
-            self.prefixes[source as usize][depth].observe(value, generated);
-            let shared = &mut self.shared[source as usize][depth];
-            if let Some(population) = population.as_mut().filter(|_| *shared < POPULATION_REQUEST_SHARE) {
-                *shared += 1;
-                population(depth, value);
+        let mut prev = 1.0f64;
+        for (depth, value) in observed_prefixes(offered, accepted, rejected, survival) {
+            let sample_weight = prev.clamp(0.0, 1.0);
+            if sample_weight > 1e-6 {
+                let conditional = (value / sample_weight).clamp(0.0, 1.0);
+                self.steps[depth].observe_weighted(conditional, sample_weight, generated);
             }
+            prev = value.clamp(0.0, prev);
         }
         self.rounds = self.rounds.saturating_add(1);
     }
+}
+
+/// Offered prefix depths whose survival a round determined, with the observed value.
+/// Rejection falsifies every longer offered prefix; termination censors its suffix.
+pub(super) fn observed_prefixes(offered: usize, accepted: usize, rejected: bool,
+    survival: Option<&[f32]>) -> impl Iterator<Item = (usize, f64)> + '_ {
+    let observed = if rejected { offered } else { accepted };
+    (0..observed).map(move |depth| (depth, survival.map_or(f64::from(depth < accepted), |p| f64::from(p[depth]))))
 }
 
 #[cfg(test)]
@@ -244,13 +202,14 @@ mod tests {
     #[test]
     fn shallow_rounds_do_not_refresh_unobserved_suffixes() {
         let mut profile = AcceptanceProfile::default();
-        for _ in 0..256 { profile.observe(ProposalSource::Mtp, 0, 7, 0, true, None); }
-        let before = profile.curve(ProposalSource::Mtp, 0, true);
+        // Depth 0 succeeds and depth 1 rejects 256 times so depth 1 accumulates high-weight rejection evidence.
+        for _ in 0..256 { profile.observe(0, 7, 1, true, None); }
+        let before = profile.curve(0, true);
         for generated in 1..=1024 {
-            profile.observe(ProposalSource::Mtp, generated, 1, 1, true, None);
+            profile.observe(generated, 1, 1, true, None);
         }
-        let means = profile.curve(ProposalSource::Mtp, 1024, false);
-        let upper = profile.curve(ProposalSource::Mtp, 1024, true);
+        let means = profile.curve(1024, false);
+        let upper = profile.curve(1024, true);
         assert!(means[0] > 0.99);
         assert!(means[1] < 0.01);
         assert!(upper[1] > before[1] + 0.5);
@@ -258,17 +217,57 @@ mod tests {
     }
 
     #[test]
+    fn seeded_profile_replaces_the_geometric_prior() {
+        let population = [0.9f32, 0.5, 0.25, 0.0625, 0.03125, 0.015625, 0.0078125];
+        let seeded = AcceptanceProfile::seeded(8, &population);
+        let fresh = AcceptanceProfile::new(8);
+        for depth in 0..7 {
+            assert!((seeded.prefix_probability(depth).unwrap() - f64::from(population[depth])).abs() < 1e-12,
+                "depth {depth}");
+        }
+        assert_eq!(seeded.rounds(), 0);
+        let geometric: Vec<f32> = (0..7).map(|i| 0.5f32.powi(i + 1)).collect();
+        let unchanged = AcceptanceProfile::seeded(8, &geometric);
+        assert_eq!(unchanged.curve(0, true), fresh.curve(0, true));
+        assert_eq!(unchanged.curve(0, false), fresh.curve(0, false));
+    }
+
+    #[test]
+    fn observed_prefixes_cover_offered_depths_only() {
+        let depths = |offered, accepted, rejected, survival: Option<&[f32]>|
+            observed_prefixes(offered, accepted, rejected, survival).collect::<Vec<_>>();
+        assert_eq!(depths(3, 1, true, None), [(0, 1.0), (1, 0.0), (2, 0.0)]);
+        assert_eq!(depths(3, 1, false, None), [(0, 1.0)]);
+        assert_eq!(depths(0, 0, true, None), []);
+        assert_eq!(depths(2, 0, true, Some(&[0.5, 0.25])), [(0, 0.5), (1, 0.25)]);
+    }
+
+    #[test]
     fn probability_feedback_replaces_the_binary_sample_and_respects_censoring() {
         let mut profile = AcceptanceProfile::default();
         let survival = [0.8, 0.4, 0.2, 0.1, 0.05, 0.025, 0.01, -1., -1., -1., -1., -1., -1., -1., -1.];
-        profile.observe(ProposalSource::Mtp, 0, 7, 0, true, Some(&survival));
+        profile.observe(0, 7, 0, true, Some(&survival));
+        let mut prev = 1.0f64;
+        let mut expected_prefix = 1.0f64;
         for depth in 0..7 {
-            let expected = (2.0 * 0.5f64.powi(depth as i32 + 1) + f64::from(survival[depth])) / 3.0;
-            assert!((profile.prefix_probability(ProposalSource::Mtp, depth).unwrap() - expected).abs() < 1e-12);
+            let s = f64::from(survival[depth]);
+            let cond = s / prev;
+            let expected_step = (2.0 * 0.5 + prev * cond) / (2.0 + prev);
+            expected_prefix *= expected_step;
+            assert!((profile.prefix_probability(depth).unwrap() - expected_prefix).abs() < 1e-12,
+                "depth {depth}");
+            prev = s;
         }
-        let before = profile.curve(ProposalSource::Mtp, 0, false);
-        profile.observe(ProposalSource::Mtp, 0, 7, 1, false, Some(&survival));
-        assert_eq!(profile.curve(ProposalSource::Mtp, 0, false)[1..], before[1..]);
+        // Censoring after depth 0 updates step 0 while preserving conditional ratios at deeper depths.
+        let before = profile.curve(0, false);
+        profile.observe(0, 7, 1, false, Some(&survival));
+        let after = profile.curve(0, false);
+        assert!(after[0] > before[0]);
+        for depth in 1..7 {
+            let ratio_before = before[depth] / before[depth - 1];
+            let ratio_after = after[depth] / after[depth - 1];
+            assert!((ratio_after - ratio_before).abs() < 1e-12, "depth {depth}");
+        }
     }
 }
 
@@ -277,9 +276,9 @@ mod tests {
 fn arbitrary_width_catalog_preserves_declared_values() {
     validate_widths(&[1, 8, 13, 16, 32]).unwrap();
     assert!(validate_widths(&[1, 0]).is_err());
-    assert_eq!(graph_catalog(&[1, 8, 13, 16, 32], None, 1)[0], vec![1, 8, 13, 16, 32]);
-    assert_eq!(graph_catalog(&[1, 8, 32], Some(32), 1)[0], vec![32]);
-    assert!(graph_catalog(&[1, 8, 32], None, 1)[1].is_empty());
+    assert_eq!(graph_catalog(&[1, 2], &[1, 8, 13, 16, 32], None, 1), vec![(1, vec![1, 8, 13, 16, 32])]);
+    assert_eq!(graph_catalog(&[1, 2], &[1, 8, 32], Some(32), 1), vec![(1, vec![32])]);
+    assert_eq!(graph_catalog(&[1, 2], &[1, 8, 32], None, 1).len(), 1);
 }
 
 #[cfg(test)]
@@ -287,9 +286,9 @@ fn arbitrary_width_catalog_preserves_declared_values() {
 fn acceptance_profiles_follow_core_capacity() {
     for capacity in [1, 8, 13, 16, 32, 257] {
         let mut profile = AcceptanceProfile::new(capacity);
-        assert_eq!(profile.curve(ProposalSource::Mtp, 0, false).len(), capacity - 1);
-        profile.observe(ProposalSource::Mtp, 0, capacity - 1, capacity - 1, false, None);
+        assert_eq!(profile.curve(0, false).len(), capacity - 1);
+        profile.observe(0, capacity - 1, capacity - 1, false, None);
         assert_eq!(profile.rounds(), u64::from(capacity > 1));
-        assert!(profile.prefix_probability(ProposalSource::Mtp, capacity - 1).is_none());
+        assert!(profile.prefix_probability(capacity - 1).is_none());
     }
 }

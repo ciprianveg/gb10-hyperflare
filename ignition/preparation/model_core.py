@@ -29,7 +29,7 @@ def export_core(prepared, images, storage, path, *, options, publisher, progress
     from .core_snapshot import _OPTIONS
 
     settings = _OPTIONS.get()
-    if settings is None:
+    if settings is None or (cache_only and settings.cache is None):
         raise RuntimeError("export requires the configured core cache")
     # Native chooses the workspace; a cache-only export has no destination.
     native_stage = flare_heliopause.NativeExportStage(
@@ -64,8 +64,12 @@ def export_core(prepared, images, storage, path, *, options, publisher, progress
         # The stage leases every cache payload the rank sources name, so peer
         # preparation leases can drop before combine reads them.
         with phase(progress, "Release preparation resources"):
-            native_stage.retain_sources(roots)
-            prepared.close()
+            if settings.cache is not None:
+                native_stage.retain_sources(roots)
+            if storage.world > 1:
+                prepared.close(after_export=True)
+            else:
+                prepared.close()
             for region in storage.host_regions:
                 region.close()
         result = combine(None if cache_only else path, roots, peers,

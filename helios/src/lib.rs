@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+pub mod async_transfer;
 pub mod cache;
 #[cfg(all(test, feature = "frontend"))]
 #[path = "../tests/support/templates.rs"]
@@ -15,9 +16,11 @@ pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod model;
+pub mod nvml;
 pub mod offload;
 mod os;
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+#[cfg_attr(all(kani, not(feature = "server")), allow(dead_code))]
 pub mod output;
 #[cfg(feature = "runtime-core")]
 pub mod core;
@@ -33,7 +36,10 @@ pub mod startup;
 pub mod frontend;
 
 pub use cuda::current_context;
-pub use flare_eos::raise_open_file_limit;
+pub use flare_eos::{
+    FileReadAt, allocate_aligned, direct_reopen, free_aligned, raise_open_file_limit,
+    release_page_cache, release_page_cache_range, total_host_memory,
+};
 pub use replay::{BufferSpan, Completion, GraphBundle, ReplayWorker, Shutdown};
 
 pub use error::{AdmissionError, CudaError, Error, ExecutionError, Failure, FrontendError};

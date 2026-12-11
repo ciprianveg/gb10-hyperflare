@@ -60,7 +60,7 @@ impl Arena {
         if pointer == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        Self::from_pointer(pointer, length)
+        Self::from_pointer(pointer, length, false)
     }
 
     /// Maps a manager region file shared with clients (`MAP_SHARED`).
@@ -84,13 +84,18 @@ impl Arena {
             )));
         }
         let pointer = flare_selene::shared::region::map_file(&file, length)?;
-        Self::from_pointer(pointer, length)
+        Self::from_pointer(pointer, length, true)
     }
 
-    fn from_pointer(pointer: *mut libc::c_void, length: usize) -> Result<Self> {
-        #[cfg(target_os = "linux")]
+    fn from_pointer(pointer: *mut libc::c_void, length: usize, shared: bool) -> Result<Self> {
+        // Only advise MADV_HUGEPAGE when Linux THP defrag is non-blocking (defer/never)
+        // and THP is not disabled for this mapping kind; unconditional MADV_HUGEPAGE
+        // escalates faults to synchronous compaction (defrag=madvise|defer+madvise) or
+        // removes __GFP_NORETRY (defrag=always).
+        // SAFETY: `pointer` and `length` come from a freshly mapped page-aligned region
+        // that remains live for this call.
         unsafe {
-            libc::madvise(pointer, length, libc::MADV_HUGEPAGE);
+            flare_eos::advise_hugepage_if_nonblocking(pointer as usize, length, shared);
         }
         let mut free: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let mut offset = 0;
@@ -149,6 +154,54 @@ impl Arena {
         let free = self.0.free.lock().unwrap();
         free.range(capacity..)
             .any(|(_, offsets)| !offsets.is_empty())
+    }
+
+    /// Whether releasing a subset of `candidates` (each `(offset, capacity)` of an
+    /// unshared allocated extent in LRU order) can coalesce a contiguous buddy
+    /// block of at least `length.max(4096).next_power_of_two()` bytes.
+    ///
+    /// Returns `Some((0, 0))` when `length` already fits without evicting any
+    /// candidate, `Some((block_offset, block_size))` for the first coalesced
+    /// buddy block satisfying `length` (so callers need to evict only candidates
+    /// inside `[block_offset, block_offset + block_size)`), or `None` when even
+    /// releasing every candidate cannot form the required buddy block.
+    pub fn coalescing_block(
+        &self,
+        length: usize,
+        candidates: &[(usize, usize)],
+    ) -> Option<(usize, usize)> {
+        let capacity = length.max(4096).checked_next_power_of_two()?;
+        let mut free = self.0.free.lock().unwrap().clone();
+        if free
+            .range(capacity..)
+            .any(|(_, offsets)| !offsets.is_empty())
+        {
+            return Some((0, 0));
+        }
+        for &(mut offset, mut size) in candidates {
+            if size == 0 {
+                continue;
+            }
+            if size >= capacity {
+                return Some((offset, size));
+            }
+            loop {
+                let buddy = offset ^ size;
+                if !free
+                    .get_mut(&size)
+                    .is_some_and(|offsets| offsets.remove(&buddy))
+                {
+                    break;
+                }
+                offset = offset.min(buddy);
+                size *= 2;
+                if size >= capacity {
+                    return Some((offset, size));
+                }
+            }
+            free.entry(size).or_default().insert(offset);
+        }
+        None
     }
 
     pub fn used(&self) -> usize {
@@ -215,6 +268,19 @@ impl Extent {
     pub fn offset(&self) -> usize {
         self.offset
     }
+    pub fn truncate(&mut self, length: usize) {
+        assert!(length <= self.length);
+        let needed = length.max(4096).next_power_of_two();
+        let mut free = self.mapping.free.lock().unwrap();
+        while self.capacity > needed {
+            self.capacity /= 2;
+            free.entry(self.capacity)
+                .or_default()
+                .insert(self.offset + self.capacity);
+        }
+        self.length = length;
+    }
+
     fn free(&self) {
         let mut free = self.mapping.free.lock().unwrap();
         let mut offset = self.offset;
@@ -293,5 +359,155 @@ mod tests {
         assert!(!arena.can_allocate(8192));
         drop(held);
         assert_eq!(arena.used(), 0);
+    }
+
+    #[test]
+    fn coalescing_block_detects_contiguous_buddy_feasibility() {
+        let arena = Arena::new(16384).unwrap();
+        // Four 4 KiB blocks: [0..4K], [4K..8K], [8K..12K], [12K..16K].
+        let a = arena.allocate(4096).unwrap();
+        let b = arena.allocate(4096).unwrap();
+        let c = arena.allocate(4096).unwrap();
+        let d = arena.allocate(4096).unwrap();
+        // Two non-buddy 4 KiB candidates (0 and 8K) cannot coalesce into an 8 KiB block.
+        assert_eq!(
+            arena.coalescing_block(
+                8192,
+                &[(a.offset(), a.capacity()), (c.offset(), c.capacity())]
+            ),
+            None
+        );
+        // Adding d (buddy of c) yields the [8K..16K) block without touching a.
+        assert_eq!(
+            arena.coalescing_block(
+                8192,
+                &[
+                    (a.offset(), a.capacity()),
+                    (c.offset(), c.capacity()),
+                    (d.offset(), d.capacity()),
+                ]
+            ),
+            Some((c.offset().min(d.offset()), 8192))
+        );
+        drop((c, d));
+        // Already allocatable without freeing any candidate.
+        assert_eq!(
+            arena.coalescing_block(8192, &[(a.offset(), a.capacity())]),
+            Some((0, 0))
+        );
+        drop((a, b));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arena_new_and_open_avoid_unconditional_madv_hugepage_under_sync_defrag() {
+        fn smaps_vmas(addr: usize, len: usize) -> Option<Vec<(usize, usize, Vec<String>)>> {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+            let end = addr + len;
+            let mut found = Vec::new();
+            let mut current = None;
+            for line in smaps.lines() {
+                if let Some((range, _)) = line.split_once(" ")
+                    && let Some((s, e)) = range.split_once("-")
+                    && let (Ok(vma_start), Ok(vma_end)) =
+                        (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+                {
+                    current = (vma_start < end && vma_end > addr).then_some((vma_start, vma_end));
+                    continue;
+                }
+                if let Some((vma_start, vma_end)) = current
+                    && let Some(rest) = line.strip_prefix("VmFlags:")
+                {
+                    found.push((
+                        vma_start,
+                        vma_end,
+                        rest.split_whitespace().map(str::to_owned).collect(),
+                    ));
+                }
+            }
+            Some(found)
+        }
+
+        fn active_token(path: &str) -> Option<String> {
+            let text = std::fs::read_to_string(path).ok()?;
+            text.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("[")?.strip_suffix("]"))
+                .map(str::to_owned)
+        }
+
+        let defrag = active_token("/sys/kernel/mm/transparent_hugepage/defrag");
+        let anon_enabled = active_token("/sys/kernel/mm/transparent_hugepage/enabled");
+        let shmem_enabled = active_token("/sys/kernel/mm/transparent_hugepage/shmem_enabled");
+        let nonblocking_defrag = matches!(defrag.as_deref(), Some("defer" | "never"));
+        let expect_anon_hg =
+            nonblocking_defrag && matches!(anon_enabled.as_deref(), Some("always" | "madvise"));
+        let expect_shared_hg = nonblocking_defrag && shmem_enabled.as_deref() != Some("deny");
+
+        let bytes = 2 << 20;
+        let anon = Arena::new(bytes).unwrap();
+        let (ptr, len) = anon.mapping();
+        let addr = ptr as usize;
+        if let Some(vmas) = smaps_vmas(addr, len) {
+            assert_eq!(vmas.len(), 1, "expected one contiguous VMA for Arena::new");
+            let (vma_start, vma_end, ref flags) = vmas[0];
+            assert!(vma_start <= addr && vma_end >= addr + len);
+            let has_hg = flags.iter().any(|f| f == "hg");
+            assert_eq!(
+                has_hg, expect_anon_hg,
+                "Arena::new hg flag mismatch (defrag={defrag:?}, enabled={anon_enabled:?}, flags={flags:?})"
+            );
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let filename = format!("selene-arena-thp-test-{}-{stamp}.bin", std::process::id());
+        let open_temp = |dir: std::path::PathBuf| {
+            let path = dir.join(&filename);
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map(|file| (path, file))
+        };
+        let (path, file) = open_temp(std::path::PathBuf::from("/dev/shm"))
+            .or_else(|_| open_temp(std::env::temp_dir()))
+            .unwrap();
+        struct Unlink(std::path::PathBuf);
+        impl Drop for Unlink {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Unlink(path.clone());
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, bytes as libc::off_t) } != 0 {
+            file.set_len(bytes as u64).unwrap();
+        }
+        drop(file);
+
+        let shared = Arena::open(&path, bytes).unwrap();
+        let (sptr, slen) = shared.mapping();
+        let saddr = sptr as usize;
+        if let Some(vmas) = smaps_vmas(saddr, slen) {
+            assert_eq!(vmas.len(), 1, "expected one contiguous VMA for Arena::open");
+            let (vma_start, vma_end, ref flags) = vmas[0];
+            assert!(vma_start <= saddr && vma_end >= saddr + slen);
+            let has_hg = flags.iter().any(|f| f == "hg");
+            if !expect_shared_hg {
+                assert!(
+                    !has_hg,
+                    "Arena::open must not set hg under synchronous or denied THP (defrag={defrag:?}, shmem_enabled={shmem_enabled:?}, flags={flags:?})"
+                );
+            } else {
+                assert!(
+                    has_hg,
+                    "Arena::open should set hg under non-blocking THP (defrag={defrag:?}, shmem_enabled={shmem_enabled:?}, flags={flags:?})"
+                );
+            }
+        }
     }
 }

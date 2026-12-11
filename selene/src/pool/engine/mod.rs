@@ -110,6 +110,7 @@ struct Resync {
 }
 
 pub(crate) struct Session {
+    pub(crate) codec: Option<wire::CodecCaps>,
     header: wire::Header,
     pub(crate) limits: wire::Limits,
     pub(crate) regions: Option<Arc<Regions>>,
@@ -218,8 +219,8 @@ impl Engine {
         self.ranks = Some(ranks);
     }
 
-    pub(crate) fn registrar(&self) -> &dyn HostRegistrar {
-        &*self.registrar
+    pub(crate) fn registrar(&self) -> Arc<dyn HostRegistrar + Send + Sync> {
+        self.registrar.clone()
     }
 
     /// Registration is over: from here every attempt to register host memory fails.
@@ -263,6 +264,12 @@ impl Engine {
         std::mem::take(&mut self.out)
     }
 
+    pub(crate) fn codec_caps(&self) -> wire::CodecCaps {
+        crate::codec_copy::reader_caps_many(
+            &self.copier.lock().unwrap().codec_receive_profiles(),
+        )
+    }
+
     // ---- session ----------------------------------------------------------
 
     /// The manager opened a session. `regions` are the mapped and registered
@@ -283,6 +290,7 @@ impl Engine {
             .set_max_entries(limits.max_resync_entries as usize);
         self.shared.set_max_lookups(limits.max_concurrent_lookups);
         self.sess = Some(Session {
+            codec: opened.codec.clone(),
             header: wire::Header {
                 manager_incarnation,
                 session_incarnation: opened.session_incarnation,
@@ -329,7 +337,16 @@ impl Engine {
         };
         self.dial = None;
         self.announce.end_session();
-        self.out.clear();
+        for msg in self.out.drain(..) {
+            if let Some(m) = msg.m
+                && matches!(
+                    m,
+                    Out::FenceAck(_) | Out::ExportEnd(_) | Out::WindowReleased(_)
+                )
+            {
+                self.owed.push(m);
+            }
+        }
         if let Some(regions) = sess.regions {
             self.draining.push(regions);
         }
@@ -538,13 +555,19 @@ impl Engine {
 
     /// Drain cannot be established: keep every pin, mapping and registration
     /// for the life of the process and report it.
-    fn quarantine(&mut self) {
+    pub(crate) fn quarantine(&mut self) {
         if self.quarantined {
             return;
         }
         self.quarantined = true;
         self.shared.set_quarantined();
         for regions in self.draining.drain(..) {
+            std::mem::forget(regions);
+        }
+        if let Some(regions) = self.sess.as_mut().and_then(|sess| sess.regions.take()) {
+            std::mem::forget(regions);
+        }
+        if let Some(super::shm::Attachment::Shm { regions, .. }) = self.attachment.take() {
             std::mem::forget(regions);
         }
         if let Some(staging) = self.net.take() {
@@ -561,19 +584,39 @@ impl Engine {
     /// Poll the copier, submit queued jobs, and send resync chunks and notices.
     /// Returns whether another call has more to do right away.
     pub(crate) fn pump(&mut self, now: Instant) -> bool {
+        self.pump_flow(now, true)
+    }
+
+    /// Poll the copier and host fillers, optionally pausing index resync/notice
+    /// emission when the outbound channel has no headroom.
+    pub(crate) fn pump_flow(&mut self, now: Instant, flow_index: bool) -> bool {
         self.collect_net();
         self.collect_ranks();
-        for (owner, result) in poll_jobs(&self.copier, &mut self.jobs) {
+        self.collect_outbound_fills();
+        for (owner, result, active_elapsed) in poll_jobs(&self.copier, &mut self.jobs) {
+            if let Owner::Claim { claim, window } = owner {
+                self.requester.note_claim_job_replied(
+                    claim,
+                    window,
+                    result.is_ok(),
+                    active_elapsed,
+                );
+            }
             self.copy_done(owner, result);
         }
         self.submit_pending();
-        let more = self.flow_index();
+        let more = if flow_index { self.flow_index() } else { false };
         let _ = now;
         more
     }
 
     fn submit_pending(&mut self) {
-        for (owner, result) in submit_pending(&self.copier, &mut self.pending, &mut self.jobs) {
+        let failed = submit_pending(&self.copier, &mut self.pending, &mut self.jobs);
+        for (owner, result) in failed {
+            if let Owner::Claim { claim, window } = owner {
+                self.requester
+                    .note_claim_job_replied(claim, window, false, None);
+            }
             self.copy_done(owner, result);
         }
     }
@@ -586,6 +629,9 @@ impl Engine {
     }
 
     pub(crate) fn queue_job(&mut self, job: Job, owner: Owner) -> JobId {
+        if let Owner::Claim { claim, window } = owner {
+            self.requester.note_claim_job_submitted(claim, window);
+        }
         queue_job(&mut self.next_job, &mut self.pending, job, owner)
     }
 
@@ -668,11 +714,12 @@ impl Engine {
                     index,
                     result,
                     sums,
+                    excluded_wait,
                 } => {
                     let owner = self.ranks.as_ref().and_then(|r| r.owner(xfer));
                     match owner {
                         Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_window_done(claim, rank, index, result)
+                            self.on_peer_window_done(claim, rank, index, result, excluded_wait)
                         }
                         Some((owner, _)) => {
                             let result = self.outbound(owner).and_then(|out| {
@@ -693,6 +740,7 @@ impl Engine {
                     xfer,
                     result,
                     quarantined,
+                    excluded_wait,
                 } => {
                     let owner = self.ranks.as_mut().and_then(|r| {
                         let owner = r.owner(xfer);
@@ -701,7 +749,7 @@ impl Engine {
                     });
                     match owner {
                         Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_done(claim, rank, result, quarantined)
+                            self.on_peer_done(claim, rank, result, quarantined, excluded_wait)
                         }
                         Some((owner, _)) => {
                             if let Some(out) = self.outbound(owner) {
@@ -846,11 +894,14 @@ pub(crate) fn submit_pending<O>(
 pub(crate) fn poll_jobs<O>(
     copier: &SharedCopier,
     jobs: &mut HashMap<JobId, O>,
-) -> Vec<(O, crate::Result<()>)> {
+) -> Vec<(O, crate::Result<()>, Option<Duration>)> {
     let mut replies = Vec::new();
     copier.lock().unwrap().poll(&mut replies);
     replies
         .into_iter()
-        .filter_map(|reply| jobs.remove(&reply.id).map(|owner| (owner, reply.result)))
+        .filter_map(|reply| {
+            jobs.remove(&reply.id)
+                .map(|owner| (owner, reply.result, reply.active_elapsed))
+        })
         .collect()
 }

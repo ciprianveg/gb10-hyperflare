@@ -21,7 +21,7 @@ use crate::{
     data::channel,
     proto::{self, v2, v2::server_message::M},
     record::{Descriptor, NamespaceId},
-    store::{GetAnswer, PutAnswer, Reply, StoreCommand},
+    store::{GetAnswer, PUT_UNLINKED, PutAnswer, Reply, StoreCommand},
 };
 use flare_selene::shared::Tier;
 use flare_selene::shared::record::{HEADER_BYTES, Header};
@@ -38,6 +38,7 @@ pub(super) struct Link {
 pub(super) struct StoreHandle {
     pub commands: mpsc::Sender<StoreCommand>,
     pub next_connection: u64,
+    pub next_transfer: u64,
 }
 
 pub(super) type PutKey = (InstanceId, Nonce, u64);
@@ -52,15 +53,19 @@ pub(super) enum PutPhase {
 pub(super) struct PutRec {
     pub phase: PutPhase,
     pub link: Link,
+    /// Manager-allocated transfer ID in the store's per-connection namespace.
+    pub transfer: u64,
     pub pending_windows: u32,
     pub remaining: usize,
-    pub windows: std::collections::HashMap<u32, std::sync::Arc<crate::arena::Extent>>,
+    pub windows: std::collections::HashMap<u32, crate::store::WindowHold>,
     pub parties: Vec<Participant>,
     pub refused: bool,
     pub key: Key,
     pub chain_pages: u64,
     /// The record carries the state row.
     pub row: bool,
+    /// True when the manager accepted a packed v4 record layout for this put.
+    pub packed: bool,
     /// What the store accepted: the parent it will link to and the first page it needs.
     pub accepted: Option<(Option<Key>, u32)>,
     /// Set when the writer's bytes arrive on the data channel.
@@ -103,9 +108,8 @@ impl Core {
 
     pub(super) fn store_send(&self, command: StoreCommand) {
         if let Some(store) = &self.store {
-            // A full queue means the store is busy; the pool retries nothing here because
-            // every use is a release the store also performs when the connection ends.
-            let _ = store.commands.try_send(command);
+            // Release commands must reach the store even when its queue is full.
+            tokio::task::block_in_place(|| store.commands.blocking_send(command)).ok();
         }
     }
 
@@ -113,6 +117,12 @@ impl Core {
         let store = self.store.as_mut()?;
         store.next_connection += 1;
         Some(store.next_connection)
+    }
+
+    fn new_store_transfer(&mut self) -> Option<u64> {
+        let store = self.store.as_mut()?;
+        store.next_transfer += 1;
+        Some(store.next_transfer)
     }
 
     // ------------------------------------------------------------------ catalog
@@ -166,6 +176,8 @@ impl Core {
                 _ => Tier::Nvme,
             };
             Entry {
+                packed: entry.packed,
+                required_profiles: entry.required_profiles.clone(),
                 key: entry.key,
                 parent: entry.parent,
                 bucket: entry.bucket,
@@ -199,16 +211,24 @@ impl Core {
     // ------------------------------------------------------------------ links
 
     /// The process's store connection, opened on first use.
-    pub(super) fn link_for(&mut self, process: ProcKey, scope: ScopeId, pid: u32) -> Option<Link> {
+    pub(super) fn link_for(
+        &mut self,
+        process: ProcKey,
+        scope: ScopeId,
+        pid: u32,
+        shm: bool,
+    ) -> Option<Link> {
         if let Some(link) = self.procs.get(&process).and_then(|p| p.link) {
             return Some(link);
         }
         let descriptor: Descriptor = self.scopes.get(&scope)?.valid.descriptor.clone();
         let connection = self.new_store_connection()?;
         let namespace = descriptor.namespace_id();
+        let process_nonce = shm.then_some(process.1);
         self.store_call(|reply| StoreCommand::Hello {
             connection,
             pid,
+            process_nonce,
             descriptor,
             reply,
         })
@@ -241,18 +261,25 @@ impl Core {
     // ------------------------------------------------------------------ put
 
     fn put_refusal_log(&mut self, put_id: u64, reason: v2::Reason, detail: &str) -> Option<String> {
-        if reason == v2::Reason::Present {
-            self.present_puts = self.present_puts.saturating_add(1);
-            return self.present_puts.is_power_of_two().then(|| {
-                format!(
-                    "selene: {} duplicate puts refused (Present) so far",
-                    self.present_puts
-                )
-            });
-        }
-        Some(format!(
-            "selene: put {put_id} refused ({reason:?}): {detail}"
-        ))
+        // Duplicates and unlinked page-only puts are routine, so each is logged as a
+        // cumulative count at 1, 2, 4, 8 and so on.
+        let (count, what) = match reason {
+            v2::Reason::Present => (&mut self.present_puts, "duplicate puts refused (Present)"),
+            v2::Reason::Invalid if detail == PUT_UNLINKED => (
+                &mut self.unlinked_puts,
+                "page-only puts refused (no held ancestor to link to)",
+            ),
+            _ => {
+                return Some(format!(
+                    "selene: put {put_id} refused ({reason:?}): {detail}"
+                ));
+            }
+        };
+        *count = count.saturating_add(1);
+        let count = *count;
+        count
+            .is_power_of_two()
+            .then(|| format!("selene: {count} {what} so far"))
     }
 
     fn put_refusal(&mut self, sid: u64, put_id: u64, reason: v2::Reason, detail: &str) {
@@ -350,6 +377,16 @@ impl Core {
         } else {
             None
         };
+        let Ok(ancestor_keys) = m
+            .ancestor_keys
+            .iter()
+            .take(flare_selene::shared::MAX_CHAIN_NODES as usize)
+            .map(|key| key_from(Some(key)))
+            .collect::<Checked<Vec<_>>>()
+        else {
+            self.put_refusal(sid, put_id, v2::Reason::Invalid, "bad ancestor key");
+            return Ok(());
+        };
         let Ok(bucket) = <[u8; 16]>::try_from(m.bucket.as_slice()) else {
             self.put_refusal(sid, put_id, v2::Reason::Invalid, "bucket must be 16 bytes");
             return Ok(());
@@ -362,28 +399,69 @@ impl Core {
             return Ok(());
         };
         let pid = self.sessions[&sid].pid;
-        let Some(link) = self.link_for(process, scope, pid) else {
-            let detail = if pid == 0 {
-                "the peer's process id is not visible; share a PID namespace with the manager"
-            } else {
-                "no connection to the manager's store"
-            };
-            self.put_refusal(sid, put_id, v2::Reason::Io, detail);
+        let Some(link) = self.link_for(process, scope, pid, shm) else {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Io,
+                "no connection to the manager's store",
+            );
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
+        if m.packed.is_some() && self.sessions[&sid].ranks.is_some() {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "packed storage is not supported for multi-process puts",
+            );
+            return Ok(());
+        }
+        let next_child = match m
+            .next_child
+            .as_ref()
+            .map(|key| key_from(Some(key)))
+            .transpose()
+        {
+            Ok(child)
+                if child.is_none_or(|child| child.consumed_tokens > record_key.consumed_tokens) =>
+            {
+                child
+            }
+            _ => {
+                self.put_refusal(sid, put_id, v2::Reason::Invalid, "invalid successor key");
+                return Ok(());
+            }
+        };
+        let capture_role = m.capture_role();
+        let child_paths = m.child_paths;
+        let descendant_row = m.descendant_row;
+        let row = m.row;
+        let packed = m.packed;
+        let raw_chain_pages = m.chain_pages;
+        let Some(transfer) = self.new_store_transfer() else {
+            self.put_refusal(sid, put_id, v2::Reason::Io, "the store is not available");
+            return Ok(());
+        };
         let (events, mut answers) = mpsc::channel::<io::Result<PutAnswer>>(32);
         let begun = self.store_call(|reply| StoreCommand::PutBegin {
             connection: link.connection,
-            transfer: put_id,
+            transfer,
             namespace: link.namespace,
             descriptor,
             key: record_key,
             published_parent: parent,
+            ancestor_keys,
             bucket,
             chain_pages,
             published_tail_pages: tail_pages,
-            row: m.row,
+            capture_role,
+            child_paths,
+            descendant_row,
+            next_child,
+            row,
+            packed,
             events,
             reply,
         });
@@ -398,7 +476,7 @@ impl Core {
                 Err(error) => {
                     self.store_send(StoreCommand::Cancel {
                         connection: link.connection,
-                        transfer: put_id,
+                        transfer,
                     });
                     self.put_refusal(sid, put_id, v2::Reason::Io, &error.to_string());
                     return Ok(());
@@ -427,7 +505,7 @@ impl Core {
                 self.discard_legs(channel);
                 self.store_send(StoreCommand::Cancel {
                     connection: link.connection,
-                    transfer: put_id,
+                    transfer,
                 });
                 self.put_refusal(
                     sid,
@@ -474,14 +552,16 @@ impl Core {
             PutRec {
                 phase: PutPhase::Open,
                 link,
+                transfer,
                 pending_windows: 0,
                 remaining: 0,
                 windows: Default::default(),
                 parties,
                 refused: false,
                 key: record_key,
-                chain_pages: m.chain_pages,
-                row: m.row,
+                chain_pages: raw_chain_pages,
+                row,
+                packed: false,
                 accepted: None,
                 legs,
                 deferred_commit: None,
@@ -527,6 +607,7 @@ impl Core {
         match answer {
             Ok(PutAnswer::Accept(accept)) => {
                 rec.accepted = Some((accept.parent, accept.first_page));
+                rec.packed = accept.packed;
                 rec.remaining = accept.windows;
                 let channel = rec
                     .channel()
@@ -550,8 +631,10 @@ impl Core {
                         has_parent: accept.parent.is_some(),
                         parent: accept.parent.map(key_to),
                         record_bytes: accept.record_bytes,
+                        capture_role: accept.capture_role as i32,
                         channel,
                         rank_channels,
+                        packed: accept.packed,
                     }),
                 );
             }
@@ -563,6 +646,14 @@ impl Core {
                     .ok()
                     .and_then(flare_selene::shared::region::Region::from_u8);
                 let layout = rec.mp.layout.clone();
+                // Grant pages count from the accepted record's first page, as the
+                // writer's coverage, the rank agents, and `mp.whole` index them. A
+                // row-only grant has no first page, and the subtraction would underflow.
+                let first_page = if grant.page_count == 0 {
+                    0
+                } else {
+                    grant.page_first as u32 - rec.accepted.expect("put accepted").1
+                };
                 // A multi-process writer's window is written by every rank: record who
                 // must report, and grant each peer on a leg its own slice.
                 {
@@ -580,7 +671,7 @@ impl Core {
                         grant.index,
                         PutWin {
                             region,
-                            first_page: grant.page_first as u32,
+                            first_page,
                             offset: grant.offset,
                             pages: grant.page_count,
                             row: grant.row,
@@ -592,18 +683,19 @@ impl Core {
                 }
                 let legs = rec.legs.iter().map(|l| (l.ch.transfer, l.rank)).collect();
                 let spec = v2::WindowSpec {
+                    packed: grant.packed,
                     index: grant.index,
                     region: grant.region,
                     offset: grant.offset,
                     length: grant.length,
                     record: grant.record,
-                    first_page: grant.page_first as u32,
+                    first_page,
                     page_count: grant.page_count,
                     row: grant.row,
                 };
                 let message = M::PutGrant(v2::PutGrant {
                     put_id,
-                    window: Some(spec),
+                    window: Some(spec.clone()),
                 });
                 self.grant_windows(sid, message, legs, &layout, &[spec]);
             }
@@ -652,13 +744,10 @@ impl Core {
             return;
         };
         if self.holders(&rec.parties, None, rec.mp.passes) == Party::Drained {
-            if let Some(store) = &self.store {
-                let command = StoreCommand::Cancel {
-                    connection: rec.link.connection,
-                    transfer: key.2,
-                };
-                tokio::task::block_in_place(|| store.commands.blocking_send(command)).ok();
-            }
+            self.store_send(StoreCommand::Cancel {
+                connection: rec.link.connection,
+                transfer: rec.transfer,
+            });
             self.puts.remove(&key);
         }
     }
@@ -677,12 +766,13 @@ impl Core {
             None => {
                 if let Some(rec) = self.puts.get_mut(&key) {
                     let link = rec.link;
+                    let transfer = rec.transfer;
                     rec.refused = true;
                     rec.phase = PutPhase::Finished;
                     rec.pending_windows = 0;
                     self.store_send(StoreCommand::Cancel {
                         connection: link.connection,
-                        transfer: key.2,
+                        transfer,
                     });
                 }
                 self.puts_settle(key);
@@ -833,6 +923,9 @@ impl Core {
         if let Some(rec) = self.puts.get_mut(&key) {
             attest(&mut rec.parties, Owner::Proc(agent), state, false);
         }
+        if state == Party::Quarantined {
+            self.log_put_quarantines(key, None);
+        }
         self.puts_settle(key);
     }
 
@@ -867,9 +960,10 @@ impl Core {
             return;
         }
         let link = rec.link;
+        let transfer = rec.transfer;
         let result = self.store_call(|reply| StoreCommand::WindowFilled {
             connection: link.connection,
-            transfer: key.2,
+            transfer,
             index,
             page_xxh3,
             row_xxh3,
@@ -911,13 +1005,14 @@ impl Core {
             return;
         };
         let link = rec.link;
+        let transfer = rec.transfer;
         let already = rec.refused;
         rec.refused = true;
         rec.phase = PutPhase::Finished;
         rec.pending_windows = 0;
         self.store_send(StoreCommand::Cancel {
             connection: link.connection,
-            transfer: key.2,
+            transfer,
         });
         if !already {
             self.put_refusal(sid, key.2, reason, detail);
@@ -991,9 +1086,10 @@ impl Core {
         };
         rec.phase = PutPhase::Committed;
         let link = rec.link;
+        let transfer = rec.transfer;
         let result = self.store_call(|reply| StoreCommand::PutCommit {
             connection: link.connection,
-            transfer: m.put_id,
+            transfer,
             metadata_offset: m.metadata_offset,
             metadata,
             reply,
@@ -1018,9 +1114,10 @@ impl Core {
         rec.phase = PutPhase::Finished;
         rec.refused = true;
         let link = rec.link;
+        let transfer = rec.transfer;
         self.store_send(StoreCommand::Cancel {
             connection: link.connection,
-            transfer: m.put_id,
+            transfer,
         });
         self.puts_settle(key);
         Ok(())
@@ -1051,6 +1148,8 @@ impl Core {
         );
         if party == Party::Drained {
             rec.phase = PutPhase::Finished;
+        } else if party == Party::Quarantined {
+            self.log_put_quarantines(key, None);
         }
         self.puts_settle(key);
     }
@@ -1071,9 +1170,10 @@ impl Core {
                 rec.pending_windows = 0;
                 rec.refused = true;
                 let link = rec.link;
+                let transfer = rec.transfer;
                 self.store_send(StoreCommand::Cancel {
                     connection: link.connection,
-                    transfer: key.2,
+                    transfer,
                 });
             }
             self.puts_settle(key);
@@ -1101,10 +1201,13 @@ impl Core {
         let Ok(expected) = u32::try_from(pages) else {
             return Err(v2::ClaimReason::InvalidClaim);
         };
+        let Some(transfer) = self.new_store_transfer() else {
+            return Err(v2::ClaimReason::SourceBusy);
+        };
         let (events, mut answers) = mpsc::channel::<io::Result<GetAnswer>>(64);
         let begun = self.store_call(|reply| StoreCommand::GetBegin {
             connection: link.connection,
-            transfer: key.2,
+            transfer,
             namespace: link.namespace,
             chain,
             skip_pages,
@@ -1115,6 +1218,13 @@ impl Core {
         });
         if begun.is_err() {
             return Err(v2::ClaimReason::SourceBusy);
+        }
+        if let Some(manager) = self
+            .claims
+            .get_mut(&key)
+            .and_then(|claim| claim.manager.as_mut())
+        {
+            manager.transfer = transfer;
         }
         let tx = self.self_tx.clone();
         tokio::spawn(async move {
@@ -1128,10 +1238,19 @@ impl Core {
     }
 
     pub(super) fn store_cancel_get(&mut self, key: ClaimKey) {
-        if let Some(link) = self.procs.get(&(key.0, key.1)).and_then(|p| p.link) {
+        let transfer = self
+            .claims
+            .get(&key)
+            .and_then(|claim| claim.manager.as_ref())
+            .map(|manager| manager.transfer)
+            .filter(|&transfer| transfer != 0);
+        if let (Some(transfer), Some(link)) = (
+            transfer,
+            self.procs.get(&(key.0, key.1)).and_then(|p| p.link),
+        ) {
             self.store_send(StoreCommand::Cancel {
                 connection: link.connection,
-                transfer: key.2,
+                transfer,
             });
         }
     }
@@ -1181,10 +1300,11 @@ impl Core {
                     && !self.claims[&key].is_terminal()
                     && self.claims[&key].manager.as_ref().unwrap().remaining > 0
                 {
+                    let transfer = self.claims[&key].manager.as_ref().unwrap().transfer;
                     if self
                         .store_call(|reply| StoreCommand::RequestWindow {
                             connection: link.connection,
-                            transfer: key.2,
+                            transfer,
                             reply,
                         })
                         .is_err()
@@ -1214,10 +1334,11 @@ impl Core {
                     && self.puts[&key].remaining > 0
                     && !self.puts[&key].refused
                 {
+                    let transfer = self.puts[&key].transfer;
                     if self
                         .store_call(|reply| StoreCommand::RequestWindow {
                             connection: link.connection,
-                            transfer: key.2,
+                            transfer,
                             reply,
                         })
                         .is_err()
@@ -1260,6 +1381,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn store_cancel_reaches_the_owner_when_the_queue_is_full() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        commands.try_send(StoreCommand::Tick).unwrap();
+        let (core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(4096).unwrap(),
+            Some(commands),
+        );
+        let (waiting, entered) = std::sync::mpsc::channel();
+        let (sent, returned) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            waiting.send(()).unwrap();
+            core.store_send(StoreCommand::Cancel {
+                connection: 1,
+                transfer: 2,
+            });
+            sent.send(()).unwrap();
+        });
+        entered
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let returned_while_full = returned.recv_timeout(std::time::Duration::from_millis(100));
+        assert!(matches!(receiver.try_recv(), Ok(StoreCommand::Tick)));
+        sender.join().unwrap();
+
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(StoreCommand::Cancel {
+                connection: 1,
+                transfer: 2
+            })
+        ));
+        assert!(returned_while_full.is_err());
+    }
+
+    #[test]
     fn duplicate_put_logs_are_aggregated_at_doubling_totals() {
         let (mut core, _handle, _events) = Core::new(
             Default::default(),
@@ -1286,6 +1444,34 @@ mod tests {
             );
         }
         assert_eq!(core.present_puts, 4096);
+    }
+
+    #[test]
+    fn unlinked_put_logs_are_aggregated_at_doubling_totals() {
+        let (mut core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(4096).unwrap(),
+            None,
+        );
+        let mut logged = Vec::new();
+        for id in 1..=64 {
+            if let Some(message) = core.put_refusal_log(id, v2::Reason::Invalid, PUT_UNLINKED) {
+                assert!(message.contains(&format!("{id} page-only puts")));
+                logged.push(id);
+            }
+        }
+        assert_eq!(logged, [1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(core.unlinked_puts, 64);
+        // Any other INVALID refusal is a disagreement and is logged every time.
+        for id in 65..68 {
+            assert!(
+                core.put_refusal_log(id, v2::Reason::Invalid, "bad key")
+                    .is_some_and(|message| message.contains("bad key"))
+            );
+        }
+        assert_eq!(core.unlinked_puts, 64);
+        assert_eq!(core.present_puts, 0);
     }
 
     #[test]
@@ -1336,6 +1522,7 @@ mod tests {
                     connection: 1,
                     namespace: [0; 32],
                 },
+                transfer: 1,
                 pending_windows: 0,
                 remaining: 0,
                 windows: Default::default(),
@@ -1344,11 +1531,13 @@ mod tests {
                     source: true,
                     memory: true,
                     state: Party::Quarantined,
+                    quarantine_logged: false,
                 }],
                 refused: false,
                 key: Key::default(),
                 chain_pages: 0,
                 row: true,
+                packed: false,
                 accepted: None,
                 legs: Vec::new(),
                 deferred_commit: None,
@@ -1399,6 +1588,8 @@ mod tests {
                     unit_bytes: 4096,
                 })
                 .collect(),
+            placement: Default::default(),
+            codec_fields: Vec::new(),
             snapshot_pages: Vec::new(),
         };
         let geometry = vec![rank; 2];
@@ -1448,5 +1639,586 @@ mod tests {
             &[1, 2, 3],
             None
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn put_and_get_with_same_client_id_use_disjoint_store_transfers() {
+        use super::super::claims::{Claim, ManagerGet};
+        use super::super::core::OpenPeer;
+        use super::super::mp::{MpSide, MpState};
+
+        let (commands, mut receiver) = mpsc::channel(32);
+        let (mut core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(16 * 4096).unwrap(),
+            Some(commands),
+        );
+        // Spawn a responder that accepts StoreCommands and records transfer IDs.
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = receiver.recv().await {
+                match cmd {
+                    StoreCommand::Hello { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::Catalog { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    StoreCommand::PutBegin {
+                        transfer, reply, ..
+                    } => {
+                        let _ = seen_tx.send(("put_begin", transfer));
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::GetBegin {
+                        transfer, reply, ..
+                    } => {
+                        let _ = seen_tx.send(("get_begin", transfer));
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::Cancel { transfer, .. } => {
+                        let _ = seen_tx.send(("cancel", transfer));
+                    }
+                    StoreCommand::RequestWindow {
+                        transfer, reply, ..
+                    } => {
+                        let _ = seen_tx.send(("request_window", transfer));
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::WindowFilled { reply, .. }
+                    | StoreCommand::PutCommit { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, _out) = mpsc::channel(64);
+        let instance = [5; 16];
+        let nonce = [6; 16];
+        let sid = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: instance.to_vec(),
+                    process_nonce: nonce.to_vec(),
+                    scope: Some(v2::Scope {
+                        model_identity: vec![1; 32],
+                        layout_fingerprint: vec![2; 16],
+                        geometry: Some(v2::Geometry {
+                            page_tokens: 64,
+                            ranks: vec![v2::RankPlanes {
+                                plane_bytes: vec![4096],
+                                row_bytes: 4096,
+                            }],
+                            page_record_bytes: 4096,
+                            row_record_bytes: 4096,
+                        }),
+                    }),
+                    export_slots: 2,
+                    claim_slots: 2,
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+
+        let rec_key = Key {
+            consumed_tokens: 128,
+            digest: [9; 16],
+        };
+        core.put_begin(
+            sid,
+            v2::PutBegin {
+                put_id: 1,
+                key: Some(key_to(rec_key)),
+                bucket: vec![7; 16],
+                chain_pages: 2,
+                published_tail_pages: 2,
+                row: true,
+                mode: v2::CopyMode::SharedWindows as i32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let claim_key = (instance, nonce, 1);
+        let scope = core.sessions[&sid].scope;
+        let slices = core.scopes[&scope].valid.slices.clone();
+        let mp = MpState::new(MpSide::whole(&slices), MpSide::whole(&slices));
+        let mut claim = Claim::new_for_test(claim_key, sid, mp, &core.cfg.limits);
+        claim.manager = Some(ManagerGet {
+            transfer: 0,
+            checks: Default::default(),
+            remaining: 0,
+            pending: 0,
+            starts: vec![0],
+        });
+        core.claims.insert(claim_key, claim);
+        core.manager_get(claim_key, vec![rec_key], 0, 2, true)
+            .unwrap();
+
+        let put_transfer = core.puts[&(instance, nonce, 1)].transfer;
+        let get_transfer = core.claims[&claim_key].manager.as_ref().unwrap().transfer;
+        assert_ne!(
+            put_transfer, get_transfer,
+            "concurrent Put and Get with the same client ID must receive disjoint store transfer IDs"
+        );
+
+        // Cancelling the Put must cancel only the Put's store transfer, not the Claim's.
+        core.put_cancel(sid, v2::PutCancel { put_id: 1 }).unwrap();
+
+        drop(core);
+        responder.await.unwrap();
+        let mut seen = Vec::new();
+        while let Ok(item) = seen_rx.try_recv() {
+            seen.push(item);
+        }
+        assert!(seen.contains(&("put_begin", put_transfer)));
+        assert!(seen.contains(&("get_begin", get_transfer)));
+        assert!(seen.contains(&("cancel", put_transfer)));
+        assert!(!seen.contains(&("cancel", get_transfer)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linked_multi_process_put_stores_record_relative_window_first_page() {
+        use super::super::core::{OpenPeer, Proc};
+        use super::super::mp::{MpPeer, PutMp};
+        use super::super::pass::PassOut;
+        use crate::store::{PutAccept, WindowGrant};
+        use flare_selene::shared::{Geometry, RankPlanes, SliceLayout, SliceSums};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let (commands, mut receiver) = mpsc::channel(32);
+        let (mut core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(16 * 4096).unwrap(),
+            Some(commands),
+        );
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = receiver.recv().await {
+                match cmd {
+                    StoreCommand::Hello { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::Catalog { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    StoreCommand::WindowFilled { reply, .. }
+                    | StoreCommand::PutCommit { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (tx, _out) = mpsc::channel(64);
+        let instance = [8; 16];
+        let nonce = [9; 16];
+        let peer_proc = (instance, [10; 16]);
+        let sid = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: instance.to_vec(),
+                    process_nonce: nonce.to_vec(),
+                    scope: Some(v2::Scope {
+                        model_identity: vec![1; 32],
+                        layout_fingerprint: vec![2; 16],
+                        geometry: Some(v2::Geometry {
+                            page_tokens: 64,
+                            ranks: vec![
+                                v2::RankPlanes {
+                                    plane_bytes: vec![4096],
+                                    row_bytes: 4096,
+                                };
+                                2
+                            ],
+                            page_record_bytes: 8192,
+                            row_record_bytes: 8192,
+                        }),
+                    }),
+                    export_slots: 2,
+                    claim_slots: 2,
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+
+        let process = (instance, nonce);
+        core.procs.insert(
+            peer_proc,
+            Proc {
+                pid: None,
+                pidfd: None,
+                exited: false,
+                claim_hw: 0,
+                put_hw: 0,
+                idle_since: None,
+                link: None,
+            },
+        );
+        let layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            })
+            .unwrap(),
+        );
+        let parent_key = Key {
+            consumed_tokens: 128,
+            digest: [1; 16],
+        };
+        let child_key = Key {
+            consumed_tokens: 256,
+            digest: [2; 16],
+        };
+        let put_key = (instance, nonce, 1);
+        let link = core.procs[&process].link.unwrap();
+        core.puts.insert(
+            put_key,
+            PutRec {
+                phase: PutPhase::Open,
+                link,
+                transfer: 42,
+                pending_windows: 1,
+                remaining: 0,
+                windows: Default::default(),
+                parties: vec![Participant {
+                    owner: Owner::Proc(process),
+                    source: true,
+                    memory: true,
+                    state: Party::Idle,
+                    quarantine_logged: false,
+                }],
+                refused: false,
+                key: child_key,
+                chain_pages: 4,
+                row: true,
+                packed: false,
+                accepted: None,
+                legs: Vec::new(),
+                deferred_commit: None,
+                mp: PutMp {
+                    layout,
+                    peers: vec![MpPeer {
+                        rank: 1,
+                        proc: peer_proc,
+                        shared: true,
+                    }],
+                    windows: BTreeMap::new(),
+                    passes: 0,
+                    whole: Vec::new(),
+                    row: None,
+                },
+            },
+        );
+
+        // Manager accepts linked child starting at chain page 2 (2 tail pages).
+        core.put_answer(
+            process,
+            1,
+            Ok(PutAnswer::Accept(PutAccept {
+                transfer: 42,
+                parent: Some(parent_key),
+                first_page: 2,
+                record_bytes: 3 * 8192,
+                windows: 1,
+                capture_role: Default::default(),
+                packed: false,
+            })),
+        );
+        let hold = Arc::new(core.staging.allocate(3 * 8192).unwrap());
+        let offset = hold.offset() as u64;
+        core.put_answer(
+            process,
+            1,
+            Ok(PutAnswer::Grant(WindowGrant {
+                transfer: 42,
+                index: 0,
+                region: v2::Region::Staging as i32,
+                offset,
+                record_offset: 0,
+                length: 3 * 8192,
+                record: 0,
+                page_first: 2,
+                page_count: 2,
+                row: true,
+                hold: hold.into(),
+                packed: None,
+            })),
+        );
+
+        assert_eq!(
+            core.puts[&put_key].mp.windows[&0].first_page, 0,
+            "PutWin.first_page must be record-relative (grant.page_first - accepted.first_page)"
+        );
+
+        core.puts.get_mut(&put_key).unwrap().mp.passes = 1;
+        core.put_pass_done(
+            put_key,
+            0,
+            Ok(PassOut {
+                whole: SliceSums {
+                    pages: vec![0xAAAA, 0xBBBB],
+                    row: Some(0xCCCC),
+                },
+                slices: Vec::new(),
+            }),
+        );
+        assert_eq!(
+            core.puts[&put_key].mp.whole,
+            vec![Some(0xAAAA), Some(0xBBBB)]
+        );
+        assert_eq!(core.puts[&put_key].mp.row, Some(0xCCCC));
+
+        // Build matching header metadata and commit: must succeed, not fail with missing pages.
+        let scope = core.sessions[&sid].scope;
+        let desc = core.scopes[&scope].valid.descriptor.clone();
+        let rank = flare_selene::CacheGeometry {
+            page_tokens: desc.page_tokens,
+            page_capacity: 16,
+            row_capacity: 4,
+            row: flare_selene::Plane {
+                name: "state".into(),
+                address: 0x1000_0000,
+                unit_bytes: 4096,
+            },
+            planes: vec![flare_selene::Plane {
+                name: "k".into(),
+                address: 0x2000_0000,
+                unit_bytes: 4096,
+            }],
+            placement: Default::default(),
+            codec_fields: Vec::new(),
+            snapshot_pages: Vec::new(),
+        };
+        let geometry = vec![rank; 2];
+        let header = Header::new(
+            &geometry,
+            desc.identity,
+            desc.fingerprint,
+            child_key,
+            Some(parent_key),
+            [0; 16],
+            2,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let mut metadata = header.encode().unwrap().to_vec();
+        metadata.extend(vec![0u8; header.checksum_bytes() as usize]);
+        core.put_commit(
+            sid,
+            v2::PutCommit {
+                put_id: 1,
+                metadata_offset: 0,
+                metadata,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            core.puts[&put_key].phase,
+            PutPhase::Committed,
+            "linked multi-process put must commit once all record-relative pages are assembled"
+        );
+        drop(core);
+        responder.await.unwrap();
+    }
+
+    #[test]
+    fn put_inferred_disconnect_quarantine_and_idle_or_exited_guards() {
+        use super::super::{core::Proc, mp::PutMp};
+        use flare_selene::shared::{Geometry, RankPlanes, SliceLayout};
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    1
+                ],
+                page_record_bytes: 4096,
+                row_record_bytes: 4096,
+            })
+            .unwrap(),
+        );
+        let link = Link {
+            connection: 1,
+            namespace: [0; 32],
+        };
+        let make_core = || {
+            let (core, _handle, _events) = Core::new(
+                Default::default(),
+                Default::default(),
+                crate::arena::Arena::new(1 << 16).unwrap(),
+                None,
+            );
+            core
+        };
+        let insert_proc = |core: &mut Core, proc_key: ProcKey, exited: bool| {
+            core.procs.insert(
+                proc_key,
+                Proc {
+                    pid: None,
+                    pidfd: None,
+                    exited,
+                    claim_hw: 0,
+                    put_hw: 0,
+                    idle_since: None,
+                    link: None,
+                },
+            );
+        };
+        let make_rec = |core: &Core, with_window: bool, party: Participant| PutRec {
+            phase: PutPhase::Finished,
+            link,
+            transfer: 1,
+            pending_windows: 0,
+            remaining: 0,
+            windows: if with_window {
+                [(
+                    0,
+                    crate::store::WindowHold::new(Arc::new(core.staging.allocate(4096).unwrap())),
+                )]
+                .into()
+            } else {
+                Default::default()
+            },
+            parties: vec![party],
+            refused: false,
+            key: Key::default(),
+            chain_pages: 1,
+            row: false,
+            packed: false,
+            accepted: None,
+            legs: Vec::new(),
+            deferred_commit: None,
+            mp: PutMp {
+                layout: layout.clone(),
+                peers: Vec::new(),
+                windows: BTreeMap::new(),
+                passes: 0,
+                whole: Vec::new(),
+                row: None,
+            },
+        };
+
+        // 1. Inferred disconnect on a Finished put with unreleased window logs once on tick.
+        let mut core = make_core();
+        let proc_key = ([10; 16], [11; 16]);
+        insert_proc(&mut core, proc_key, false);
+        let key = (proc_key.0, proc_key.1, 12);
+        let rec = make_rec(
+            &core,
+            true,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0]
+                .contains("1 windows, 4096 bytes): process disconnected without fencing"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.puts_settle(key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 2. Exited process on a Finished put emits zero quarantine logs.
+        let mut core = make_core();
+        insert_proc(&mut core, proc_key, true);
+        let rec = make_rec(
+            &core,
+            true,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.puts_settle(key);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+
+        // 3. Idle writer (all windows filled / none granted) emits zero quarantine logs.
+        let mut core = make_core();
+        insert_proc(&mut core, proc_key, false);
+        let rec = make_rec(
+            &core,
+            false,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Idle,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.puts_settle(key);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+
+        // 4. Finished put with Pending participant but zero retained windows emits zero logs.
+        let mut core = make_core();
+        insert_proc(&mut core, proc_key, false);
+        let rec = make_rec(
+            &core,
+            false,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.puts_settle(key);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
     }
 }

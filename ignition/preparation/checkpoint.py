@@ -14,14 +14,14 @@ import hashlib
 import json
 import math
 import os
-from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
-from . import qwen38
-from .quantization import expert_format, linear_format, quantized_layers
+if TYPE_CHECKING:
+    from ignition.declaration import CheckpointOverlay
 
 
 class CheckpointError(ValueError):
@@ -79,91 +79,6 @@ class IndexedCheckpoint:
         return self.snapshot
 
 
-@dataclass(frozen=True, slots=True)
-class CheckpointManifest(IndexedCheckpoint):
-    metadata_sha256: Mapping[str, str]
-    headers_sha256: str
-    generation_config: Mapping
-
-    def to_dict(self) -> dict:
-        sizes = Counter()
-        counts = Counter()
-        csf_bytes = Counter()
-        for tensor in self.tensors.values():
-            sizes[tensor.component] += tensor.nbytes
-            counts[tensor.component] += 1
-            if ".csf32_" in tensor.name or ".nvfp4_csf_" in tensor.name:
-                csf_bytes[tensor.name.rsplit(".", 1)[1]] += tensor.nbytes
-        gpu_bytes = sum(sizes[key] for key in ("decoder_experts", "decoder_other", "vision"))
-        return {
-            "model_id": qwen38.MODEL_ID,
-            "reference_revision": qwen38.REVISION,
-            "architecture": qwen38.ARCHITECTURE,
-            "snapshot": str(self.snapshot),
-            "validation": {
-                "tensor_payloads_read": False,
-                "tensor_payloads_verified": False,
-                "checks": [
-                    "config", "generation_config", "quantization_map", "tensor_names",
-                    "shapes", "dtypes", "file_ranges", "index_coverage", "header_fingerprints",
-                    "frontend_asset_fingerprints",
-                ],
-                "unverified": [
-                    "tensor_values", "scale_values", "csf_exception_contents",
-                    "ple_hash_constants", "inference_correctness",
-                ],
-            },
-            "metadata_sha256": dict(self.metadata_sha256),
-            "frontend_assets": {
-                name: {"path": str(self.snapshot / name), "sha256": self.metadata_sha256[name]}
-                for name in qwen38.FRONTEND_SHA256
-            },
-            "headers_sha256": self.headers_sha256,
-            "tensor_count": len(self.tensors),
-            "shard_count": len(self.shards),
-            "payload_bytes": sum(sizes.values()),
-            "gpu_stored_bytes": gpu_bytes,
-            "ngram_stored_bytes": sizes["ple_tables"],
-            "excluded_stored_bytes": sizes["mtp"],
-            "components": {
-                key: {"tensor_count": counts[key], "stored_bytes": sizes[key]}
-                for key in sorted(sizes)
-            },
-            "geometry": {
-                "text": dict(qwen38.TEXT_GEOMETRY),
-                "vision": dict(qwen38.VISION_GEOMETRY),
-                "gdn_layers": [i for i in range(48) if i % 4 != 3],
-                "sparse_attention_layers": list(range(3, 48, 4)),
-            },
-            "quantization": {
-                "module_counts": dict(Counter(
-                    entry["quant_algo"] for entry in quantized_layers(
-                        _parse_json((self.snapshot / "config.json").read_bytes(), "config.json")
-                    ).values()
-                )),
-                "excluded_mtp_aliases": [qwen38.EXCLUDED_QUANTIZATION_ALIAS],
-                "csf_stored_bytes": dict(csf_bytes),
-            },
-            "ple": {
-                "prefix": qwen38.PLE_PREFIX,
-                "table_planes": 128,
-                "rows_per_plane": 2500012,
-                "packed_width": 80,
-                "scale_width": 10,
-                "logical_embedding_width": 160,
-            },
-            "generation_config": dict(self.generation_config),
-            "shards": [
-                {
-                    "path": shard.path, "file_size": shard.file_size,
-                    "header_size": shard.header_size, "header_sha256": shard.header_sha256,
-                    "tensor_count": shard.tensor_count,
-                }
-                for shard in self.shards
-            ],
-        }
-
-
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -183,8 +98,8 @@ def _parse_json(raw: bytes, source: str) -> dict:
     return value
 
 
-_DTYPE_BYTES = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1,
-                "I8": 1, "U8": 1, "U16": 2, "I32": 4, "U32": 4, "I64": 8}
+_DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1,
+                "I8": 1, "U8": 1, "I16": 2, "U16": 2, "I32": 4, "U32": 4, "I64": 8}
 
 
 def _read_header(path: Path, shard: str) -> tuple[ShardMetadata, dict[str, TensorMetadata]]:
@@ -249,94 +164,6 @@ def _read_header(path: Path, shard: str) -> tuple[ShardMetadata, dict[str, Tenso
     return metadata, tensors
 
 
-def _validate_config(config: dict) -> None:
-    if (
-        config.get("architectures") != [qwen38.ARCHITECTURE]
-        or config.get("model_type") != "qwen4_exp"
-    ):
-        raise CheckpointError(f"expected architecture {qwen38.ARCHITECTURE}")
-    for section, expected in (
-        ("text_config", qwen38.TEXT_GEOMETRY), ("vision_config", qwen38.VISION_GEOMETRY)
-    ):
-        actual = config.get(section)
-        if not isinstance(actual, dict):
-            raise CheckpointError(f"missing {section}")
-        for field, value in expected.items():
-            if actual.get(field) != value:
-                raise CheckpointError(
-                    f"{section}.{field}: expected {value!r}, got {actual.get(field)!r}"
-                )
-    expected_layers = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(48)]
-    if config["text_config"].get("layer_types") != expected_layers:
-        raise CheckpointError(
-            "text_config.layer_types: expected 36 GDN and 12 interleaved sparse-attention layers"
-        )
-    try:
-        actual = quantized_layers(config)
-        expected = qwen38.expected_quantization()
-        for name, recipe in expected.items():
-            if name.endswith(".experts"):
-                fmt, mode = expert_format(actual, name)
-                if name.startswith("mtp.") and fmt == "nvfp4_csf":
-                    raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
-            elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
-                if actual.get(name) != recipe:
-                    raise CheckpointError(
-                        f"quantized_layers.{name}: expected {recipe!r}, got {actual.get(name)!r}"
-                    )
-            else:
-                linear_format(actual, name)
-    except ValueError as exc:
-        raise CheckpointError(str(exc)) from exc
-    extra = actual.keys() - expected.keys()
-    if extra:
-        raise CheckpointError(f"unmapped quantization entry: {min(extra)}")
-
-
-def _validate_tensors(tensors: Mapping[str, TensorMetadata], quantization=None) -> None:
-    unmatched = set(tensors)
-    for name, dtype, shape in qwen38.expected_tensors(quantization):
-        tensor = tensors.get(name)
-        if tensor is None:
-            raise CheckpointError(f"missing required tensor: {name}")
-        if (
-            tensor.dtype != dtype or len(tensor.shape) != len(shape)
-            or any(expected is not None and actual != expected
-                   for actual, expected in zip(tensor.shape, shape))
-        ):
-            raise CheckpointError(
-                f"{name}: expected {dtype} {shape}, got {tensor.dtype} {tensor.shape}"
-            )
-        if shape == (None,) and tensor.shape[0] > 102400:
-            raise CheckpointError(f"{name}: CSF exception count exceeds the scale element count")
-        unmatched.remove(name)
-    for name in tuple(unmatched):
-        if not name.endswith(".input_scale") or quantization is None:
-            continue
-        entry = quantization.get(name.removesuffix(".input_scale"), {})
-        if entry.get("quant_algo") != "NVFP4" or entry.get("weight_scale_encoding") is not None:
-            continue
-        tensor = tensors[name]
-        if tensor.dtype != "F32" or tensor.shape not in ((), (1,)):
-            raise CheckpointError(f"{name}: expected one F32 activation scale")
-        unmatched.remove(name)
-    if unmatched:
-        raise CheckpointError(f"unmapped tensor: {min(unmatched)}")
-
-
-def _inspect_frontend_assets(snapshot: Path) -> dict[str, str]:
-    fingerprints = {}
-    for name, expected in qwen38.FRONTEND_SHA256.items():
-        with (snapshot / name).open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        if digest != expected:
-            raise CheckpointError(
-                f"{name}: SHA256 does not match reference revision {qwen38.REVISION}"
-            )
-        fingerprints[name] = digest
-    return fingerprints
-
-
 def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
     """Read indexed safetensors geometry and validate byte ranges without CUDA.
 
@@ -354,9 +181,9 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
             from .csf_checkpoint import inspect_mxfp4_csf
 
             return inspect_mxfp4_csf(snapshot, description)
-    if not (snapshot / "model.safetensors.index.json").exists() and (
-            (snapshot / "model.safetensors").is_file() or remote is not None and "model.safetensors" in remote.files):
-        shard, tensors = _read_header(snapshot / "model.safetensors", "model.safetensors")
+    single = snapshot / "model.safetensors"
+    if not (snapshot / "model.safetensors.index.json").exists() and _file_size_or_none(single, remote) is not None:
+        shard, tensors = _read_header(single, "model.safetensors")
         return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
     index = _parse_json((snapshot / "model.safetensors.index.json").read_bytes(),
                         "model.safetensors.index.json")
@@ -364,6 +191,8 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
 
 
 def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoint:
+    from ignition.declaration import validate_relative_path
+
     weight_map = index.get("weight_map")
     if not isinstance(weight_map, dict) or not weight_map:
         raise CheckpointError("model.safetensors.index.json: missing weight_map")
@@ -372,8 +201,11 @@ def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoin
         if not name or not isinstance(shard, str):
             raise CheckpointError(f"invalid indexed shard for {name}: {shard!r}")
         if shard not in shard_names:
-            path = PurePosixPath(shard)
-            if path.is_absolute() or ".." in path.parts or not shard.endswith(".safetensors"):
+            try:
+                validate_relative_path(shard, f"indexed shard for {name}")
+            except ValueError as error:
+                raise CheckpointError(f"invalid indexed shard for {name}: {shard!r}") from error
+            if not shard.endswith(".safetensors"):
                 raise CheckpointError(f"invalid indexed shard for {name}: {shard!r}")
             shard_names.add(shard)
     tensors, shards = {}, []
@@ -390,41 +222,273 @@ def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoin
     if missing:
         raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
     total = sum(tensor.nbytes for tensor in tensors.values())
-    if (
-        not isinstance(index.get("metadata"), dict)
-        or index["metadata"].get("total_size") != total
-    ):
-        raise CheckpointError(f"index total_size does not match tensor payload bytes: {total}")
+    declared = index["metadata"].get("total_size") if isinstance(index.get("metadata"), dict) else None
+    if type(declared) is not int or declared < total:
+        raise CheckpointError(f"index total_size is invalid for tensor payload bytes: {total}")
     return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
 
 
-def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
-    """Validate model geometry and declared storage; tensor payloads are not read.
+_UNSET = object()
 
-    The returned shard_paths and index_path can be passed to b12x's weight
-    session. Exclude mtp.* while routing the remaining tensors into the recipe.
-    File paths remain caller-owned and must not change between inspection and
-    loading. The loader must perform its own range and source-lifetime checks.
+
+def _validate_overlay_arg(overlay: object) -> CheckpointOverlay:
+    from ignition.declaration import CheckpointOverlay
+
+    if not isinstance(overlay, CheckpointOverlay):
+        raise TypeError("overlay must be a CheckpointOverlay")
+    return overlay
+
+
+def _file_size_or_none(path: Path, remote=_UNSET) -> int | None:
+    if remote is _UNSET:
+        from .checkpoint_source import source_for
+
+        remote = source_for(path)
+    if remote is not None:
+        resolved = path.resolve()
+        if resolved.is_relative_to(remote.snapshot):
+            entry = remote.files.get(resolved.relative_to(remote.snapshot).as_posix())
+            if entry is not None:
+                return entry["bytes"]
+    return path.stat().st_size if path.is_file() else None
+
+
+def _has_safetensors_assets(directory: Path, remote=_UNSET) -> bool:
+    if (directory / "model.safetensors.index.json").is_file():
+        return True
+    return _file_size_or_none(directory / "model.safetensors", remote) is not None
+
+
+def _read_manifest_json(manifest_path: Path) -> dict | None:
+    if not manifest_path.is_file() and not manifest_path.is_symlink():
+        return None
+    try:
+        raw = manifest_path.read_bytes()
+    except OSError as error:
+        raise CheckpointError(f"{manifest_path} is unreadable: {error}") from error
+    return _parse_json(raw, str(manifest_path))
+
+
+def read_overlay_manifest(root: str | Path, overlay: CheckpointOverlay) -> dict | None:
+    """Return the parsed overlay manifest when `root` declares `overlay.schema`, else None.
+
+    Speculative probe for unknown checkpoint directories: returns `None` when
+    `overlay.manifest` is absent or declares a different schema. Raises
+    `TypeError` if `overlay` is not a `CheckpointOverlay`, and
+    `CheckpointError` when `overlay.manifest` exists under `root` but cannot be
+    read as a JSON object.
     """
-    snapshot = Path(snapshot).expanduser().absolute()
-    metadata = _inspect_frontend_assets(snapshot)
+    _validate_overlay_arg(overlay)
+    manifest = _read_manifest_json(Path(root).expanduser() / overlay.manifest)
+    return manifest if manifest is not None and manifest.get("schema") == overlay.schema else None
 
-    def read_json(name):
-        raw = (snapshot / name).read_bytes()
-        metadata[name] = hashlib.sha256(raw).hexdigest()
-        return _parse_json(raw, name)
 
-    config = read_json("config.json")
-    _validate_config(config)
-    index = read_json("model.safetensors.index.json")
-    generation = read_json("generation_config.json")
-    indexed = _inspect_indexed_checkpoint(snapshot, index)
-    tensors, shards = indexed.tensors, indexed.shards
-    _validate_tensors(tensors, quantized_layers(config))
-    header_digest = hashlib.sha256()
-    for shard in shards:
-        header_digest.update(shard.path.encode() + b"\0" + bytes.fromhex(shard.header_sha256))
-    return CheckpointManifest(
-        snapshot, MappingProxyType(tensors), tuple(shards), MappingProxyType(metadata),
-        header_digest.hexdigest(), MappingProxyType(generation),
-    )
+def _require_overlay_manifest(
+    resolved: Path,
+    overlay: CheckpointOverlay,
+    manifest: Mapping[str, object] | None = None,
+) -> Mapping[str, object]:
+    if manifest is None:
+        parsed = _read_manifest_json(resolved / overlay.manifest)
+        if parsed is None:
+            raise CheckpointError(f"{resolved} is missing overlay manifest {overlay.manifest}")
+    else:
+        if not isinstance(manifest, Mapping):
+            raise TypeError("manifest must be a mapping or None")
+        parsed = manifest
+    if parsed.get("schema") != overlay.schema:
+        raise CheckpointError(
+            f"{resolved} overlay manifest {overlay.manifest} does not declare schema {overlay.schema!r}"
+        )
+    return parsed
+
+
+def _overlay_assets_root(resolved: Path, overlay: CheckpointOverlay, remote=_UNSET) -> Path:
+    assets = resolved / overlay.assets_subdir if overlay.assets_subdir else resolved
+    if not _has_safetensors_assets(assets, remote):
+        location = f" under {overlay.assets_subdir!r}" if overlay.assets_subdir else ""
+        raise CheckpointError(
+            f"{resolved} declares overlay {overlay.schema!r} but lacks safetensors assets{location}"
+        )
+    return assets
+
+
+def checkpoint_assets_root(
+    root: str | Path,
+    overlay: CheckpointOverlay | None = None,
+    *,
+    manifest: Mapping[str, object] | None = None,
+) -> Path:
+    """Return the directory holding `root`'s safetensors index and frontend assets.
+
+    When `overlay` is `None`, returns `Path(root).expanduser()` unchanged. When
+    `overlay` is a declared `CheckpointOverlay`, resolution fails closed:
+    requires `overlay.manifest` (or the supplied `manifest` mapping) to declare
+    `overlay.schema` and requires safetensors carrier assets (indexed or
+    single-file, including under an active `RemoteSource`) at
+    `root / overlay.assets_subdir` (or `root` when `assets_subdir` is empty),
+    raising `CheckpointError` otherwise so callers holding a resolved overlay
+    never silently fall back to root metadata or licenses. Use
+    `read_overlay_manifest` to probe unknown directories speculatively.
+    """
+    resolved = Path(root).expanduser()
+    if overlay is None:
+        return resolved
+    _validate_overlay_arg(overlay)
+    _require_overlay_manifest(resolved, overlay, manifest=manifest)
+    from .checkpoint_source import source_for
+
+    remote = source_for(resolved)
+    return _overlay_assets_root(resolved, overlay, remote)
+
+
+def _overlay_manifest_files(manifest: Mapping[str, object]) -> tuple[tuple[str, int], ...]:
+    """Validate required overlay manifest `files` entries and return `(relative_path, byte_size)` pairs."""
+    from ignition.declaration import validate_relative_path
+
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise CheckpointError("overlay manifest 'files' must be a nonempty list")
+    entries = []
+    seen = set()
+    for entry in files:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        size = entry.get("bytes") if isinstance(entry, dict) else None
+        if type(size) is not int or size <= 0:
+            raise CheckpointError(f"overlay manifest file entry {entry!r} has an invalid byte size")
+        try:
+            validated = validate_relative_path(path, "overlay manifest file path")
+        except ValueError as error:
+            raise CheckpointError(str(error)) from error
+        if validated in seen:
+            raise CheckpointError(f"overlay manifest repeats file path {validated!r}")
+        seen.add(validated)
+        entries.append((validated, size))
+    return tuple(entries)
+
+
+def _validate_carrier_assets(assets: Path, *, check_shards: bool, remote=_UNSET) -> int:
+    """Validate carrier safetensors metadata (and shards when `check_shards` is True) and return payload bytes."""
+    from ignition.declaration import validate_relative_path
+
+    index_path = assets / "model.safetensors.index.json"
+    single_path = assets / "model.safetensors"
+    if index_path.is_file():
+        try:
+            raw = index_path.read_bytes()
+        except OSError as error:
+            raise CheckpointError(f"{index_path} is unreadable: {error}") from error
+        index = _parse_json(raw, str(index_path))
+        metadata = index.get("metadata")
+        carrier = metadata.get("total_size") if isinstance(metadata, dict) else None
+        if type(carrier) is not int or carrier <= 0:
+            raise CheckpointError(f"{assets} has an invalid safetensors total_size: {carrier!r}")
+        if check_shards:
+            weight_map = index.get("weight_map")
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise CheckpointError(f"{assets} has an invalid safetensors weight_map")
+            seen_shards: set[str] = set()
+            for shard in weight_map.values():
+                if not isinstance(shard, str):
+                    raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}")
+                seen_shards.add(shard)
+            missing = []
+            for shard in sorted(seen_shards):
+                try:
+                    validate_relative_path(shard, "carrier safetensors shard")
+                except ValueError as error:
+                    raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}") from error
+                if not shard.endswith(".safetensors"):
+                    raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}")
+                size = _file_size_or_none(assets / shard, remote)
+                if size is None or size <= 0:
+                    missing.append(shard)
+            if missing:
+                raise CheckpointError(
+                    f"{assets} lacks carrier tensor files named by its safetensors index: {', '.join(missing)}"
+                )
+        return carrier
+    carrier = _file_size_or_none(single_path, remote)
+    if carrier is not None:
+        if carrier <= 0:
+            raise CheckpointError(f"{assets} has an invalid safetensors file size: {carrier!r}")
+        return carrier
+    raise CheckpointError(f"{assets} has no safetensors index or weights file")
+
+
+def _validate_overlay_files(
+    resolved: Path,
+    overlay: CheckpointOverlay,
+    entries: tuple[tuple[str, int], ...],
+    remote=_UNSET,
+) -> None:
+    missing_required = [rel for rel in overlay.required_files if _file_size_or_none(resolved / rel, remote) is None]
+    if missing_required:
+        raise CheckpointError(f"{resolved} lacks required overlay files: {', '.join(missing_required)}")
+    missing: list[str] = []
+    mismatched: list[str] = []
+    for rel, expected_size in entries:
+        actual = _file_size_or_none(resolved / rel, remote)
+        if actual is None:
+            missing.append(rel)
+        elif actual != expected_size:
+            mismatched.append(f"{rel} (expected {expected_size} bytes, got {actual})")
+    if missing and mismatched:
+        raise CheckpointError(
+            f"{resolved} has incomplete files declared by its overlay manifest;"
+            f" missing: {', '.join(missing)}; size mismatch: {', '.join(mismatched)}"
+        )
+    if missing:
+        raise CheckpointError(f"{resolved} lacks files declared by its overlay manifest: {', '.join(missing)}")
+    if mismatched:
+        raise CheckpointError(
+            f"{resolved} has size-mismatched files declared by its overlay manifest: {', '.join(mismatched)}"
+        )
+
+
+def check_overlay(
+    root: str | Path,
+    overlay: CheckpointOverlay,
+    *,
+    manifest: Mapping[str, object] | None = None,
+    complete: bool = True,
+) -> tuple[Path, int]:
+    """Validate an overlay snapshot in one manifest read and return `(assets_root, stored_bytes)`.
+
+    Reads `overlay.manifest` once (unless `manifest` is already provided) and
+    verifies `overlay.schema` and the required nonempty `files` inventory. When
+    `complete` is True, requires the manifest, every `overlay.required_files`
+    entry, every manifest-declared file at its expected byte size, and the
+    carrier safetensors index and non-empty shard files under
+    `overlay.assets_subdir` (or `root` when empty). When `complete` is False
+    (pre-download metadata validation), returns `(resolved, 0)` if `manifest` is
+    not supplied and `overlay.manifest` is absent on disk, and validates carrier
+    metadata only when present without requiring shards or sidecars on disk.
+    Raises `CheckpointError` on failure.
+    """
+    _validate_overlay_arg(overlay)
+    resolved = Path(root).expanduser()
+    from .checkpoint_source import source_for
+
+    remote = source_for(resolved)
+    if manifest is None and not complete:
+        parsed = _read_manifest_json(resolved / overlay.manifest)
+        if parsed is None:
+            return resolved, 0
+        if parsed.get("schema") != overlay.schema:
+            raise CheckpointError(
+                f"{resolved} overlay manifest {overlay.manifest} does not declare schema {overlay.schema!r}"
+            )
+    else:
+        parsed = _require_overlay_manifest(resolved, overlay, manifest=manifest)
+    entries = _overlay_manifest_files(parsed)
+    sidecar_bytes = sum(size for _, size in entries)
+    if not complete:
+        assets = resolved / overlay.assets_subdir if overlay.assets_subdir else resolved
+        if _has_safetensors_assets(assets, remote):
+            return assets, _validate_carrier_assets(assets, check_shards=False, remote=remote) + sidecar_bytes
+        return assets, sidecar_bytes
+    assets = _overlay_assets_root(resolved, overlay, remote)
+    _validate_overlay_files(resolved, overlay, entries, remote)
+    carrier_bytes = _validate_carrier_assets(assets, check_shards=True, remote=remote)
+    return assets, carrier_bytes + sidecar_bytes

@@ -37,6 +37,8 @@ pub struct IndexEntry {
     pub row: bool,
     pub tier: Tier,
     pub bytes: u64,
+    pub packed: bool,
+    pub required_profiles: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,17 +134,23 @@ impl Announcer {
         self.wake.notify_one();
     }
 
-    /// A holding moved down the cascade: `to` is added and the `from` holding
-    /// removed as one step, so a lookup never sees neither.
+    /// A holding moved down the cascade: `from` is removed before `to` is added
+    /// so an at-capacity index admits `to` in the freed slot without overflowing.
     pub fn spilled(&self, to: IndexEntry, from: Tier) {
         let mut state = self.state.lock().unwrap();
         let key = to.key;
-        let added = state.upsert(&to);
         let removed = state.remove(key, from);
-        if added || removed {
+        let added = state.upsert(&to);
+        if added {
             state.push(Notice::Spilled {
                 to,
                 from_tier: from,
+            });
+        } else if removed {
+            state.push(Notice::Evicted {
+                key,
+                tier: from,
+                heir: None,
             });
         }
         drop(state);
@@ -255,6 +263,8 @@ mod tests {
             row: true,
             tier,
             bytes: 4096,
+            packed: false,
+            required_profiles: Vec::new(),
         }
     }
 

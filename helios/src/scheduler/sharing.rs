@@ -9,6 +9,8 @@
 use super::*;
 use flare_selene::{ExportChain, ExportNode, ExportRefusal};
 
+const MAX_COMPACTED_ANCESTORS_PER_NODE: usize = 256;
+
 /// A checkpoint that left the GPU cache, reported at logical removal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvictedCheckpoint {
@@ -33,12 +35,51 @@ impl RequestScheduler {
         self.track_evictions = true;
     }
 
-    /// Retires cache entries under pressure, queueing a notice for each when
-    /// tracking is enabled. Every eviction in the scheduler goes through here.
+    /// Retire cache entries for mandatory execution resources and queue notices
+    /// when tracking is enabled.
     pub(super) fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
         let report = self.cache.evict(target);
+        self.record_evictions(&report);
+        report
+    }
+
+    pub(super) fn record_evictions(&mut self, report: &EvictionReport) {
+        let mut retired_heir = HashMap::new();
+        let mut offered = Vec::with_capacity(report.retired.len());
         for retired in &report.retired {
-            self.offered_publications.remove(&retired.checkpoint);
+            self.pending_reoffers.remove(&retired.checkpoint);
+            offered.push(self.offered_publications.remove(&retired.checkpoint));
+            if let Some(heir) = retired.heir {
+                retired_heir.insert(retired.checkpoint, heir);
+            }
+        }
+        for (retired, was_offered) in report.retired.iter().zip(offered) {
+            let mut inherited = self
+                .compacted_ancestors
+                .remove(&retired.checkpoint)
+                .unwrap_or_default();
+            if was_offered {
+                inherited.push(retired.key);
+            }
+            if !inherited.is_empty()
+                && let Some(mut survivor) = retired.heir
+            {
+                while let Some(&next) = retired_heir.get(&survivor) {
+                    survivor = next;
+                }
+                if self.cache.checkpoint(survivor).is_ok() {
+                    let entry = self.compacted_ancestors.entry(survivor).or_default();
+                    entry.extend(inherited);
+                    entry.sort_unstable_by(|a, b| b.consumed_tokens.cmp(&a.consumed_tokens));
+                    entry.dedup();
+                    if entry.len() > MAX_COMPACTED_ANCESTORS_PER_NODE {
+                        entry.truncate(MAX_COMPACTED_ANCESTORS_PER_NODE);
+                        if self.track_evictions {
+                            self.evictions_lost = true;
+                        }
+                    }
+                }
+            }
         }
         if self.track_evictions {
             for retired in &report.retired {
@@ -58,7 +99,7 @@ impl RequestScheduler {
                             if !self.publications.contains(child)
                                 && self
                                     .publication(*child)
-                                    .is_some_and(|node| node.parent == Some(key))
+                                    .is_some_and(|node| node.parent() == Some(key))
                             {
                                 self.publications.push(*child);
                             }
@@ -81,7 +122,6 @@ impl RequestScheduler {
                 });
             }
         }
-        report
     }
 
     /// Evictions since tracking was enabled or the previous call, oldest first.
@@ -92,6 +132,27 @@ impl RequestScheduler {
     /// Whether notices were dropped since the previous call.
     pub fn take_evictions_lost(&mut self) -> bool {
         std::mem::take(&mut self.evictions_lost)
+    }
+
+    /// Offered ancestors compacted into `id` or any un-offered ancestor between
+    /// `id` and its nearest offered GPU ancestor, in descending token order.
+    pub fn compacted_ancestors(&self, id: CheckpointId) -> Vec<PrefixKey> {
+        let mut out = Vec::new();
+        let mut cursor = Some(id);
+        let mut first = true;
+        while let Some(node_id) = cursor {
+            if !first && self.offered_publications.contains(&node_id) {
+                break;
+            }
+            first = false;
+            if let Some(keys) = self.compacted_ancestors.get(&node_id) {
+                out.extend_from_slice(keys);
+            }
+            cursor = self.cache.checkpoint(node_id).ok().and_then(|n| n.parent());
+        }
+        out.sort_unstable_by(|a, b| b.consumed_tokens.cmp(&a.consumed_tokens));
+        out.dedup();
+        out
     }
 
     pub fn checkpoint_by_key(
@@ -153,7 +214,7 @@ impl RequestScheduler {
         })
     }
 
-    fn decode_growth_pages(&self) -> usize {
+    pub(super) fn decode_growth_pages(&self) -> usize {
         self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
@@ -163,10 +224,15 @@ impl RequestScheduler {
                     && !request.preempted
             })
             .map(|request| {
-                self.pages_through(request, request.scheduled_consumed + self.decode_horizon())
-                    .saturating_sub(request.reserved_pages.len())
+                self.pages_through(
+                    request,
+                    request
+                        .scheduled_consumed
+                        .saturating_add(self.decode_horizon()),
+                )
+                .saturating_sub(request.reserved_pages.len())
             })
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 
     /// Whether pinning `id` for an export still leaves room for every running
@@ -174,10 +240,6 @@ impl RequestScheduler {
     /// the supply is free storage, storage awaiting retirement fences, and
     /// what eviction could still reclaim with `id` pinned. Read-only.
     pub fn export_fits(&self, id: CheckpointId, next: Option<NextAdmission>) -> bool {
-        let Ok(reclaimable) = self.cache.reclaimable_if_pinned(id) else {
-            return false;
-        };
-        let (backing, retiring) = self.pending_backing(&reclaimable);
         let decode = self.decode_growth_pages();
         // Admission can need one snapshot id for an inbound restore.
         let (pages, snapshots) = next.map_or((0, 0), |next| {
@@ -185,8 +247,23 @@ impl RequestScheduler {
                 self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
             (pages, 1)
         });
-        self.projected_fits(&backing, &retiring, decode + pages, snapshots)
+        let need_pages = decode + pages;
+        if snapshots == 0 && self.free_pages.len() >= need_pages {
+            #[cfg(test)]
+            EXPORT_FITS_FAST_PATH_HITS.set(EXPORT_FITS_FAST_PATH_HITS.get() + 1);
+            return self.cache.checkpoint(id).is_ok();
+        }
+        let Ok(reclaimable) = self.cache.reclaimable_if_pinned(id) else {
+            return false;
+        };
+        self.projected_fits_after(&reclaimable, need_pages, snapshots)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPORT_FITS_FAST_PATH_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

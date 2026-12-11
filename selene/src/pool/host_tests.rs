@@ -79,13 +79,15 @@ impl Rig {
             (0..ROW).map(|i| (i + first_id as usize) as u8).collect(),
         );
         PublishedCheckpoint {
+            capture_role: crate::CaptureRole::Endpoint,
             id: CheckpointId::new(self.next),
             key: self.history.key_at(consumed).unwrap(),
-            parent: None,
+            ancestors: Vec::new(),
             bucket: self.history.bucket_at(consumed).unwrap(),
             chain_pages: (0..pages as u32).map(|p| PageId(first_id + p)).collect(),
             tail_pages: pages,
             slot: StateSlotId(first_id),
+            prefill_saved_ns: 0,
         }
     }
 

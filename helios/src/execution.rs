@@ -7,6 +7,7 @@
 //! Fixed-capacity graph execution over two pinned transport frames.
 
 mod manifest;
+pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
 mod rank_stream;
 mod ranks;
@@ -17,6 +18,7 @@ pub mod rendezvous;
 pub mod roce;
 pub mod roce_fabric;
 mod threaded;
+mod watchdog;
 pub use rank_stream::RankStream;
 pub use ranks::RankPeers;
 mod transport;
@@ -34,8 +36,11 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 mod tests;
 
 pub use manifest::{
-    ABI_VERSION, BATCH_CAPACITIES, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
-    GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
-    DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS, resolve_completion_token_capacity, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS, REQUEST_LANES,
-    SamplingMode,
+    ABI_VERSION, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
+    GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PersistentWorkerControl,
+    PersistentWorkerDescriptor, PersistentWorkerReader, PersistentWorkerSnapshot, PrefixAllocation,
+    InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
+    COMPLETION_METADATA_FIELDS, resolve_completion_token_capacity,
+    MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS, REQUEST_LANES, SamplingMode,
+    WorkerState,
 };

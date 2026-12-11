@@ -4,12 +4,78 @@
 
 """Semantic host uploads and persistent-state dependencies of prepared programs."""
 
+from enum import IntEnum
+import math
+import numbers
+import struct
+
 from . import runtime_core_pb2 as p
 
+_FP32_MAX = 3.4028234663852886e38
 
-def binding(buffer, source, indexing=p.SUBMISSION_ROW, *, offset=0, padding=0, tensor=""):
-    return dict(buffer=buffer, source=source, indexing=indexing, value_offset=offset,
-                padding=padding, tensor=tensor)
+
+class CodecEncoding(IntEnum):
+    """Lossless KV-checkpoint field encodings matching Selene's codec table."""
+
+    BYTES = 0
+    FLOAT32_MATRIX_128 = 1
+    BFLOAT16 = 2
+    CONVOLUTION_20 = 20
+    CONVOLUTION_32 = 32
+    LATENT_528 = 40
+    INDEX_132 = 41
+    FP8_PAGE_512 = 42
+    WINDOW_FP4 = 45
+    LATENT_FP4 = 47
+    LATENT_576 = 48
+
+    @property
+    def block_bytes(self) -> int:
+        return _CODEC_BLOCK_BYTES[self]
+
+    @property
+    def offset_alignment(self) -> int:
+        return 4 if self is CodecEncoding.FLOAT32_MATRIX_128 else 1
+
+
+_CODEC_BLOCK_BYTES = {
+    CodecEncoding.BYTES: 1,
+    CodecEncoding.FLOAT32_MATRIX_128: 65_536,
+    CodecEncoding.BFLOAT16: 2,
+    CodecEncoding.CONVOLUTION_20: 20,
+    CodecEncoding.CONVOLUTION_32: 32,
+    CodecEncoding.LATENT_528: 135_168,
+    CodecEncoding.INDEX_132: 8_448,
+    CodecEncoding.FP8_PAGE_512: 32_768,
+    CodecEncoding.WINDOW_FP4: 33_792,
+    CodecEncoding.LATENT_FP4: 18_432,
+    CodecEncoding.LATENT_576: 73_728,
+}
+
+
+def wire_fp32(value, label="value"):
+    """Validate and narrow a numeric value to canonical finite FP32."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite FP32 number")
+    try:
+        wide = float(value)
+    except (OverflowError, TypeError, ValueError) as error:
+        raise ValueError(f"{label} must be a finite FP32 number") from error
+    if not math.isfinite(wide) or abs(wide) > _FP32_MAX:
+        raise ValueError(f"{label} must be a finite FP32 number")
+    narrowed = struct.unpack("<f", struct.pack("<f", wide))[0]
+    if not math.isfinite(narrowed) or (wide != 0.0 and narrowed == 0.0):
+        raise ValueError(f"{label} is outside the finite FP32 range")
+    return 0.0 if narrowed == 0.0 else narrowed
+
+
+def binding(buffer, source, indexing=p.SUBMISSION_ROW, *, offset=0, padding=0, tensor="",
+            parameter=""):
+    result = dict(buffer=buffer, source=source, indexing=indexing, value_offset=offset,
+                  padding=padding, tensor=tensor)
+    if parameter:
+        result["parameter"] = parameter
+    return result
 
 
 def state_view(buffer, stride, *, offset=0, nbytes=None):
@@ -26,27 +92,24 @@ def text_inputs(kind):
     if kind != "resume":
         values += [b("page_tables", p.PAGE_TABLE, p.REQUEST_ROW),
                    b("draft_page_tables", p.PAGE_TABLE, p.REQUEST_ROW)]
-    if kind in ("prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
+    if kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
         values += [b("sampling_grammar_mask", p.GRAMMAR_MASK, p.REQUEST_ROW)]
         if kind != "resume":
             values += [b("sample_enabled", p.SAMPLE_ENABLED)]
             values += [b("query_lengths", p.QUERY_LENGTH)]
-    if kind in ("prefill", "scored_prefill", "mixed"):
+    if kind in ("prefill", "terminal_prefill", "scored_prefill", "mixed"):
         values += [b("token_ids", p.PROMPT_TOKEN, p.PACKED_TOKEN),
                    b("prefill_positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
                    b("vision_token_indices", p.IMAGE_FEATURE_INDEX, p.PACKED_TOKEN),
                    b("vision_feature_slot", p.IMAGE_FEATURE_SLOT, p.SCALAR, padding=-1),
                    b("vision_left", p.IMAGE_LEFT_CONTEXT, p.PACKED_TOKEN),
-                   b("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN)]
+                   b("vision_right", p.IMAGE_RIGHT_CONTEXT, p.PACKED_TOKEN),
+                   b("lookahead_token_ids", p.PROMPT_LOOKAHEAD_TOKEN, p.PACKED_TOKEN),
+                   b("lookahead_query_lengths", p.PROMPT_LOOKAHEAD_LENGTH)]
     if kind == "scored_prefill":
         values += [b("prompt_target_tokens", p.PROMPT_TARGET_TOKEN, p.PACKED_TOKEN, padding=-1)]
     if kind == "mixed":
         values += [b("prefill_row", p.PREFILL_ROW, p.SCALAR)]
-    if kind in ("speculative", "mixed"):
-        for name, source in (("copy_token_ids", p.COPY_TOKEN_IDS), ("copy_token_count", p.COPY_TOKEN_COUNT),
-                             ("copy_expected_consumed", p.COPY_CONSUMED_TOKENS), ("copy_generation", p.COPY_GENERATION),
-                             ("copy_grammar_mask", p.COPY_GRAMMAR_MASK), ("copy_grammar_mask_count", p.COPY_GRAMMAR_COUNT)):
-            values.append(b(name, source, p.REQUEST_ROW))
     if kind in ("init", "restore", "snapshot"):
         source = b("state_source_slots", p.CONSTANT, offset=-1, padding=-1) if kind == "init" else b(
             "state_source_slots", p.PREFIX_STATE_ROW if kind == "restore" else p.LIVE_STATE_ROW, padding=-1)
@@ -84,16 +147,25 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
             state_rows_per_request=signature.token_capacity if rows is None and kind == "speculative" else (rows or 1),
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
-                "prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
+                "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
             pending_token=pending if kind not in ("init", "restore", "snapshot", "vision") else None))
     return result
 
 
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
-             tag_separator="", terminal_markers=(), image_preparation=None, image_layout=None,
-             position_dimensions=0, rejected_tokens=(), image_tokens=None):
-    return dict(tools=dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator),
-        reasoning=dict(kind=p.THINK_TAGS, open="<think>", close="</think>",
+             tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
+             reasoning_close="</think>", terminal_markers=(), image_preparation=None,
+             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None):
+    if bool(tool_open) != bool(tool_close):
+        raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
+    if tool_open and tool_open == tool_close:
+        raise ValueError("tool_open and tool_close must be distinct")
+    tool_spec = dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
+    if tool_open:
+        tool_spec["open"] = tool_open
+        tool_spec["close"] = tool_close
+    return dict(tools=tool_spec,
+        reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,
@@ -106,11 +178,158 @@ def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_sta
         required_marker=required_marker)
 
 
+def core_parameter(name, default, *, minimum=None, maximum=None):
+    """Declare one named per-request FP32 core parameter."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("core parameter name must be a nonempty string")
+    default_value = wire_fp32(default, f"core parameter {name!r} default")
+    if (minimum is None) != (maximum is None):
+        raise ValueError("core parameter range requires both minimum and maximum")
+    result = dict(name=name, default_value=default_value)
+    if minimum is not None:
+        min_value = wire_fp32(minimum, f"core parameter {name!r} minimum")
+        max_value = wire_fp32(maximum, f"core parameter {name!r} maximum")
+        if min_value > max_value or not min_value <= default_value <= max_value:
+            raise ValueError(
+                f"core parameter {name!r} range [{min_value}, {max_value}] must contain default {default_value}")
+        result["range"] = dict(min=min_value, max=max_value)
+    return result
+
+
 def model_contract(*, vocabulary, input_vocabulary=None, vision=None, page_tokens, page_tables, graphs, frontend,
-                   regions):
-    return dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
+                   regions, codec_layout=None, core_parameters=()):
+    result = dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
         vision={"feature_slots": 0, **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
-        cache=dict(page_tokens=page_tokens, page_tables=page_tables, regions=regions), graphs=graphs, frontend=frontend)
+        cache=dict(page_tokens=page_tokens, page_tables=page_tables, regions=regions,
+                   **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
+    if core_parameters:
+        result["core_parameters"] = list(core_parameters)
+    return result
+
+
+def _is_int(value):
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
+def _validate_codec_encoding(value, *, offset, length, label):
+    if not _is_int(value):
+        raise ValueError(f"codec encoding for {label} must be an integer CodecEncoding")
+    raw_encoding = int(value)
+    try:
+        encoding = CodecEncoding(raw_encoding)
+    except ValueError as error:
+        raise ValueError(f"unsupported codec encoding {raw_encoding} for {label}") from error
+    if not _is_int(offset) or int(offset) < 0:
+        raise ValueError(f"codec field offset for {label} must be a nonnegative integer")
+    if not _is_int(length) or int(length) <= 0:
+        raise ValueError(f"codec field length for {label} must be a positive integer")
+    offset_int = int(offset)
+    length_int = int(length)
+    if length_int % encoding.block_bytes != 0:
+        raise ValueError(
+            f"codec field {label} length {length_int} is not a multiple of "
+            f"{encoding.name} block size {encoding.block_bytes}"
+        )
+    if offset_int % encoding.offset_alignment != 0:
+        raise ValueError(
+            f"codec field {label} offset {offset_int} is not aligned to "
+            f"{encoding.offset_alignment} bytes for {encoding.name}"
+        )
+    return int(encoding)
+
+
+def default_field_encoding(name, dtype, shape):
+    """Conservative lossless encoding for standard continuation and BF16 fields.
+
+    Recipes with model-specific FP8, FP4, or packed uint8 KV/latent planes can
+    classify those planes first and delegate remaining fields here.
+    """
+    dtype_name = str(dtype)
+    dims = tuple(shape)
+    if name.endswith(".recurrent") and dtype_name == "torch.float32" and dims[-2:] == (128, 128):
+        return CodecEncoding.FLOAT32_MATRIX_128
+    if dtype_name == "torch.bfloat16":
+        if (name.endswith(".convolution") or name.endswith("_convolution")) and dims and dims[-1] in (10, 16):
+            return CodecEncoding.CONVOLUTION_20 if dims[-1] == 10 else CodecEncoding.CONVOLUTION_32
+        return CodecEncoding.BFLOAT16
+    return CodecEncoding.BYTES
+
+
+def codec_layout(pool, regions, buffers, *, field_encoding=None, state_buffer=None):
+    """Serialize the recipe's encoding for each contiguous checkpoint field.
+
+    Continuation-state entries in ``regions`` (``kind == CONTINUATION_STATE``)
+    are skipped from the paged-plane loop and select the buffer name for
+    ``pool.layout.regions`` when ``state_buffer`` is omitted.
+    """
+    if state_buffer is not None and (not isinstance(state_buffer, str) or not state_buffer):
+        raise ValueError("state_buffer must be a nonempty string")
+    row_regions = getattr(pool.layout, "regions", ())
+    if field_encoding is None or not row_regions:
+        return None
+    continuation_buffer = None
+    page_regions = []
+    for region in regions:
+        if region.get("kind") == p.CONTINUATION_STATE:
+            view = region["storage"]
+            if view.get("offset", 0) or view["nbytes"] != view["stride"]:
+                return None
+            buf = view["buffer"]
+            if continuation_buffer is not None and continuation_buffer != buf:
+                raise ValueError(
+                    f"conflicting CONTINUATION_STATE buffers: {continuation_buffer!r} and {buf!r}"
+                )
+            continuation_buffer = buf
+        else:
+            page_regions.append(region)
+    if state_buffer is not None and continuation_buffer is not None and state_buffer != continuation_buffer:
+        raise ValueError(
+            f"state_buffer {state_buffer!r} disagrees with CONTINUATION_STATE buffer {continuation_buffer!r}"
+        )
+    row_buffer = state_buffer or continuation_buffer or "state_pool"
+    row_bytes = getattr(pool.layout, "row_bytes", None)
+    fields = []
+    previous_end = 0
+    for r in sorted(row_regions, key=lambda item: item.offset):
+        if not _is_int(r.offset) or not _is_int(r.nbytes):
+            raise ValueError(f"continuation state region {r.name!r} requires integer offset and nbytes")
+        r_offset = int(r.offset)
+        r_nbytes = int(r.nbytes)
+        if r_offset < previous_end or r_nbytes <= 0:
+            raise ValueError(f"continuation state region {r.name!r} has invalid or overlapping extent")
+        if row_bytes is not None and r_offset + r_nbytes > row_bytes:
+            raise ValueError(f"continuation state region {r.name!r} exceeds row_bytes {row_bytes}")
+        encoding = _validate_codec_encoding(
+            field_encoding(r.name, r.dtype, r.shape),
+            offset=r_offset,
+            length=r_nbytes,
+            label=f"{row_buffer}:{r.name}",
+        )
+        fields.append(dict(buffer=row_buffer, offset=r_offset, length=r_nbytes, encoding=encoding))
+        previous_end = r_offset + r_nbytes
+    seen_buffers = set()
+    for region in page_regions:
+        view = region["storage"]
+        name = view["buffer"]
+        if name == row_buffer:
+            raise ValueError(f"paged codec field {name!r} collides with continuation state buffer")
+        if name in seen_buffers:
+            raise ValueError(f"duplicate codec layout buffer {name!r}")
+        seen_buffers.add(name)
+        tensor = buffers[name]
+        if view["offset"] or not tensor[0].is_contiguous():
+            return None
+        length = tensor[0].numel() * tensor.element_size()
+        if length == 0 or length > view["stride"] or view["nbytes"] != view["stride"]:
+            return None
+        encoding = _validate_codec_encoding(
+            field_encoding(name, tensor.dtype, tensor.shape[1:]),
+            offset=0,
+            length=length,
+            label=name,
+        )
+        fields.append(dict(buffer=name, offset=0, length=length, encoding=encoding))
+    return dict(revision=1, fields=fields)
 
 
 def vision_inputs(fields):

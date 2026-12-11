@@ -1,823 +1,560 @@
 # Runtime cores: the preparation boundary and native serving
 
 Flare serves a prepared model from a runtime core containing everything a Rust
-process needs to rebuild the model's CUDA graphs and storage without a Python
-interpreter. The [core format](core-format-design.md) defines a packed
-`.safetensors` file and a directory form with `model.safetensors` plus immutable
-payload companions. The Flare model cache stores the directory form. Engine upgrades preserve previously supported models without re-export.
-Execution ABI labels do not gate loading; declared operations and layouts are validated. Preparation happens in Python with PyTorch, Transformers, and b12x. Serving requires the NVIDIA driver,
-the core, the Rust `flare` executable, and its system library dependencies
-(including libturbojpeg). Python and preparation tools are not required.
-The [core design](core-design.md) defines the model contracts, scheduling,
-and cache behavior that the served process implements; this document defines
-how the prepared state leaves the Python process and how it is reconstructed.
+process needs to rebuild the model's CUDA graphs and storage without Python.
+The [core format](core-format-design.md) defines packed `.safetensors` files
+and directory cores (`model.safetensors` plus immutable payload companions);
+the Flare model cache stores the directory form. Engine upgrades preserve
+previously supported models without re-export: Execution ABI labels do not gate
+loading, and declared operations and layouts are validated directly.
+
+Preparation runs in Python with PyTorch, Transformers, and b12x. Serving
+requires only the NVIDIA driver, the core, `flare`, and its system libraries
+(C/C++ runtimes, plus `libibverbs.so.1` loaded lazily on aarch64 Linux only for
+multi-host RoCE cores; libjpeg-turbo compiles statically through the
+`turbojpeg` crate's `cmake` feature). Model semantics, scheduling, and prefix
+caching are specified in [the model contract](../helios/model-contract.md),
+[prepared-graph scheduling](scheduling-runtime-design.md), and
+[the GPU prefix cache](gpu-prefix-cache.md); this document specifies how
+prepared state crosses the export boundary and rebuilds in native serving.
 
 ## 1. Components
 
 ![Flare component relationships](images/component-architecture.png)
 
-| Component | Role | Implementation |
-|---|---|---|
-| ignition | Internal preparation command: plans, exports, and prepares cached cores for native serving | The Python command line under `ignition/cli/` |
-| heliopause | CPython extension imported by Ignition. It owns preparation storage, export recording, graph serialization, payload transfer, and signed core publication | The `heliopause/` Rust crate; Python distribution `flare-heliopause`, import `flare_heliopause` |
-| Helios | Rust runtime library. It rebuilds a core into a live CUDA context and serves it | The `helios/` crate, including `src/runtime_core/` and the server |
-| flare | Shared application library for acquisition, publisher trust, core loading, and serving sessions | The `flare/` Rust crate |
-| flare-cli | Public serving command. It uses Flare and Helios to load a core and run the terminal server | The `flare-cli/` Rust crate; section 5 |
-| flare-winui | Native Windows desktop client using the shared application library through a C binding | C++/WinRT shell and Rust bridge under `flare-winui/` |
-
-Preparation knowledge, recipes, planning, checkpoint acquisition, the kernel cache,
-compilation, kernel optimization, and capture stay on the preparation host.
-Prepared tuning graphs can select persistent runtime binding values during
-native startup. Their candidate kernels, launch geometry, fixtures, and scratch
-are already compiled and captured in the core. Ignition imports
-`flare_heliopause` and passes graph handles, allocation declarations, tensor-view
-metadata, and resource owners through `ignition/preparation/runtime_core.py`.
-The Rust exporter in `heliopause/src/export/` reads the graph and storage,
-records the core resources, and publishes the files while releasing the GIL.
-`ignition export` writes the core, closes the
-prepared model, and exits. `flare run CORE` loads it in a separate Rust
-process. Graph handles and Python resource owners do not cross the process boundary. Helios has no CPython dependency;
-heliopause owns the CPython hooks and preparation allocator and uses Helios's
-CUDA interfaces. Heliopause has no executable or embedded interpreter. `flare` and Helios are
-the public deployment surface. Ignition and heliopause are internal preparation
-tools. Dependency direction is `flare → Helios` and `heliopause → Helios`;
-Helios has no dependency on either preparation tool.
+[AGENTS.md](../AGENTS.md) describes each repository crate and package.
+Preparation knowledge, recipes, planning, checkpoint acquisition, compilation,
+kernel optimization, and capture stay on the preparation host; prepared startup
+tuning graphs may still select persistent runtime binding values from
+precompiled candidates during native startup. Ignition passes graph handles,
+allocation declarations, tensor-view metadata, and resource owners to
+`flare_heliopause` (`ignition/preparation/runtime_core.py`), whose Rust
+exporter in `heliopause/src/export/` serializes and publishes the core with the
+GIL released. `ignition export` writes the core, closes the prepared model, and
+exits; `flare run CORE` loads it in a separate Rust process. Dependency
+direction is `flare -> Helios` and `heliopause -> Helios`; Helios has no
+CPython or preparation-tool dependency, and Heliopause builds no executable.
 
 ### Distribution builds
 
-From the repository root, build public executables with:
+Build public executables from the repository root:
 
 ```sh
 cargo build --locked --release --manifest-path flare-cli/Cargo.toml
 ```
 
-The executable is `flare-cli/target/release/flare` (`flare.exe` on Windows). Docker and
-native-serving CI use this build. The release profile strips symbols and retains
-Rust panic messages, source locations, and unwinding behavior. Builds use the
-stable toolchain without unstable compiler flags. Source paths, required dynamic
-imports, API routes, metrics, and operational errors remain observable. Publisher
-stamping through `python -m ignition.release` preserves the embedded
-verification-profile section.
+This produces `flare-cli/target/release/flare` (`flare.exe` on Windows). The
+release profile strips symbols while retaining Rust panic messages, source
+locations, and unwinding behavior, using the stable toolchain without unstable
+compiler flags. Publisher stamping via `python -m ignition.release` preserves
+the embedded verification-profile section.
 
 ## 2. The preparation boundary
 
-Ignition records four things while preparing a model, and refuses to
-write a core when any of them is incomplete.
-
 Ignition supplies captured graph handles, allocation and cache declarations,
-tensor shapes, strides and numeric roles, compiler parameter signatures,
-frontend metadata, and resource owners. File-backed embedding tables supply
-checkpoint ranges; generated tokenizer and template assets supply text.
-Heliopause owns CUPTI callbacks, graph introspection, pointer reachability,
-device-to-host transfers, graph and core serialization, asset materialization,
-cubin debug stripping, hashing, compression, signing, conversion, rank payload channels,
-and publication. Ordinary export retains each captured CUDA template and an
-instantiated executable, together with its external CUDA pool and kernel owners.
-This keeps one executable per exported graph resident during preparation.
-Native export copies graph nodes, argument bytes, attributes, and annotated edges;
-it performs function discovery, allocation binding, relocation checks, and
-serialization while those resources remain alive. The Python executable is not
-stored in the core: Helios reconstructs and instantiates graphs when loading it.
-Diagnostic captures can also record metadata through post-instantiation hooks
-before releasing their templates. Export retains graph resources, copied metadata,
-storage, contexts, pool owners, and kernel owners until native CUDA work has drained.
-A failed drain retains those
-owners. Final assembly consumes rank indexes and open source file ranges
-independently of the prepared model.
+tensor shapes/strides/numeric roles, compiler parameter signatures, frontend
+metadata, checkpoint embedding ranges, generated tokenizer/template assets, and
+resource owners, refusing export if any input is incomplete. Heliopause owns
+CUPTI callbacks, graph introspection, pointer reachability, D2H transfers,
+graph/core serialization, asset materialization, cubin debug stripping and
+kernel pruning, hashing, compression, signing, conversion, rank payload
+channels, and publication. Ordinary export retains each captured CUDA template,
+an instantiated executable, and its external pool and kernel owners until
+native CUDA work drains (retaining them on failed drain). The Python executable
+is not stored in the core; Helios reconstructs and instantiates graphs at load.
 
-**Storage.** PyTorch's persistent device allocations come from one address range
-reserved before model loading: 1 TiB per rank from `0x0800_0000_0000` on Linux or
-`0x0400_0000_0000` on Windows, backed on
-demand with `cuMemCreate` and `cuMemMap` at allocation granularity. Cores
-reserve GiB-aligned ranges covering stored allocations and the declared maximum
-extents of dynamic caches; unused gaps in the preparation arena are omitted. PyTorch
-allocates through a `MemPool` whose pluggable allocator is the Rust arena in
-`heliopause/src/allocator.rs`, so weights, state, pages, and the
-graph pool all live inside the range. Ordinary preparation and capture use
-separate PyTorch pools backed by that arena. Mapped host buffers, including
-n-gram request mailboxes, use fixed addresses from `0x0c00_0000_0000` when
-the device rank ranges fit below it. Larger Linux layouts start host storage
-at `0x2000_0000_0000` to avoid overlap. Each rank has a disjoint 1 TiB host
-range; the native allocator reports the selected base to Ignition.
-Linux maps and registers host pages; Windows uses host-backed CUDA VMM.
-Both expose the recorded address to the CPU and GPU. A CUPTI subscriber logs
-driver allocations and removes records when their context is destroyed.
-Persistent device allocations outside the arena are grouped into complete
-VMM pages and placed within reservations aligned to the device's allocation
-granularity. Reservations without retained allocations are omitted. Only their
-live byte spans are considered for payload storage; page gaps are zero. Before
-copying, the exporter checks that each external allocation belongs to the
-serving context. On Linux integrated GPUs, preparation reserves the low address
-window through 256 GiB without physical backing. Windows retains the driver's
-low allocation pool. Export on either integrated platform rejects reachable
-external device storage below 256 GiB, where context mappings can prevent replay.
+**Storage and arena layout.** PyTorch's persistent device allocations come from
+one virtual range reserved before model loading through a `MemPool` backed by
+the Rust arena (`heliopause/src/allocator.rs`): 1 TiB per rank from
+`0x0800_0000_0000` on Linux (48 GiB from `0x0c_0000_0000` on integrated SM 8.7)
+or `0x0400_0000_0000` on Windows, backed on demand with `cuMemCreate` and
+`cuMemMap` at allocation granularity. Cores reserve GiB-aligned enclosing
+ranges covering retained allocations and declared dynamic-cache maxima,
+omitting unused arena gaps. Ordinary preparation and capture use separate
+PyTorch pools on that arena. Mapped host buffers (including n-gram mailboxes)
+use fixed addresses from `0x0c00_0000_0000` (or `0x2000_0000_0000` when Linux
+device ranges extend past `0x0c00_0000_0000`), with a disjoint 1 TiB host range
+per rank (falling back to 8 GiB on constrained non-WDDM host-VMM devices, or up
+to 1 TiB within `1 << bits` on narrow Windows WDDM adapters). Linux maps and
+registers host pages when `HOST_REGISTER_SUPPORTED` and
+`CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM` hold; Windows and other Linux devices
+use host-backed CUDA VMM (`HOST_NUMA`), exposing the recorded address to both
+CPU and GPU.
 
-The model exporter retains allocations reachable from graph arguments, copy
-and memset endpoints, module globals, native execution buffers, and declared
-peer storage. It follows pointer-bearing allocation contents while writing
-tensor payloads. Checkpoint transfers record numeric tensor spans with weak
-storage ownership; expired or resized storage cannot reuse those declarations.
-Live floating-point tensor views supply additional numeric spans, excluding
-integer aliases and holes in strided layouts. Native input/output buffers are
-numeric by their execution contract. These spans are leaves in the traversal:
-their storage is retained when referenced, but their values are not interpreted
-as addresses.
+A CUPTI subscriber tracks driver allocations and clears records on context
+destruction. Persistent external device allocations outside the arena are
+grouped into complete VMM pages in granularity-aligned reservations, checked
+for serving-context ownership, and stored only across live byte spans (page
+gaps are zero). On Linux integrated GPUs, preparation reserves the low address
+window up to `CoreStorage.EXTERNAL_FLOOR` (256 GiB default; 36 GiB on
+integrated GA10B / SM 8.7 with a 48 GiB device base and 48 GiB reservation,
+leaving `[36 GiB, 40 GiB)` for external allocations and `[40 GiB, 48 GiB)` for
+host VMM within Orin Nano's ~96.5 GiB and AGX Orin's 128 GiB VMM ceilings)
+without physical backing. Export on integrated platforms rejects reachable
+external device storage below that floor, where context mappings prevent replay.
 
-Numeric-span discovery merges overlapping allocation coverage, excludes
-zero-initialized storage, and deduplicates identical live tensor views. Integer
-aliases crossing coverage boundaries still suppress floating-view inference in
-their covered bytes. Strided layouts
-retain their holes; fragmented persistent views without bounded span metadata
-remain conservative rather than expanding an unbounded interval catalog.
+**Reachability and pruning.** Export retains allocations reachable from graph
+arguments, copy/memset endpoints, module globals, native execution buffers, and
+declared peer storage, following pointer-bearing contents while writing
+payloads. Checkpoint transfers record weak-owned numeric tensor spans; live
+floating-point views add numeric spans (excluding integer aliases crossing
+coverage boundaries and strided holes); native I/O buffers are numeric by
+contract. Numeric spans and verified compiler-declared scalar arguments are
+traversal leaves (retained when referenced, not scanned as addresses). Triton
+parameter sizes are checked against the driver; kernels with integer-to-pointer
+casts, inline assembly, or opaque calls, plus untyped structs, tensor maps,
+globals, and non-numeric integer/byte storage, retain conservative address
+scanning.
 
-Preparation uses temporary PyTorch pools backed by the core allocator during
-loading and tuning. Retiring a pool releases whole free segments before forward compilation;
-live tensors retain their storage and addresses. Address candidates within those
-pools must fall within requested allocation sizes, including in retired pools
-with surviving tensors. Inactive blocks and the padding between a live block's
-requested size and its allocator-rounded size are cleared and excluded from
-payload reads. Their stale contents cannot retain other allocations, and stale
-address candidates cannot retain those unused bytes' backing segments. This
-filter excludes the private graph pool: its intermediates remain live through
-captured replay even when their Python tensors have been released. Explicit
-resource bindings retain their allocations independently of candidate scanning.
+Temporary preparation PyTorch pools release free segments before forward
+compilation. Within preparation pools (including retired pools with surviving
+tensors), address candidates must fall within requested sizes; inactive blocks
+and allocator rounding padding are cleared and excluded from payload reads and
+address scanning. The private graph pool is excluded from that filter because
+its intermediates stay live across replay after Python tensors drop.
+Argument-relative 8-byte-aligned values inside the recorded address envelope
+that match no active allocation emit a non-blocking per-rank stderr diagnostic
+without retaining inactive storage. Omitted arena allocations remain virtually
+reserved and physically unmapped so unexpected accesses fault. Recipes mark
+disposable KV, scratch, workspaces, and intermediates before export; the graph
+pool and unused allocator bytes are cleared, while weights, rotary/pointer
+tables, and initialized metadata persist.
 
-Compiler-declared scalar arguments are also leaves. Triton signatures are
-checked against the driver's parameter sizes; kernels with integer-to-pointer
-conversions, inline assembly, or opaque calls retain conservative argument
-scanning. Untyped structs, tensor maps, globals, and integer/byte storage without
-a numeric role are scanned for address candidates. This can retain false
-positives and retains complete backing segments, including unused bytes within
-a reachable segment. The preparation metadata does not enter the serving index.
-Omitted arena allocations keep their virtual ranges reserved and physically unmapped,
-so an unexpected access faults instead of reaching another allocation.
+**Contract and graph framing.** Payload format 2 and signed logical-resource
+formats 4 and 6 carry typed `ServingContract` and `ModelContract` metadata
+(`ModelIndex` field 4 is reserved; arbitrary Protobuf `Struct` metadata is
+rejected). Execution ABI 6, model contract 3, and payload format 2 are
+independent version domains; Helios loads contract versions 1–3. See
+[the model contract](../helios/model-contract.md) for contract, sampling, and
+frontend metadata, and [prefix-cache offload](prefix-cache-offload.md) plus
+[`selene-manager/PROTOCOL.md#lossless-packet-format`](../selene-manager/PROTOCOL.md#lossless-packet-format)
+for optional `CacheContract.codec_layout` (whose `gpu_module` loads lazily only
+under `--lossless-kv-compression gpu`).
 
-Before export, model recipes declare disposable KV and scratch storage,
-including target and MTP page pools, operator workspaces, decoder and vision
-intermediates, and sampling and verification temporaries. The graph memory
-pool holds only graph-local intermediates and is also cleared, as are unused
-bytes in the preparation allocator. Weight tensors, MTP weights, rotary
-tables, pointer tables, and required initialized metadata retain their contents.
+Graph bodies, cubins, globals, packed tensors, and frontend assets occupy
+separate indexed payload spans. Each decoded graph body holds its declared
+`Node` count followed by `Edge` count as little-endian `u32` lengths plus
+Protobuf records (1 MiB record limit). Graph bodies are independent so
+unselected graphs need not be read. Rust uses `prost-build`; Ignition uses
+checked-in `protoc` Python bindings.
 
-Serving accepts payload format 2 and signed format-4 and format-6 logical-resource
-containers, with structural contract validation in every carrier. Execution ABI numbers
-do not gate loading. Engine upgrades must preserve previously supported models. Unsigned rank staging cannot load.
-The canonical format uses signed content IDs, payload-relative initializers,
-and unsigned physical locations; see [payload cores](core-format-design.md).
+Each allocation's payload concatenates ordered, disjoint `data_spans` (empty
+`filename`) without padding. Disposable ranges and zero-filled 64 KiB blocks
+are elided; an all-zero allocation has empty `data_spans` and no payload, and
+runtime-sized row/KV allocations store no payload. Helios zeroes omitted
+regions and copies only stored spans.
 
-`ModelIndex.contract` is a typed `ServingContract`. It declares serving defaults
-and a versioned `ModelContract` containing vocabulary bounds, vision capacities,
-attention-history storage, page-table views, graph value sources and dependencies,
-completion cursors, and frontend syntax. Field 4 is reserved; arbitrary Protobuf
-`Struct` configuration is not accepted. Execution ABI 6, model contract 3, and
-payload format 2 are independent version domains.
-
-Two prepared-contract fields fail validation when absent or out of
-range. `vision` must decode to a well-formed `VisionCapabilities`: a
-text-only core encodes the explicit all-zero value (`feature_slots`,
-`features_per_request`, `max_images`, and `patches_per_feature` of 0
-with empty `patch_capacities`), and an absent or null `vision` fails
-the contract decode (a null submessage raises `invalid type: null,
-expected struct VisionCapabilities`). Every graph contract also carries
-`embedding_tables`, whose entries index the core's embedding-table
-catalog and are validated against the catalog size at core
-validation: a core that ships no embedding-table resources must
-give every graph an empty `embedding_tables`, and any entry outside
-the catalog fails with `graph requires an absent embedding-table
-resource`.
-
-
-Semantic bindings name a destination buffer and an enum-selected value source.
-Indexing distinguishes scalar, submission row, active row, physical request row,
-and packed-token storage. Offsets and padding are explicit. Omitted transfers
-retain device bytes. Persistent state views contain byte offsets, strides, and
-extents within declared buffers; graph state accesses describe reads and writes.
-Paged key/value and latent histories refer to actual cache planes. Continuation
-rows hold recurrent state, sliding windows, partial pages, and other captured
-model histories. Shared cache allocation sizes the physical backing independently
-of model identity. Native code implements no attention state-update computation.
-
-Frontend enums independently select tool/reasoning parsers and image preparation
-and layouts. Marker strings, feature tokens, and atomic
-image spans are data. Enum zero and unknown identifiers are rejected; enum
-numbers are stable and removed values must be reserved. Frontend identifiers
-cannot select scheduler, cache, text-graph packing, or completion policy.
-Message checkpoints derive from exact rendered prefixes without role filters.
-
-The index stores complete recipe-declared sampling parameters in
-`DefaultSamplingParameters` and structural frontend settings in
-`FrontendSettings`. Sampling defaults are manually verified against model-card
-recommendations for the default serving mode; checkpoint configuration does not
-select sampling policy. Missing values reject loading rather than inheriting
-another model's settings. `DefaultSamplingParameters.ranges` contains optional
-inclusive `min` and `max` bounds for temperature, top-p, top-k, min-p, and the
-repetition, presence, and frequency penalties. Each supplied range must contain
-its existing default, and both endpoints must be valid sampler values. Numeric
-request values are clamped to these bounds; omitted ranges fix parameters at
-their defaults. Cores without range fields use this fixed-default policy. Seed
-remains request-controlled.
-
-`FrontendSettings` contains EOS token IDs, the special-token strings used by the
-chat template, and optional image settings. Qwen image settings contain resize
-area limits, learned-position geometry, and image/video token IDs. MiMo image
-settings contain resize limits and channel normalization. DeepSeek's image profile
-has fixed geometry validated by Ignition. Preparation reads and validates structural
-checkpoint config files, then exports only these consumed fields. The only frontend
-payload assets are `tokenizer.json` and the Jinja chat template; raw generation,
-tokenizer, processor, and model configuration files are not included.
-
-Payload descriptors bind destination ranges to signed content objects. Unsigned
-locations supply physical placement. Payload aggregation and initializers are
-defined in [payload cores](core-format-design.md). The metadata declares
-rank bundles, peer-memory ownership, serving configuration, frontend assets,
-allocations, kernels, and graph programs for each prepared deployment.
-
-Graph bodies, cubins, module globals, packed tensor data, tokenizer data, and
-other frontend assets live in separate indexed payload spans. A decoded graph body contains its declared number of nodes followed by its
-edges. Each record is a little-endian u32 length followed by one Protobuf
-`Node` or `Edge`, with a 1 MiB record limit. Kernel arguments, node attributes,
-and edge data are Protobuf byte strings. Graph bodies are independent; the
-loader need not read an unselected graph to locate or select another graph.
-Rust bindings are generated by `prost-build`; Ignition uses checked-in Python
-bindings generated by `protoc` from the same schema.
-
-Allocation extents are separate from stored payloads. Each allocation has
-ordered, disjoint `data_spans` containing destination byte offsets and lengths.
-These are memory destinations and must leave `filename` empty.
-Its payload concatenates those spans without padding. Declared disposable
-ranges are excluded before device reads; remaining ranges are checked for
-zero-filled 64 KiB blocks, which are also omitted. An entirely zero allocation
-has an empty span list and no payload. Helios zeroes omitted regions and
-copies only the stored spans to their declared offsets. Runtime-sized row and
-KV allocations carry no tensor payload. The loader accepts the indexed file
-format; incompatible cores must be exported again with Ignition.
-
-Each preparation rank writes its resource file before the model file is
-assembled. After all ranks finish exporting and peer ownership is recorded,
-Ignition drains and closes the prepared models, joins peer processes, and
-releases registered host buffers. Final file assembly requires only rank files
-and their indexes. N-gram table payloads are appended directly from checkpoint
-file ranges during rank export, without materializing their contents in
-preparation memory.
+Each preparation rank writes its resource file before final assembly leases
+referenced payloads. In single-host TP export, the supervisor monitors peer
+liveness while ranks close prepared models, release registered host buffers,
+and acknowledge completion; rank zero then starts a 60-second deadline for Gloo
+shutdown and peer exit before joining peers, releasing its host buffers, and
+assembling the core. Offloaded Engram tables stream directly from checkpoint
+ranges during rank export without materializing in host memory.
 
 ### Native export transfers and progress
 
-The exporter in `heliopause/src/export/` performs bulk I/O while the GIL is
-released. CUDA downloads and storage commits each use a two-slot pinned ring
-with 8 MiB per slot, reserving 32 MiB per preparation rank.
-File transfer workers share bounded pools of 8 MiB buffers with 4 KiB alignment
-padding, including a reserved scratch pool for unaligned source ranges.
-Each transfer pool budget starts from the smaller of 1 GiB and one sixteenth
-of available host RAM. Capture divides this budget across preparation ranks and
-reserves both pinned rings before sizing file buffers. Capture releases its
-storage-transfer pool and pinned rings before materializing frontend assets.
-Publication after model closure uses the full file-transfer budget. Concurrent
-preparation and rank-transfer processes budget their pools independently.
-Metadata and cubin images occupy separate retained storage.
+`heliopause/src/export/` runs bulk I/O with the GIL released. CUDA downloads
+and storage commits each use a two-slot 8 MiB pinned ring (32 MiB per
+preparation rank). File transfer workers share bounded 8 MiB pools with 4 KiB
+alignment padding and an unaligned-range scratch pool, budgeted by
+`min(1 GiB, available_RAM / 16)` divided across preparation ranks after pinned
+rings (each rank keeps at least one lazily allocated buffer). Capture frees its
+storage pool and pinned rings before materializing frontend assets; publication
+after model closure uses the full file-transfer budget.
 
-Rank transfers borrow established control and fabric sockets. The binding retains
-their Python owners until all native workers have joined, including cancellation
-and error paths. Callers lend these sockets exclusively: they must not close them
-or perform other reads and writes until the transfer returns. Native export
-returns authenticated channel sequence counters for Python to restore before
-resuming use.
+Rank transfers borrow established control and fabric sockets exclusively,
+retaining their Python owners until all native workers join (including error
+and cancellation paths) and returning authenticated sequence counters for
+Python to restore. Linux bulk I/O uses `O_DIRECT` + `io_uring` (Windows uses
+unbuffered overlapped I/O) to bypass the page cache; unaligned ranges use
+aligned scratch reads, and direct-I/O errors fail the export.
 
-Linux bulk reads and writes use `O_DIRECT` with `io_uring`; Windows uses
-unbuffered overlapped I/O. Aligned bulk transfers bypass the filesystem page
-cache. Unaligned source ranges use aligned scratch reads, and small headers,
-leading bytes, and trailing bytes use positioned I/O where needed. Output files
-retain their exact declared lengths. Direct-I/O errors fail the operation.
+Publication verifies source bytes and cached objects before reuse. Engram
+weight and scale planes resolve across up to eight workers largest-first,
+stopping on first error and recording leases in declared table/shard order:
+single-file planes share a process-wide read-ahead digest pool (bounded to 16
+concurrent digests and 1 GiB of buffers), while multi-file planes stream-hash
+through 4 MiB buffers. Cache publication checks up to eight payloads
+concurrently while holding file handles and cache leases through staging-link
+creation; object installation, staging links, and location records serialize.
+`--no-weights` requires exact cached weight and tuned-weight payloads while
+allowing updated executable and initial-state payloads. Temporary uncompressed
+cubin/graph spans during rank assembly skip standalone digests and per-file
+`fsync` because executable sealing compresses, hashes, and syncs each rank
+archive before publication. Native stderr progress reports capture,
+publication, and combination phases independently of Python; byte totals count
+plaintext executable or source-occurrence bytes rather than physical disk I/O.
 
-Payload publication verifies source bytes and existing cache objects before reuse.
-Cache publication checks up to eight payloads concurrently, retaining each
-verified object's file handle and cache lease until its staging link is created.
-Object installation, staging links, and location records remain serialized.
-Every duplicate source occurrence is verified; authorized cached-weight reuse
-retains its existing pinned-object checks.
-A cache miss installs an immutable object without replacing existing entries.
-`--no-weights` requires exact cached weight payloads, including tuned weights;
-missing or corrupt required payloads fail publication. Executable and initial-state
-payloads may be installed during this export.
+### Preparation metadata
 
-Native stderr rows omit the Flare banner. Rank-zero capture reports storage
-clearing, graph inspection and serialization, module/global capture, storage scans,
-weight materialization, and frontend assets. Coordinators report export peer waits,
-rank transfers, and preparation-resource release before publication.
-Publication reports payload assembly, validation, frontend verification, each rank's
-executable compression and installation, each rank's data verification and
-installation, shared data, metadata signing, and final core commit. Combining
-several source deployments first reports source payload verification.
+`ignition export` records `PreparationManifest` (`ModelIndex.preparation` field
+12 in staging; `DeploymentBody.preparation` field 10 in payload cores) with
+provenance fields (`version`, `recipe`, `source_identity`,
+`checkpoint_repository`, `checkpoint_revision`, `local_checkpoint`, canonical
+`reproduction_args` free of host-local paths or secrets) and key-sorted
+`PreparationParameter` entries carrying typed `PreparationValue` values and a
+`PreparationParameterScope`:
 
-Native phases animate and update elapsed time independently of Python. Byte totals
-count plaintext executable inputs or data source occurrences, including duplicate
-payloads verified before reuse; they do not claim physical disk throughput or
-cache bytes written. Ignition prints one final export success or failure result
-with the total elapsed time.
+- `DEPLOYMENT`: deployment-local options (capacities, compiler, transport,
+  tuning, speculative shapes); ignored by combination and cached-weight reuse.
+- `COMBINE`: shared semantics (`language_model_only`, `mla_compute_mode`,
+  `speculation.vocabulary_parallel_sampling`) that must agree across combined
+  deployments without constraining target-only weight reuse.
+- `TARGET_WEIGHT`: target weight conversion/packing semantics (`online_mxfp8`,
+  resolved `online_mxfp8_scope`, `expert_scale_compression`) that must agree
+  for combination and cached-weight reuse.
+- `DRAFT_WEIGHT`: draft weight semantics (`speculation.has_draft`, method,
+  resolved body/head/Markov quantization) that must agree for combination and
+  draft-bearing weight reuse; `--reuse-weights --no-mtp` omits draft-weight
+  parameters.
 
-### File placement and addressing
+Ignition resolves effective defaults and inheritance before export (including
+explicit `online_mxfp8_scope = "all"` when omitted and DFlash2's inherited
+`mxfp8` draft body quantization) so Rust checks generic scope equality. Packed
+speculative preparation requires an explicit positive `speculation.graph_budget`.
+Deprecated `RebuildManifest` (`ModelIndex.rebuild` 11 /
+`DeploymentBody.rebuild` 6) projects into the equivalent scoped view for
+compatibility with legacy exports; carrying both `preparation` and `rebuild` is
+rejected.
 
-Payload cores use signed content IDs and unsigned locations. Signed format-6
-logical-resource containers use the archive reader and structural contract
-validation. Payload conversion accepts only payload
-cores; converting logical-resource containers requires re-export with Ignition.
-
-Canonical payload cores do not use logical filenames, layout segments, or
-key-free conversion of signed logical ranges: they use signed content ids,
-payload-relative initializer slices, and unsigned `LocationSet` entries, with
-`flare sign` required only when payload partitioning or signed semantics change.
-See [payload cores](core-format-design.md) for the present-state rules on
-canonical forms, packing, publication, locations, and conversion.
-
-### Preparation rebuild metadata
-
-Exports through `ignition export` record an optional
-`ModelIndex.rebuild` manifest in the signed metadata of the primary shard.
-It identifies the recipe, preparation source identity, qualified checkpoint
-repository and revision, tensor-parallel size, concurrency, chunk size,
-speculation, and selected preparation settings. A local checkpoint override
-is marked explicitly and carries no asserted upstream revision. Runtime
-collective preparation records the complete offline ladder as
-`RebuildManifest.collective_ladder_json`; rebuilding does not depend on the
-original ladder file path. Helios does not interpret that preparation input.
-
-Online MXFP8 conversion records its resolved projection group in
-`RebuildManifest.online_mxfp8_scope`. An absent or empty field means `all`,
-independently of the recipe's preparation default. Explicit `all` and `kda-input`
-values retain their meanings. Weight reuse and core combination reject
-different conversion groups; changing a recipe default never changes stored
-weights or the serving behavior of an exported core.
-
-For DFlash2, an omitted `RebuildSpeculation.draft_body_quantization` inherits
-MXFP8 body conversion when `online_mxfp8` is true and the stored scope is `all`
-(including an absent or empty scope). Otherwise omission retains checkpoint
-precision. Core combination and cached-weight reuse compare this effective
-format, so an explicit `mxfp8` override remains compatible with inherited MXFP8.
-They still reject checkpoint-precision versus MXFP8 body mismatches. With
-`--reuse-weights --no-mtp`, only target views are consumed, so draft-body settings
-do not constrain reuse. Normalizing a comparison does not rewrite the recorded
-metadata or change stored weight bytes.
-
-Each recipe also supplies its named weight owners. After reachability pruning,
-the exporter records retained tensor views in `BundleIndex.rebuild_weights`:
-owner paths, packing-owner types, dtypes, shapes, element strides, and
-allocation-relative byte offsets. The containing bundle identifies the rank.
-Allocation resource spans and the core layout locate those bytes in the
-payload shards; repacking and re-signing preserve the references. Aliased views
-share storage. Ignition describes live tensor metadata; Heliopause resolves its
-addresses against retained allocations and creates no weight copy.
-Meta tensors, discarded storage, and disposable scratch are listed as
-unavailable rather than treated as recoverable weights.
-
-Payload rank bodies retain these catalogs inline or in a lossless zstd frame.
-Verification authenticates rank metadata and checks decoded size bounds before
-catalog consumers decompress one catalog at a time. The catalog contents and
-weight reuse comparisons are independent of that encoding.
-
-These catalogs describe prepared storage, whose names and packing can differ
-from the original checkpoint. They do not serialize Python objects or execute
-imports. A core-based graph rebuild still requires a compatible recipe
-importer that validates the catalog and supplies any unavailable inputs;
-Ignition does not yet provide that importer or a core rebuild command.
-`--no-weights` continues to prepare from the source checkpoint and reuse cached
-payloads. Offloaded embedding planes retain their existing typed table metadata.
-
-Speculative rebuild metadata records the resolved physical graph-count budget
-as `RebuildSpeculation.graph_budget`. Packed speculative preparation requires
-an explicit positive budget; rebuilding a catalog must use that recorded value
-rather than selecting a recipe default.
-
-`RebuildSpeculation.mtp_only` records whether preparation omitted MTP-disabled
-execution graphs. Its absent value is false. Graph selection uses the captured
-execution catalog; this preparation setting adds no runtime policy.
-
-Flare exposes the manifest and per-rank tensor counts through `flare inspect`;
-`--all` includes the tensor catalogs. Absent manifests are reported as null.
-Helios ignores rebuild metadata during loading and replay, including unfamiliar
-catalog versions. Serving validates the execution layout and prepared model contract independently.
-Changing signed rebuild metadata requires signing the core again.
+After reachability pruning, retained recipe weight views serialize into
+`BundleIndex.rebuild_weights` and then `RankBody`'s `PreparedWeightCatalog`
+(stored inline or as a single zstd level-3 frame checked against decoded-size
+bounds before single-catalog decompression); meta tensors, discarded storage,
+and disposable scratch are marked unavailable. Designed, not implemented: a
+recipe importer and core rebuild command consuming those catalogs. `flare
+inspect` exposes `preparation` / `rebuild` (from the verified selected
+deployment or bounded `--unverified` primary metadata) and per-rank
+`rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
+`RebuildWeights` or `PreparedWeightCatalog` catalogs) for both logical-resource
+and payload cores within the selected-rank metadata budget, failing loudly on
+overflow (narrow with `--tensor-parallel` / `--rank`) or corrupt/conflicting
+catalogs rather than reporting `null`. Helios ignores preparation and rebuild
+metadata during loading and replay.
 
 ### Publisher authentication and executable access
 
-Every final core carries three ordered Ed25519 signature groups for what
-every rank shares, and one signed `RankProtection` per rank for that rank's
-resources:
+Payload cores authenticate `CoreBody`, `DeploymentBody`, and `RankBody` with
+Ed25519 under domain `flare-package-signature-v5` and parent digest commitments
+([semantic records](core-format-design.md#semantic-records)). Legacy signed
+logical-resource containers (`ProtectedIndex`, formats 4 and 6) carry three
+shared Ed25519 groups plus one `RankProtection` per rank:
 
 | Group | Authenticated contents | Payload checks |
 |---|---|---|
-| 1 | Model index without rank bundles, publisher namespace, source URL, development marker, model license name and link when recorded, rank count, and SHA-256 commitments to groups 2–3 | Before publisher acceptance or CUDA initialization |
-| 2 | Frontend asset spans and hashes | Before those contents are consumed |
-| 3 | Ranges and SHA-256 of shared embedding tables, including padding | With `flare run --verify-weights` |
-| Rank *r* | Rank *r*'s bundle; its cubin and graph spans, decoded and stored sizes, and compressed chunk hashes; its module global spans and hashes; and the ranges and SHA-256 of its stored allocations and embedding partitions, including padding | Bundle before loading; resources as for groups 2–3 |
+| 1 | Model index without rank bundles, publisher namespace, source URL, development marker, recorded model license name/link, rank count, and SHA-256 commitments to groups 2–3 | Before publisher acceptance or CUDA initialization |
+| 2 | Frontend asset spans and hashes | Before consumption |
+| 3 | Shared embedding table ranges and SHA-256 (including padding) | With `flare run --verify-weights` |
+| Rank *r* | Rank *r* bundle; cubin/graph spans, sizes, chunk hashes; module global spans/hashes; stored allocation and embedding partition ranges and SHA-256 (including padding) | Bundle before load; resources as for groups 2–3 |
 
-Stored data is ordered by owner: shared tables, then each rank's allocations and table partitions.
-Each owner's signed parts describe its contiguous ranges across files. Every signature
-of the ranks a process serves is mandatory even when the stored-data scan is
-omitted. A process verifies every rank, except a host serving one rank of a
-multi-host core, which verifies the shared groups and its own rank only, so
-a copy holding only that rank's bytes verifies completely and other ranks'
-bytes or signatures do not affect it. Peer transfer sends ranges separately for
-each logical file for `format: flare` cores, including headers and signed
-padding. Snapshot transfer sends the complete metadata primary and only the whole
-blobs selected for a rank. Agent protocol 3 stores core files in a rank-specific
-directory. Content-addressed files are hash-verified on arrival and hardlinked
-from the agent blob cache, which survives core-directory eviction. A peer needing companions rejects older agents
-before sending any files; monolithic transfer retains protocol 1/2 compatibility.
-Resource classification follows actual consumers in the signed index. Missing,
-overlapping, unclassified, or incorrectly classified spans fail loading. The
-128 MiB metadata limit applies to the complete signed envelope. The core
-contains the signing-key fingerprint, not the verification key. Keys come from
-Helios's embedded publisher profiles or explicitly supplied profile files.
+Every signature for served ranks is mandatory; a host serving one rank of a
+multi-host core verifies only the shared groups and its own rank. Missing,
+overlapping, unclassified, or misclassified spans fail loading. The 128 MiB
+limit applies to `flare.manifest`, each spilled `flare.body.<sha256>` record
+(stored and decoded), and each reconstructed rank body; aggregate reconstructed
+metadata across selected ranks is capped at 1 GiB and checked before
+decompressing external bodies or compressed weight catalogs. For multi-host
+agent core transfers and caching, see [Orbit](orbit.md) (controllers and agents
+require matching `PROTOCOL_VERSION` 7 in `flare-cli/src/orbit/mod.rs`).
 
-The exporter writes each cubin or graph as one zstd frame at level 3.
-`ExecutableResource.stored` addresses the frame and `decoded_nbytes` is its
-signed decoded length. `chunk_nbytes` is 4 MiB and `chunk_sha256` holds the
-SHA-256 of each compressed chunk, with count
-`ceil(stored.nbytes / 4 MiB)`. The stored and decoded lengths are each bounded
-by 4 TiB. The decoder accepts one bounded zstd frame, caps its window at 8 MiB,
-and rejects truncated or extra frames, trailing bytes, and decoded length
-mismatch.
+Payload format 2 and legacy format 6 (`flare-package-signature-v6`) encode each
+cubin or graph as one zstd level-3 frame authenticated per 4 MiB compressed
+chunk with an 8 MiB decoder window
+([authentication and conversion](core-format-design.md#authentication-and-conversion)).
+Legacy format 4 (`flare-package-signature-v4`) uses AES-256-GCM over up to
+4 MiB plaintext chunks plus 16-byte tags, deriving the key from publisher key,
+core ID, accepted namespace, and resource offset after checking signed
+ciphertext hashes. All three domain-separator spellings are frozen.
 
-For payload format 2 and signed format 6, signatures authenticate the stored frame
-and its signed decoded length. Helios authenticates each compressed chunk against
-its signed commitment before feeding
-it to the decoder; it does not require hashing the entire combined executable
-payload first. Acceptance is a trust and license decision: the value passed to
-`authorize` equals the signed publisher namespace exactly. It is not key
-material. Weights and tables stay uncompressed and retain direct-I/O compatibility
-and storage deduplication.
+Loading enforces a typed state machine: `CoreClaim::read` parses untrusted
+signer claims; `VerifiedCore::open` authenticates signatures against supplied
+profiles; `VerifiedCore::authorize` requires the acceptance string to equal the
+signed publisher namespace exactly (and optionally hashes stored data),
+yielding `AuthorizedCore`—the only type accepted by `NativeModel::load` and
+`NativeResources::load`. Open core file descriptors stay pinned through
+deferred frontend and embedding-table reads; core files must stay immutable
+while loaded. Signatures authenticate bytes and do not sandbox GPU code.
 
-Signed format 4 uses the `flare-package-signature-v4` signature domain and
-AES-256-GCM executable encoding. Each encrypted chunk contains up to 4 MiB of plaintext and a 16-byte
-authentication tag. The reader validates the signed ciphertext hashes, derives the key
-from the publisher key, core ID, accepted namespace, and resource offset, and
-authenticates each chunk before exposing its plaintext. Loading these cores
-does not modify their signatures, weights, or captured graphs.
-
-`CoreClaim::read` returns what a core claims before verification: signer
-fingerprint, namespace, official source, and development marker, syntax-checked
-so a caller can resolve the signer's identity from them. `VerifiedCore::open`
-authenticates the index and publisher binding against the supplied profiles,
-for every rank or for one rank of a multi-host core, and exposes the recorded
-license. `VerifiedCore::authorize` requires the acceptance string to equal the
-signed publisher namespace exactly, records it, and optionally checks the
-stored-data contents. Only its `AuthorizedCore` result can enter
-`NativeModel::load` or `NativeResources::load`. Executable resources are
-hash-checked, decoded according to their signed format, and length-checked before
-CUDA receives them. Frontend assets retain signed digest checks. Open core
-descriptors remain alive through native
-use, including deferred frontend and embedding-table reads; replacing the
-pathname cannot redirect those reads. Core files must remain immutable while
-loaded. Signatures authenticate bytes and do not sandbox executable code.
-Compression does not prevent a user controlling the runtime from recovering code.
-
-Source builds contain no embedded publisher profiles:
-`helios/src/runtime_core/publishers.json` is an empty array. Helios reserves an
-ELF `.flare_publishers` section for release-provisioned profiles.
-Embedded profiles verify signatures when the publisher's repository cannot be
-consulted; they confer no verified identity. The private release command stamps
-a JSON profile array into a separately named executable:
+Source builds embed an empty array in `helios/src/runtime_core/publishers.json`
+and reserve an ELF `.flare_publishers` section stamped into distribution
+binaries by:
 
 ```sh
 .venv/bin/python -m ignition.release flare-cli/target/release/flare \
   --output /path/to/distribution/flare --publishers /private/publishers.json
 ```
 
-Each profile has `name`, `namespace`, and `public_key` (32 integer bytes), plus
-an optional boolean `development`. The public key belongs to the Ed25519 key
-used by Ignition. Names in profiles are claims; profile import does not grant
-execution trust or verify identity. A key with conflicting profile attributes is
-rejected.
-
-Flare establishes identity from the publisher's own repository. On every load
-that is not offline it fetches `publisher.json` from the root of the signed
-official source on huggingface.co and requires the file to list the signing key
-under the core's namespace. A file that omits the key rejects the core
-outright, remembered or not, which is how a publisher revokes a key. An absent
-file or an unreachable repository leaves the identity unverified unless an
-earlier load confirmed it, and loading then needs the key from a profile or
-remembered acceptance. Flare displays the publisher,
-how its identity was established, the source, the recorded license and its
-link, and the full key fingerprint. First use asks for the exact namespace,
-which agrees to the license terms at the link, and remembers the key, its
-namespace, its verification key, and how its identity was established.
-Unattended approval requires both `--dangerously-approve-key FINGERPRINT` and
-`--dangerously-accept-publisher NAMESPACE`; both must match even if trust was
-previously remembered. Trust never transfers to a replacement key merely
-because it uses the same namespace. `flare trust revoke FINGERPRINT` removes
-remembered acceptance. Identity rests on control of the Hugging Face namespace,
-the same account the model itself is published from.
+Each profile declares `name`, `namespace`, `public_key` (32 bytes), and
+optional `development`; conflicting attributes for one key are rejected. Online
+`publisher.json` verification, key revocation, first-use acceptance, and
+unattended `--dangerously-approve-key` / `--dangerously-accept-publisher` /
+`flare trust revoke` rules are specified in [signing](signing.md) and
+[CLI design](cli-design.md#signing-and-local-development).
 
 ## 3. Address rules
 
-Parameter bytes are replayed verbatim, so a rebuilt process must reproduce
-every recorded address. Three driver behaviors, measured on driver 610.57.04
-with the `cr-probe` experiments under `~/projects/flare-research`, fix how
-that is done.
+Kernel arguments replay verbatim, so rebuilt processes must reproduce recorded
+addresses under three NVIDIA driver behaviors (characterized on driver
+610.57.04):
 
-- The driver satisfies a `cuMemAddressReserve` request from its current
-  64 MiB block whenever the request fits, ignoring the requested address, and
-  maps a fresh block at the requested address only when the request does not
-  fit. Four 16 MiB fixed requests in a fresh process are all moved and the
-  fifth is honored; a first request of 64 MiB is moved and a first request of
-  128 MiB, 1 GiB, 64 GiB, or 1 TiB is honored anywhere from 8 TiB to 127 TiB.
-  A core therefore uses large enclosing reservations and maps allocations
-  at their recorded offsets inside them; it never relies on small fixed
-  reservations. Preparation reserves a 1 TiB arena; runtime cores use
-  GiB-aligned enclosing ranges for retained arena storage and external spans.
+- `cuMemAddressReserve` allocates out of its active 64 MiB block whenever a
+  request fits, ignoring the requested address; fixed requests <= 64 MiB can
+  move, whereas 128 MiB through 1 TiB requests are honored between 8 TiB and
+  127 TiB. Cores therefore reserve GiB-aligned enclosing ranges and map
+  allocations at recorded offsets inside them.
 - Host memory mapped with `MAP_FIXED_NOREPLACE` and registered with the driver
-  receives the same device address in every process.
-- Tensor-map parameters embed a global address and are 128 opaque bytes;
-  module constant and global symbols hold whatever preparation wrote. With
-  identical addresses both replay unchanged.
+  receives the same device address across processes.
+- 128-byte tensor-map parameters and module constants/globals embed global
+  addresses and replay unchanged once base addresses match.
 
-Conditions that break address reproduction fail loudly: the loader compares
-the reserved address with the recorded one and the registered host pointer
-with the recorded device pointer before it loads any contents.
+The loader compares every reserved virtual address and registered host device
+pointer against the recorded value before uploading any bytes, failing loudly
+on any mismatch.
 
 ## 4. Rebuild and serving
 
-`NativeResources::load` in `helios/src/runtime_core/mod.rs` rebuilds a
-core in this order: create a context with the recorded flags, limits, and
-cache configuration; reserve the recorded range and compare addresses; back
-each device allocation at its recorded address and map each host region;
-upload contents or zero-fill; apply storage relocations; load modules and
-resolve functions, checking each kernel's parameter layout against the
-core; set function attributes; add nodes, attributes, and edges; and
-instantiate each graph with its recorded flags. The execution manifest is
-then rebased onto the live addresses and validated, and the server starts
-from this reconstructed contract. `flare run CORE` in
-`flare-cli/src/main.rs` starts the shared server directly from the typed contract.
+`NativeResources::load` (`helios/src/runtime_core/mod.rs`) reconstructs each
+rank in order: create the CUDA context with recorded flags, limits, and cache
+config; reserve address ranges and verify exact addresses; back device
+allocations and map host regions; upload payloads or zero-fill; apply typed
+relocations; load modules and resolve functions (verifying parameter sizes);
+set function attributes; build graph nodes, attributes, and edges; instantiate
+and upload graphs; and rebase and validate the execution manifest.
 
-Before CUDA initialization or serving worker threads, Flare restricts
-`CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
-When omitted, the list contains the first N visible GPUs for the core's N
-local ranks, or one GPU per host for a multi-host core. Core loading finishes
-its progress threads before setting visibility. Hub revision detection queries
-NVML in a separate process without initializing CUDA.
-Rank order follows the selected list; Helios receives contiguous device ordinals
-starting at zero, while loading progress retains the CLI's GPU labels. Flare
-sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and `CUDA_DISABLE_JIT=1`. The loader requires
-compiled cubins; missing native GPU code fails instead of compiling PTX.
+**Green Contexts, persistent workers, and teardown.** See
+[persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
+[asynchronous extent transfers](../helios/manifest.md#asynchronous-extent-transfers)
+for ABI rules, SM splitting (`cuDevSmResourceSplit` / CUDA 13.0
+`cuDevSmResourceSplitByCount`), and channel protocols. Two driver and teardown
+constraints govern native loading:
 
-`LoadOptions` selects runtime concurrency, maximum actual MTP draft count, and
-adaptive or fixed prefix selection before CUDA initialization. Every required
-power-of-two request bucket has width-one execution. Wider programs fit the
-prepared aggregate target envelope. A core must include its configured
-maximum prefill chunk; intermediate prefill capacities are optional.
+- `Stream::open` and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx`
+  once and route Green Context streams through `cuMemcpyAsync` inside
+  `Stream::copy_batch` to avoid R580 driver faults on `cuMemcpyBatchAsync_v2`
+  against `cuMemMap` VMM ranges. `ModelRuntime` opens the host prefix store
+  before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
+  codec kernels finishes before any persistent worker graph launches.
+- Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
+  stops persistent workers and async-transfer workers without short-circuiting
+  and synchronizes its CUDA context before freeing shared memory; (2) while
+  `Memory::MappedHost` mailboxes and contexts stay live, Engram and prefix
+  offload workers join, then every rank destroys streams, executables, modules,
+  and allocations (draining active telemetry readers before unmapping); (3)
+  every rank destroys green contexts (clearing caller current context if it
+  referred to any destroyed green context), VMM reservations, and primary
+  contexts in reverse rank order. Any rank failing drain causes all ranks to
+  retain CUDA and host resources until process exit.
 
-`Execution.completion_token_capacity` (uint32 field 7) declares the maximum
-tokens per completion. Zero or omission resolves to eight; positive values are
-literal. ABI6 records contain 16 metadata fields followed by that many token
-fields. Logprob storage uses the same token capacity. Optional survival storage
-uses one fewer position. Proposal-confidence buffers may have one through T−1
-positions and must cover every graph’s confidence width, where T is the completion
-token capacity. Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
-fit this capacity; continuation-state storage has independently declared geometry.
+**GPU visibility and JIT.** Before CUDA initialization or serving threads,
+Flare restricts `CUDA_VISIBLE_DEVICES` to `--gpus` (defaulting to the first N
+visible GPUs, or one per host for multi-host cores), executing pre-context
+device capability and host-RAM probing inside a short-lived hidden
+`flare device-capabilities` subprocess so neither NVML background threads nor
+early `cuInit(0)` driver state enter the launcher before `CUDA_VISIBLE_DEVICES`
+is finalized. Flare sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and
+`CUDA_DISABLE_JIT=1`; missing native cubins fail loading instead of
+JIT-compiling PTX.
 
-Execution metadata identifies complete speculative programs by B/D/W/P: request
-capacity, captured proposal depth, per-request target capacity including the pending
-token, and physical aggregate target rows. P is explicit for rectangular programs
-as well as ragged programs. D is independent of W and must describe the captured
-computation. The loader selects supported reductions from actual programs, rejects
-uncaptured capacities, and verifies identical selected catalogs across ranks.
-Each program's function dependencies allow kernel selection before graph-body
-reads. Graph names do not select semantics.
+**Deployment selection and async pool sizing.** When a payload core offers
+multiple deployments for one TP size, callers may pin one directly with
+`--deployment ID` (bypassing automatic selection and multi-host cluster
+re-negotiation) or let `deployment_select::select_deployment` rank candidates
+structurally by `(has_external_extents, has_async_transfers, has_device_pool,
+has_mapped_host_weights, deployment_id)` ascending using pre-context
+`NativeResources::visible_device_capabilities` probes, host RAM, and configured
+options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
+`--max-concurrency`, `--mtp-draft-tokens`, `--embedding-table-*`, and
+`--prefix-cache-*`) without interpreting `deployment_id` names. Pre-context
+feasibility shares sizing helpers with `helios/src/runtime_core/memory.rs`:
+per-KV-plane alignment with `(draft_page_offset + 1) * active` minimum pages
+for `context` and `concurrency` KV limits, Engram host and unified-DRAM
+accounting (`plan_engram_host_memory`), prefix-cache offload and vision
+input-window overhead (`plan_prefix_cache_overhead`), sequential `DEVICE_POOL`
+floor checks, and a `3,688 MiB` SM120 TMA driver reserve beyond the `512 MiB`
+base pre-context allowance on SM120 ranks referencing TMA tensor-map
+relocations or `>= 128`-byte kernel parameters. Multi-host serving distribution
+negotiates across every participating rank's GPU capability and host RAM via
+`deployment_select::select_cluster_deployment` before core transfer or rank
+plans (unless `--deployment ID` pins the deployment), reopening rank zero's
+authorized deployment when cluster-wide feasibility differs from rank zero's
+local-only selection. Pure-VRAM fixed
+residency ranks first, followed by mapped-host-weight fixed residency (checked
+against host RAM on discrete GPUs), non-disk pooled, and disk-capable
+pooled/async deployments whose `Sizing.minimum` fits. Under automatic host-pool
+sizing (`--pool-ram` omitted), Linux `host_memory_bytes` clamps available host
+RAM to cgroup v2 ceilings (`memory.max`, `memory.current`, reclaimable
+`inactive_file`), and `prepare_async_transfers` steps `HOST_POOL` down (halving
+aligned to 2 MiB down to `0`) on pinning failure—yielding a zero-flag
+`resident -> RAM offload -> disk offload` waterfall. Explicit `--pool-ram`
+values fail without step-down.
 
-`QueryLength` inputs bind exact host-selected lengths. `SpeculativePrefixLimit`
-inputs bind immutable ceilings and leave actual lengths to a captured GPU causal
-allocator. Fixed prefix selection supports host-allocated ragged programs; GPU
-allocation requires adaptive selection. A confidence output declares
-`confidence_width` and uses FP32 `[2, request_slots, draft_capacity]` frames.
+Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
+`Memory::Peer` graph copy nodes are rejected at load time to avoid
+`CopyEngineGate` deadlocks. `allocate_caches` enforces each `Sizing.minimum`
+floor across memory-limit checks, prefix-cache sizing, multi-pool sequential
+allocation, and `validate_agreed_device_pools`:
 
-`flare run` accepts `--max-concurrency`, `--mtp-draft-tokens`, and adaptive/fixed
-selection flags. Unspecified values retain core defaults. A concurrency limit
-of three requires the batch-four bucket. Zero drafts selects ordinary prefill,
-decode, mixed, resume, and prefix-cache operations. The optional
-`speculation_enabled` field selects complete serving modes for shared operations.
-Preparation includes ordinary programs unless `--mtp-only` is selected. Width-one
-speculative programs preserve draft context in both catalogs. Selection removes
-unused variants before reading graph bodies; captured weights and storage remain
-shared. There are no standalone
-proposal or verification operations or separate packed-speculative operation.
+- On discrete GPUs, `allocate_caches` subtracts planned prefix-cache offload
+  and vision input windows (`host_future`, omitting Selene's implicit host
+  reserve when `--pool-ram` is explicit), applies `--pool-ram` host-wide before
+  dividing across local discrete ranks, reserves
+  `pinned_bytes.saturating_mul(discrete_ranks).div_ceil(512) + 256 MiB` of VRAM
+  per rank for aggregate multi-rank UVA `cuMemHostRegister_v2` MMU page tables
+  and worker streams (covering `HOST_POOL` and the internal bounce pool, which
+  caps at 512 MiB with a 16-slot floor on hosts with `>= 16 GiB` or unknown
+  total RAM, caps at 64 MiB with a 1-slot floor when cgroup-clamped host RAM is
+  `< 16 GiB`, and is disabled when channel alignment exceeds 32 MiB), and
+  deducts pinned host memory from prefix-cache growth.
+- On integrated unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`
+  defaults to `0` unless `--pool-ram` is set, explicit host limits stay bounded
+  above the minimum KV requirement, and
+  `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
+  unified budget before sizing `DEVICE_POOL`.
+- Each `DEVICE_POOL` leaves room for execution state rows and minimum KV, caps
+  at `--pool-vram`, agrees on the elementwise minimum across local and remote
+  ranks via `CacheAgreement::device_pools`, maps at its fixed reserved VA, and
+  truncates `Execution.buffers` views to `floor(agreed_bytes / row_bytes)`
+  leading rows.
 
-Unselected graph templates and executables are never reconstructed. Functions
-used only by omitted graphs are dropped, as are unused modules without globals.
-Modules with globals retain their persistent contents. Weights, MTP weights,
-and fixed scratch remain intact because opaque kernel parameters and persistent
-device storage can embed their addresses. `SchedulerLimits.max_active` controls
-admission, while `request_slots` preserves the captured physical buffer strides,
-and completion-frame extent. The scheduler selects from the
-loaded graph catalog instead of deriving a capture budget.
+**Graph pruning and reserved operations.** Load-time selection removes unused
+graph variants before reading graph bodies; unselected graph templates,
+executables, functions, and global-free modules are dropped—retaining
+`CodecLayout.gpu_module` while `--lossless-kv-compression gpu` is active and
+keeping modules with globals, weights, and fixed scratch intact. Graph
+operation identifiers 10, 11, and 13 (`PROPOSAL`, `VERIFICATION`,
+`PACKED_SPECULATIVE`) are reserved and rejected by Helios.
+`SchedulerLimits.max_active` bounds admission while `request_slots` preserves
+captured transport strides and completion-frame extent.
 
-Continuation storage and KV pools use runtime-sized allocation records. Each
-record declares its capacity group, bytes per unit, fixed virtual base, alignment,
-and maximum units. The core reserves the full virtual extent and stores no
-tensor payload or prescribed physical size for these records. Per-rank 1 TiB
-reservations place fixed resources in the lower half and runtime-sized regions
-in the upper half. Maximum extents are chosen during preparation and validated
-for overflow and overlap before loading.
+**Runtime-sized caches and null-row aliasing.** Continuation storage and KV
+pools reserve full virtual extents in the upper half of each rank's 1 TiB
+reservation (fixed resources occupy the lower half) and store no payload. For
+shared peer caches, Helios maps the owning rank's physical prefix and grants
+readers access; peer records allocate no storage. After fixed resources,
+kernels, and selected graphs load and upload, Helios leaves 64 MiB for driver
+overhead plus optional `reserve_bytes` (default `0`), taking the minimum
+remaining budget across ranks (Linux `MemAvailable` capped by CUDA device total
+on integrated GPUs; CUDA free device memory on discrete GPUs). Dedicated rows
+comprise null row `0` plus `selected_concurrency * execution_rows_per_request`.
+When `row_bytes >= 2 * alignment`, Helios aliases the `floor(row_bytes /
+alignment)` leading full granules of null row `0` onto one shared zeroed
+physical granule while uniquely backing row `0`'s partial tail and all live
+rows, saving `(floor(row_bytes / alignment) - 1) * alignment` physical bytes
+per rank. Remaining budget backs KV pages within virtual limits, requiring at
+least 8,192 cached tokens per active request.
 
-Qwen preparation backs only a prefill chunk plus two pages per captured request
-row unless its programmatic configuration supplies an explicit page count.
-Forward compilation sees the full virtual tensor shapes. Physical backing is
-allocated after compiler workers exit and before warmup and capture; it does
-not constrain the serving cache or the checkpoint's context limit.
+**Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
+external mappings into a shared NVIDIA RM client limited to 524,288 automatic
+handles (`RS_UNIQUE_HANDLE_RANGE` in drivers 580.105.08 and 615.71.10);
+exhaustion raises `NV_ERR_INSUFFICIENT_RESOURCES` (`CUDA_ERROR_OUT_OF_MEMORY`)
+despite free VRAM. Without reducing KV pages or snapshot rows, the native cache
+layout permutes backing-plane assignments of matching-geometry chunks and
+reorders/merges adjacent same-plane chunks wholly contained within one snapshot
+row (splitting a final-snapshot plane prefix into two physical handles so only
+the first aliases the snapshot). On single-host Linux, if the estimated handle
+plus reader-mapping count still reaches 524,288, Helios packs the longest
+contiguous single-plane span at each snapshot address until below the limit; if
+still over, it groups KV pages into successively wider granularity-derived
+bands and fails explicitly with the handle shortfall before creating GPU
+allocations if no grouping fits. Multi-host ranks exchange page/row counts,
+keep canonical placement, and include snapshot conflict ranges in the scheduler
+contract hash. Prefix-compacted placement is qualified on Linux 16-GPU
+Blackwell (`615.71.10`); wide-group compaction is verified by CPU unit tests
+only.
 
-Shared cache records identify the owning rank, reader ranks, and full virtual
-extent. Preparation exports a shareable handle for each physical chunk added
-while growing the cache. Helios maps the owning rank's selected physical prefix
-and grants every reader access to that prefix; peer records allocate no storage.
+**Snapshot plane aliasing and exclusion.** Immutable snapshots borrow KV
+backing through VMM aliases. Capacity planning and mapping apply identical
+plane eligibility: the densest planes always participate; planes whose granules
+span at most one row's ideal page cost participate; and when a row already
+spans at least two densest-plane bands, exact half-width planes
+(`largest == 2 * unit`) also participate. Eligible chunks sort by descending
+logical-page interval midpoint so half-width granules center inside matching
+densest-plane bands; excluded planes stay dedicated to KV. Across ranks, the
+scheduler enforces the union of conflicting ranges (verified during multi-host
+handshake). Owned snapshots reference-count excluded page IDs; snapshots inside
+alignment padding exclude no pages, and execution rows never alias KV. For
+runtime eviction, retention, and host-tier restores, see
+[GPU prefix cache](gpu-prefix-cache.md) and
+[prefix-cache offload](prefix-cache-offload.md).
 
-Helios maps physical prefixes after loading fixed storage, kernels, and graph
-executables and uploading every selected graph. It leaves 64 MiB for driver
-bookkeeping, execution streams, and events, plus the core's `reserve_bytes`
-when configured. Ignition exports `memory.reserve` as this optional serving
-reserve, which defaults to zero; preparation's warm-up and capture headroom does
-not reduce the serving budget. All ranks use the same
-row and page counts, limited by the rank with the smallest remaining budget.
-On integrated GPUs such as GB10, that budget is Linux `MemAvailable`, capped
-by CUDA's device total. CPU allocations, registered buffers, and GPU allocations
-share physical DRAM; reclaimable page cache contributes to available memory,
-while swap does not. Discrete GPUs use CUDA's free device-memory query.
-Dedicated rows comprise one null row and the selected request capacity times
-the recipe's execution rows per request. KV pages receive the remaining budget,
-within their virtual maximum. The planner accounts for mapping alignment and
-requires at least 8,192 cached tokens per active request.
+**Loader I/O and cooperative grid clamping.** Loaded physical row and page
+counts write to `memory_capacity`, and the runtime sequence limit is the
+smaller of prepared context extent and loaded KV capacity after per-request
+draft-page allowance. `flare_snapshot_backing_pages` counts unique page IDs
+excluded by owned snapshots (including retiring rows); `flare_free_snapshots`
+counts unowned virtual slots. Loading separates `Allocate model memory`
+(capacity) from `Load weights` (non-elided payload bytes), decodes one graph
+record at a time, drops CUDA graph templates after instantiation/upload, maps
+cubins from file spans, and frees index metadata after startup.
 
-Immutable snapshot capacity is bounded by borrowable KV backing and the prepared
-virtual extent. At load, CUDA virtual mappings expose the same allocation chunks
-through the page planes and the snapshot part of the continuation range. Small
-interleaved runs of dense page planes keep each snapshot's conflicting page range
-close to its byte cost. Planes whose allocation granules span more pages than a
-row's byte cost remain dedicated to KV; the densest planes always participate.
-Across ranks, the scheduler uses the union of conflicting ranges.
-Ranks loaded in separate processes must report identical cache capacities and
-snapshot exclusions during the control-channel handshake; a mismatch rejects
-startup before replay. Before cache allocation, hosts agree on the smallest row
-and page capacities that all ranks can back.
-An owned snapshot excludes all conflicting page ids; overlapping exclusions
-are reference-counted. A snapshot fitting entirely in execution-allocation
-alignment padding excludes no pages. Execution rows never alias KV pages.
+Each graph's declared `min_compute_sms`, `max_cluster_size`, and per-node
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bounds are validated against the active
+Green Context partition's SM count when partitioned and against the physical
+device's SM count otherwise (failing before memory allocation if bounds exceed
+physical SMs). Each cooperative kernel node (`CU_LAUNCH_ATTRIBUTE_COOPERATIVE`)
+carries an optional `CooperativeGridPolicy` (`UNSPECIFIED`,
+`CLAMP_LARGEST_AXIS`, or `FIXED`): `FIXED` kernels (such as Inductor
+cooperative reductions via `ignition.runtime_patches.static_triton`, which bake
+`RSPLIT` as a compile-time constant and record occupancy-derived
+`min_compute_sms`) fail loading whenever resident CTA capacity
+(`blocks_per_sm * available_sms`) is smaller than the captured grid or on
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`; `CLAMP_LARGEST_AXIS` and
+`UNSPECIFIED` kernels query max active blocks per SM, reduce the single largest
+grid dimension (X, Y, or Z) to fit `blocks_per_sm * available_sms`, and retry
+once (failing load if single-dimension reduction cannot fit).
 
-Admission reserves the request's KV pages. System, prompt, and terminal snapshots
-acquire backing at their capture boundaries, evicting unpinned checkpoints when
-needed. If active requests or transfers hold all suitable backing, optional
-retention is skipped. An inbound host restore reserves both its row and pages
-before transfer; if its snapshot prevents admission, the request recomputes its
-prompt. Snapshot and page ownership remain exclusive through graph
-and transfer completion, including cancellation and duplicate publication.
-Once generation drains, unused output-page reservations are released before
-retaining the final checkpoint.
+Clean core file pages are released before CUDA context creation and after
+payload load (preventing file cache from shrinking reported free DRAM on
+integrated GPUs). Payload loading opens files with `O_DIRECT` using four reader
+threads per rank and four pinned staging buffers of `4 MiB / rank_count`
+(16 MiB total process-wide plus at most one 4 KiB alignment block per buffer),
+accepting a partial final 4 KiB block when it covers the requested payload and
+draining all async uploads before relocations or module loads. Loader tests
+verify via `/proc/self/maps` that the serving process embeds no Python runtime.
 
-The loader writes the chosen physical row and page counts into `memory_capacity`.
-Maintenance kernels consume those device scalars; kernels preserve fixed row
-strides and base addresses. Request-to-row bindings separate transport slots
-from execution rows. Virtual addresses and all physical mappings are fixed at
-load; changing ownership requires no CUDA allocation or remapping. Model recipes declare row
-contents and KV geometry; the memory planner does not depend on recurrent or
-attention architecture.
+## 5. Flare CLI
 
-The prepared context extent determines page-table shapes and captured workspace
-sizes. The runtime sequence limit is the smaller of that extent and loaded KV
-capacity after the model's per-request draft-page allowance. Runtime input packing
-preserves the prepared strides. Existing cores retain their prepared ceiling;
-raising that ceiling requires export.
-
-The `flare_snapshot_backing_pages` metric counts page ids excluded by owned
-snapshots, including rows awaiting retirement. It counts overlapping exclusions
-once. `flare_free_snapshots` counts unowned virtual slots; their backing may be
-occupied by KV pages.
-
-The loading display separates allocation capacity from payload bytes.
-`Allocate model memory` reports GPU and host capacity. `Load weights` counts
-only bytes present in allocation payload spans, including initialized model
-metadata, and excludes disposable storage and elided zero blocks.
-
-The loader reads only the bounded index before selection. It decodes selected
-graph bodies one record at a time, retains dependency bookkeeping for one
-graph, and destroys each CUDA graph template after instantiation and upload.
-Cubins are mapped from their file spans while loading; no anonymous copy of
-the full kernel catalog is required. Frontend assets are read from their own
-file spans. The index and loader metadata are released after startup.
-
-Cooperative kernels use resident worker grids and must tolerate a reduction in
-their largest grid dimension, whether X, Y, or Z. If restoring the cooperative
-launch attribute returns `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`, the loader
-queries the kernel's maximum active blocks per SM for its captured block
-dimensions and dynamic shared memory.
-It multiplies that occupancy by the target device's SM count, reduces the largest
-grid dimension to fit while preserving the other two, and retries the attribute
-once. A grid that cannot fit by reducing one dimension rejects loading. Fitting
-cooperative grids and ordinary launches retain their captured dimensions without
-occupancy queries.
-
-The loader releases clean core file pages before CUDA context creation and
-after payload loading. On integrated GPUs, distribution and verification can fill
-shared DRAM with file cache that the CUDA driver does not count as free memory.
-Payload loading opens the core with `O_DIRECT`, bypassing the page cache.
-Each rank uses four file-reader threads and four pinned staging buffers of
-`4 MiB / rank_count`. Total staging is 16 MiB plus at most one 4 KiB alignment
-block per buffer. Reads cover complete 4 KiB blocks; only declared payload
-bytes are copied to their destinations. A partial final file block is accepted
-when it contains the entire requested payload; missing payload bytes fail loading.
-Each rank uploads device chunks asynchronously on its own CUDA stream, with
-completion events guarding buffer reuse. Host-resident payloads are copied
-from staging into their final mapped allocations. Readers join and uploads
-drain before relocations, module loading, or graph execution.
-
-The serving process contains no Python interpreter. Loader tests inspect
-`/proc/self/maps` after reconstruction. Startup measurements separate context
-creation, address reservation, payload transfer, module loading, graph upload,
-and cache allocation.
-
-## 5. The Flare command
-
-Flare resolves its argument to a core, calls the linked Helios library,
-supplies the bind address and API key, handles signals, and reports readiness.
-Flare owns the terminal banner. Helios supplies loading stages with measured
-progress, cycling bars for indeterminate work, results, and elapsed time.
-Helios validates the core before reconstruction:
-the core's GPU architecture matches the selected device, the recorded
-address range is free, free device memory covers the recorded footprint, and
-the core's execution contract version is one the Helios build
-understands. It does not pin a driver version or a Helios build, because sm_120
-SASS loads on any driver that supports the architecture and a core stays
-valid across Helios builds that keep the contract.
-
-Flare acquires prepared cores from the Hub and resolves offline cores
-through the shared model cache. Model recipes, preparation planning, and kernel
-preparation belong to Ignition.
+`flare run` resolves cores through the shared model cache or Hub acquisition,
+validates architecture, free addresses, free memory, and supported contract
+version (1–3) without pinning driver or Helios builds, configures the listener
+and signals, and drives Helios's loading stages. See
+[CLI design](cli-design.md) for commands, flags, and configuration.
 
 ## 6. Tensor-parallel ranks as threads
 
-Tensor-parallel serving uses one Rust process with one CUDA execution thread
-per rank. Rank
-zero's thread also runs the scheduler. In-process channels carry prepared
-steps to peer threads; every rank validates the same fence and uploads before
-commit. Completion records must agree on request epochs, token consumption,
-and status. A 120-second deadline bounds a stranded collective. Shutdown
-confirms drain on every rank before releasing any shared storage.
-
-Preparation uses one Python process per rank. Each process reserves every
-rank's 1 TiB arena; rank r owns device base `0x0200_0000_0000 + r * 2^40`
-and host base `0x0c00_0000_0000 + r * 2^40`. b12x collective allocations
-use the native core allocator. POSIX descriptor passing shares VMM physical
-allocations, and importers map each allocation at its owner's recorded address.
-Collective signals and generation-tagged payloads are reset after all ranks
-drain. Imported mappings are recorded as peer dependencies and stored only in
-the owning rank's bundle.
-
-Helios checks that rank allocations do not overlap, creates every device
-context, loads rank storage, and grants the declared peer access through
-`cuMemSetAccess` before loading modules and instantiating execution state.
-Address reservations are established before allocation. Allocation, payload
-loading, kernel loading, and execution preparation each run concurrently across
-ranks, joining all rank threads between stages. Loading retains a process-wide
-16 MiB pinned staging bound and displays aggregate progress for each stage.
-Serving uses ordinary shared pointers; no IPC import,
-Python process, or socket protocol is involved. Each model and TP size requires
-independent numerical and serving validation. The
-[rank-thread design](same-process-tp.md) specifies coordination and failure
-handling.
+Single-host tensor-parallel serving runs one CUDA execution thread per rank in
+a single Rust process with shared pointers, per-stage concurrent loading within
+the 16 MiB staging bound, and a 120-second collective deadline. See
+[tensor-parallel ranks in one process](same-process-tp.md) for peer-access
+grants, `cuMemSetAccess` diagnostics, coordination, and failure/shutdown rules.
 
 ## 7. Process images
 
-A CRIU image taken with the driver's process checkpoint support restores a
-loaded Helios process bit-exactly: every state class a prepared model holds
-was verified, including tensor maps, module symbols, pinned and registered
-host memory, two devices with peer access in one process, and legacy IPC
-across a process tree launched inside a cuda-checkpoint job. Images are not
-the production path. Restore moves the same bytes a core load moves, once
-into anonymous host pages and once to the device, so it is bandwidth-bound in
-the same way; measured at a 70 GB footprint, restore from an NVMe image took
-29 s and from RAM about 13 s. An image is valid only on the driver build that
-produced it, bakes in the Helios binary, needs root and CRIU on the host,
-holds the whole device footprint in host memory during dump and restore, and
-is corrupted if any thread touches GPU-side driver state during the
-checkpoint window, including a thread polling `cuEventQuery`.
+A CRIU image taken with NVIDIA's process checkpoint support restores a loaded
+Helios process bit-exactly across tensor maps, module symbols, pinned and
+registered host memory, multi-GPU peer access, and legacy CUDA IPC inside a
+`cuda-checkpoint` job. Images are a validation tool rather than a production
+path: restore copies the full device footprint into anonymous host pages and
+back to the GPU (bandwidth-bound: ~29 s from NVMe and ~13 s from RAM for a
+70 GiB footprint), requires the exact driver build, bakes in the Helios binary,
+needs root and CRIU, holds the full GPU footprint in host RAM during dump and
+restore, and corrupts if any thread touches GPU driver state during the
+checkpoint window—including a thread polling `cuEventQuery`.
 
-Images remain a validation tool: image a loaded Helios once, and after a
-kernel, driver, or loader change compare a fresh load's replay against the
-restored image. The probes, orchestration, and measurements live under
-`~/projects/flare-research`.
+## 8. Limitations
 
-## 8. Open items
-
-- Full-model relocation requires complete pointer and tensor-map bindings in
-  parameters, persistent storage, and module globals. The loader accepts typed
-  relocations, but the model exporter preserves addresses for opaque resources.
-- The sm_120 TMA tile path links against driver-provided code and reserves
-  about 3.6 GiB of device memory per context when loaded; the memory plan
-  should account for it once b12x kernels that use the path are identified.
-- Legacy allocator-segment cores pack weights in address order, so changes
-  in allocation order or size rename later blobs of a rank. Each independently
-  exported tensor-parallel size stores a complete copy of its weights.
-  [Payload-based model cores and the Flare model cache](core-format-design.md)
-  specifies stable layer payloads, payload-based authentication, packed and
-  directory canonical forms, and one core containing multiple prepared TP
-  deployments. Download materializes selected layouts into a shared Rust-owned
-  cache whose entries use the directory form. Aligned W4A16, QMMA, and IQ2
-  producer mappings have focused GPU byte-comparison coverage. Unsupported
-  mappings retain independently exported bytes, including shard-dependent
-  quantization data. Derived TP materialization has byte-exact fixture coverage
-  but no full-model TP2 reshard qualification.
+- Full-model relocation requires complete pointer and tensor-map relocations in
+  parameters, persistent storage, and module globals; because the exporter
+  preserves addresses for opaque resources, cores load only at recorded
+  addresses.
+- The `sm_120` TMA tile path links against driver-provided code and reserves
+  about 3.6 GiB of device memory per context when loaded. Pre-context
+  deployment selection reserves `3,688 MiB` beyond the `512 MiB` base
+  pre-context allowance on SM120 ranks referencing TMA tensor-map relocations
+  or `>= 128`-byte kernel parameters; post-context cache sizing measures the
+  actual driver memory drop after context creation.
+- Legacy logical-resource cores pack weights in allocator address order so
+  allocation-order changes rename later blobs and duplicate weights per TP
+  size; payload cores store stable layer payloads and multi-TP deployments as
+  specified in [the core format design](core-format-design.md).

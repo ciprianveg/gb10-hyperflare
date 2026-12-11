@@ -13,6 +13,7 @@ pub(crate) mod conversion;
 pub(crate) mod cubin;
 pub(crate) mod io;
 pub(crate) mod core;
+pub(crate) mod lcm_atoms;
 pub(crate) mod protection;
 pub(crate) mod reachability;
 pub(crate) mod recorder;
@@ -103,6 +104,19 @@ pub(crate) struct Kernel {
     pub arguments: Vec<Argument>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CooperativeGridPolicyInput {
+    ClampLargestAxis,
+    Fixed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct CooperativeGridPolicyBinding {
+    pub function: usize,
+    pub policy: CooperativeGridPolicyInput,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct GraphHandle {
     pub name: String,
@@ -114,6 +128,10 @@ pub(crate) struct GraphHandle {
     pub instantiate_flags: Option<u64>,
     #[serde(default)]
     pub recorded: usize,
+    #[serde(default)]
+    pub min_compute_sms: u32,
+    #[serde(default)]
+    pub cooperative_grid_policies: Vec<CooperativeGridPolicyBinding>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -134,8 +152,100 @@ pub(crate) struct ExportOptions {
     pub cache: Option<PathBuf>,
     #[serde(default)]
     pub no_weights: bool,
+    /// True when a remote multi-host peer exports sources for a coordinator whose own cache
+    /// validates `--no-weights` payloads. Weight payloads are hashed once without requiring local
+    /// cache blobs on the peer.
+    #[serde(default)]
+    pub remote_cache: bool,
     #[serde(default)]
     pub reuse_weights: Option<weight_reuse::Source>,
+    /// Shared directory holding content-addressed LCM atom companions across deployments.
+    #[serde(default)]
+    pub lcm_atom_dir: Option<PathBuf>,
+    /// Global LCM shard count across deployments prepared for unified assembly.
+    #[serde(default)]
+    pub lcm_shards: Option<u32>,
+}
+
+/// Whether a capture export records the device's platform identity.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeviceIdentity {
+    /// Record the platform named by the device's PCI id; a device outside the
+    /// platform table fails the export.
+    #[default]
+    Required,
+    /// Record no platform identity. The core's entry uses the `unknown-device`
+    /// label, and no platform is claimed for it.
+    None,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ExternalExtentInput {
+    pub channel: String,
+    pub directory: PathBuf,
+    pub segments: Vec<PathBuf>,
+    /// Optional relative stems under `weights/` for each segment companion.
+    #[serde(default)]
+    pub segment_names: Vec<String>,
+}
+
+/// One destination tensor slice scattered from each fixed-stride record of a shared slab payload.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct StridedFieldInput {
+    pub address: u64,
+    pub destination_stride: u64,
+    pub source_offset: u64,
+    pub nbytes: u64,
+    #[serde(default)]
+    pub inner_count: u64,
+    #[serde(default)]
+    pub inner_source_stride: u64,
+    #[serde(default)]
+    pub inner_destination_stride: u64,
+}
+
+/// Request-side declaration for one `RankBody.strided_initializers` entry, referencing a shared
+/// file-backed payload and device/host addresses resolved against captured allocations.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct StridedInitializerInput {
+    pub source_path: PathBuf,
+    #[serde(default)]
+    pub source_offset: u64,
+    pub record_stride: u64,
+    pub record_count: u64,
+    pub fields: Vec<StridedFieldInput>,
+    #[serde(default)]
+    pub payload_name: Option<String>,
+}
+
+/// Capture-resolved destination field naming its owning allocation and byte offset.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ResolvedStridedField {
+    pub allocation: String,
+    pub destination_offset: u64,
+    pub destination_stride: u64,
+    pub source_offset: u64,
+    pub nbytes: u64,
+    #[serde(default)]
+    pub inner_count: u64,
+    #[serde(default)]
+    pub inner_source_stride: u64,
+    #[serde(default)]
+    pub inner_destination_stride: u64,
+}
+
+/// Capture-resolved strided initializer carried on [`RankOutput`] through transfer and publication.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ResolvedStridedInitializer {
+    pub source_path: PathBuf,
+    #[serde(default)]
+    pub source_offset: u64,
+    pub record_stride: u64,
+    pub record_count: u64,
+    pub fields: Vec<ResolvedStridedField>,
+    #[serde(default)]
+    pub payload_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -183,7 +293,15 @@ pub(crate) struct CaptureRequest {
     pub zero_ranges: Vec<(u64, u64)>,
     #[serde(default)]
     pub device_address_floor: u64,
+    #[serde(default)]
+    pub device_identity: DeviceIdentity,
     pub execution: Option<serde_json::Value>,
+    #[serde(default)]
+    pub external_extents: Vec<ExternalExtentInput>,
+    #[serde(default)]
+    pub strided_initializers: Vec<StridedInitializerInput>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     pub server: Option<serde_json::Value>,
     #[serde(default)]
     pub transports: Vec<serde_json::Value>,
@@ -196,6 +314,34 @@ pub(crate) struct CaptureRequest {
     pub options: ExportOptions,
     #[serde(default)]
     pub sources: bool,
+}
+
+#[cfg(test)]
+mod device_identity_tests {
+    use super::*;
+
+    fn request(extra: &str) -> serde_json::Result<CaptureRequest> {
+        serde_json::from_str(&format!(
+            r#"{{"path": "core", "context": 0, "graphs": [], "allocations": []{extra}}}"#
+        ))
+    }
+
+    #[test]
+    fn device_identity_defaults_to_required_and_accepts_none() {
+        assert_eq!(
+            request("").unwrap().device_identity,
+            DeviceIdentity::Required
+        );
+        assert_eq!(
+            request(r#", "device_identity": "required""#).unwrap().device_identity,
+            DeviceIdentity::Required
+        );
+        assert_eq!(
+            request(r#", "device_identity": "none""#).unwrap().device_identity,
+            DeviceIdentity::None
+        );
+        assert!(request(r#", "device_identity": "gb202""#).is_err());
+    }
 }
 
 impl CaptureRequest {
@@ -294,6 +440,12 @@ pub(crate) struct WeightPayloadSources {
     /// File-backed embedding table metadata rebound to this preparation's buffers.
     #[serde(default)]
     pub engram: Option<helios_core::core::schema::wire::Engram>,
+    /// Shared directory holding content-addressed LCM atom companions extracted during capture.
+    #[serde(default)]
+    pub lcm_atom_dir: Option<PathBuf>,
+    /// Content-addressed LCM atom records extracted from declared weight views.
+    #[serde(default)]
+    pub lcm_atoms: Vec<lcm_atoms::LcmAtomRecord>,
 }
 
 /// Leases for captured cache objects, held from capture through publication and
@@ -325,7 +477,190 @@ pub(crate) struct RankOutput {
     /// Platform identifier detected from the capture device.
     #[serde(default)]
     pub hardware: Option<String>,
+    /// External 4 KiB-aligned extent tables published per rank for `Execution.async_transfers`.
+    #[serde(default)]
+    pub external_extents: Vec<ExternalExtentInput>,
+    /// File-backed strided scatter initializers emitted into `RankBody.strided_initializers`.
+    #[serde(default)]
+    pub strided_initializers: Vec<ResolvedStridedInitializer>,
+    /// Optional explicit deployment ID override for multi-deployment exports.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     /// Live object leases; serialized rank sources carry none.
     #[serde(skip)]
     pub payload_leases: PayloadLeases,
+}
+
+/// One file-backed source path referenced by a captured [`RankOutput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RankSourcePath<'a> {
+    PayloadPart {
+        path: &'a PathBuf,
+        offset: u64,
+        nbytes: u64,
+    },
+    ExternalExtentDirectory {
+        channel: &'a str,
+        path: &'a PathBuf,
+    },
+    ExternalExtentSegment {
+        channel: &'a str,
+        segment_index: usize,
+        path: &'a PathBuf,
+    },
+    StridedInitializer {
+        index: usize,
+        path: &'a PathBuf,
+    },
+}
+
+impl<'a> RankSourcePath<'a> {
+    pub(crate) fn path(self) -> &'a PathBuf {
+        match self {
+            Self::PayloadPart { path, .. }
+            | Self::ExternalExtentDirectory { path, .. }
+            | Self::ExternalExtentSegment { path, .. }
+            | Self::StridedInitializer { path, .. } => path,
+        }
+    }
+}
+
+impl RankOutput {
+    /// Visits every source file path referenced by this rank output.
+    pub(crate) fn visit_source_paths(&self, mut visit: impl FnMut(RankSourcePath<'_>)) {
+        let _ = self.try_visit_source_paths::<std::convert::Infallible>(|path| {
+            visit(path);
+            Ok(())
+        });
+    }
+
+    /// Fallibly visits every source file path referenced by this rank output.
+    ///
+    /// Destructuring every field of `RankOutput`, `FilePart`, `FileSource`, and
+    /// `ExternalExtentInput` without `..` ensures new path-bearing fields fail to compile
+    /// until handled across rank transfer and export preflight.
+    pub(crate) fn try_visit_source_paths<E>(
+        &self,
+        mut visit: impl FnMut(RankSourcePath<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Self {
+            index: _,
+            payload,
+            allocations: _,
+            module_globals: _,
+            external: _,
+            staging: _,
+            weight_payload: _,
+            hardware: _,
+            external_extents,
+            strided_initializers,
+            deployment_id: _,
+            payload_leases: _,
+        } = self;
+
+        for part in payload {
+            let FilePart {
+                offset: _,
+                source:
+                    FileSource {
+                        path,
+                        offset,
+                        nbytes,
+                    },
+            } = part;
+            visit(RankSourcePath::PayloadPart {
+                path,
+                offset: *offset,
+                nbytes: *nbytes,
+            })?;
+        }
+        for ext in external_extents {
+            let ExternalExtentInput {
+                channel,
+                directory,
+                segments,
+                segment_names: _,
+            } = ext;
+            visit(RankSourcePath::ExternalExtentDirectory {
+                channel,
+                path: directory,
+            })?;
+            for (segment_index, path) in segments.iter().enumerate() {
+                visit(RankSourcePath::ExternalExtentSegment {
+                    channel,
+                    segment_index,
+                    path,
+                })?;
+            }
+        }
+        for (index, init) in strided_initializers.iter().enumerate() {
+            let ResolvedStridedInitializer {
+                source_path,
+                source_offset: _,
+                record_stride: _,
+                record_count: _,
+                fields: _,
+                payload_name: _,
+            } = init;
+            visit(RankSourcePath::StridedInitializer {
+                index,
+                path: source_path,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Visits mutable references to every source file path referenced by this rank output.
+    pub(crate) fn visit_source_paths_mut(&mut self, mut visit: impl FnMut(&mut PathBuf)) {
+        let Self {
+            index: _,
+            payload,
+            allocations: _,
+            module_globals: _,
+            external: _,
+            staging: _,
+            weight_payload: _,
+            hardware: _,
+            external_extents,
+            strided_initializers,
+            deployment_id: _,
+            payload_leases: _,
+        } = self;
+
+        for part in payload {
+            let FilePart {
+                offset: _,
+                source:
+                    FileSource {
+                        path,
+                        offset: _,
+                        nbytes: _,
+                    },
+            } = part;
+            visit(path);
+        }
+        for ext in external_extents {
+            let ExternalExtentInput {
+                channel: _,
+                directory,
+                segments,
+                segment_names: _,
+            } = ext;
+            visit(directory);
+            for path in segments {
+                visit(path);
+            }
+        }
+        for init in strided_initializers {
+            let ResolvedStridedInitializer {
+                source_path,
+                source_offset: _,
+                record_stride: _,
+                record_count: _,
+                fields: _,
+                payload_name: _,
+            } = init;
+            visit(source_path);
+        }
+    }
 }

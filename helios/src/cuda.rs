@@ -16,6 +16,7 @@ type GetContext = unsafe extern "C" fn(*mut Handle) -> c_int;
 type SetContext = unsafe extern "C" fn(Handle) -> c_int;
 type GetDevice = unsafe extern "C" fn(*mut c_int) -> c_int;
 type StreamCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
+type StreamGetGreenCtx = unsafe extern "C" fn(Handle, *mut Handle) -> c_int;
 type StreamOperation = unsafe extern "C" fn(Handle) -> c_int;
 type GraphLaunch = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type ErrorText = unsafe extern "C" fn(c_int, *mut *const c_char) -> c_int;
@@ -57,6 +58,31 @@ type MemcpyBatch = unsafe extern "C" fn(
     usize,
     Handle,
 ) -> c_int;
+type ModuleLoadData = unsafe extern "C" fn(*mut Handle, *const c_void) -> c_int;
+type ModuleUnload = unsafe extern "C" fn(Handle) -> c_int;
+type ModuleGetFunction = unsafe extern "C" fn(*mut Handle, Handle, *const c_char) -> c_int;
+type FuncSetAttribute = unsafe extern "C" fn(Handle, c_int, c_int) -> c_int;
+type LaunchKernel = unsafe extern "C" fn(
+    Handle,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    Handle,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> c_int;
+type MemAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+type MemFree = unsafe extern "C" fn(u64) -> c_int;
+type MemsetD8 = unsafe extern "C" fn(u64, u8, usize, Handle) -> c_int;
+type CopyDtoD = unsafe extern "C" fn(u64, u64, usize, Handle) -> c_int;
+type CopyAsync = unsafe extern "C" fn(u64, u64, usize, Handle) -> c_int;
+
+/// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
+const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 /// `CUmemcpyAttributes`: source access order, source and destination location
 /// hints as `CUmemLocation {type, id}`, and flags.
@@ -118,6 +144,9 @@ struct AccessDescriptor {
 const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+/// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ATTRIBUTE_INTEGRATED: c_int = 18;
 /// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`: the host NUMA node closest to the device, or -1.
 const ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 /// `CU_MEM_ALLOCATION_TYPE_PINNED`.
@@ -176,7 +205,8 @@ struct Driver {
     #[cfg(feature = "runtime-core")]
     device_uuid: DeviceUuid,
     event_synchronize: StreamOperation,
-    memcpy_batch: MemcpyBatch,
+    memcpy_batch: Option<MemcpyBatch>,
+    stream_get_green_ctx: Option<StreamGetGreenCtx>,
     address_reserve: AddressReserve,
     address_free: AddressFree,
     memory_create: MemoryCreate,
@@ -185,6 +215,16 @@ struct Driver {
     memory_unmap: MemoryUnmap,
     memory_access: MemoryAccess,
     granularity: Granularity,
+    module_load_data: ModuleLoadData,
+    module_unload: ModuleUnload,
+    module_get_function: ModuleGetFunction,
+    func_set_attribute: FuncSetAttribute,
+    launch_kernel: LaunchKernel,
+    mem_alloc: MemAlloc,
+    mem_free: MemFree,
+    memset_d8: MemsetD8,
+    copy_dtod: CopyDtoD,
+    copy_async: CopyAsync,
 }
 
 impl Driver {
@@ -241,7 +281,14 @@ impl Driver {
                 #[cfg(feature = "runtime-core")]
                 device_uuid: symbol!("cuDeviceGetUuid"),
                 event_synchronize: symbol!("cuEventSynchronize"),
-                memcpy_batch: symbol!("cuMemcpyBatchAsync_v2"),
+                memcpy_batch: library
+                    .get::<MemcpyBatch>(b"cuMemcpyBatchAsync_v2\0")
+                    .ok()
+                    .map(|f| *f),
+                stream_get_green_ctx: library
+                    .get::<StreamGetGreenCtx>(b"cuStreamGetGreenCtx\0")
+                    .ok()
+                    .map(|f| *f),
                 address_reserve: symbol!("cuMemAddressReserve"),
                 address_free: symbol!("cuMemAddressFree"),
                 memory_create: symbol!("cuMemCreate"),
@@ -250,6 +297,16 @@ impl Driver {
                 memory_unmap: symbol!("cuMemUnmap"),
                 memory_access: symbol!("cuMemSetAccess"),
                 granularity: symbol!("cuMemGetAllocationGranularity"),
+                module_load_data: symbol!("cuModuleLoadData"),
+                module_unload: symbol!("cuModuleUnload"),
+                module_get_function: symbol!("cuModuleGetFunction"),
+                func_set_attribute: symbol!("cuFuncSetAttribute"),
+                launch_kernel: symbol!("cuLaunchKernel"),
+                mem_alloc: symbol!("cuMemAlloc_v2"),
+                mem_free: symbol!("cuMemFree_v2"),
+                memset_d8: symbol!("cuMemsetD8Async"),
+                copy_dtod: symbol!("cuMemcpyDtoDAsync_v2"),
+                copy_async: symbol!("cuMemcpyAsync"),
                 _library: library,
             }))
         }
@@ -297,6 +354,26 @@ impl Driver {
         self.check("cuCtxGetDevice", unsafe { (self.get_device)(&mut device) })?;
         Ok((context as usize, device))
     }
+
+    unsafe fn with_context<T>(
+        &self,
+        context: usize,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut previous: Handle = std::ptr::null_mut();
+        let had_previous = unsafe { (self.get_context)(&mut previous) == 0 };
+        let target = context as Handle;
+        let outcome = if !had_previous || previous != target {
+            self.check("cuCtxSetCurrent", unsafe { (self.set_context)(target) })
+                .and_then(|()| operation())
+        } else {
+            operation()
+        };
+        if had_previous && previous != target {
+            let _ = unsafe { (self.set_context)(previous) };
+        }
+        outcome
+    }
 }
 
 pub fn current_context() -> Result<(usize, i32)> {
@@ -318,6 +395,7 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
 /// Page-locked registration of process memory, released on drop.
 pub(crate) struct HostRegistration {
     driver: Arc<Driver>,
+    context: usize,
     address: usize,
     device_address: u64,
     #[cfg(all(test, feature = "runtime-core"))]
@@ -340,16 +418,40 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
-        // SAFETY: The registration was made by `register_host` on this range.
-        unsafe {
-            (self.driver.host_unregister)(self.address as Handle);
+        // SAFETY: The registration's context and mapped range outlive this drop.
+        let result = unsafe {
+            let mut previous: Handle = std::ptr::null_mut();
+            let had_previous = (self.driver.get_context)(&mut previous) == 0;
+            let outcome = self
+                .driver
+                .check(
+                    "cuCtxSetCurrent",
+                    (self.driver.set_context)(self.context as Handle),
+                )
+                .and_then(|()| {
+                    self.driver.check(
+                        "cuMemHostUnregister",
+                        (self.driver.host_unregister)(self.address as Handle),
+                    )
+                });
+            if had_previous && previous != self.context as Handle {
+                let _ = (self.driver.set_context)(previous);
+            }
+            outcome
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "warning: cannot unregister host memory at {:#x}: {error}",
+                self.address
+            );
         }
     }
 }
 
 /// Register `nbytes` at `address`, which must be page aligned, as portable
 /// page-locked memory with `context` current. The range stays mapped and
-/// unchanged in size until the registration is dropped.
+/// unchanged in size until the registration is dropped. The context must stay live
+/// through unregistration.
 pub(crate) unsafe fn register_host(
     context: usize,
     address: usize,
@@ -380,6 +482,7 @@ pub(crate) unsafe fn register_host(
     // addresses, including on Windows WDDM.
     let mut registration = HostRegistration {
         driver,
+        context,
         address,
         device_address: 0,
         #[cfg(all(test, feature = "runtime-core"))]
@@ -452,13 +555,25 @@ impl Drop for DeviceHostParts {
     }
 }
 
+/// `CUDA_ERROR_INVALID_VALUE` (1) or `CUDA_ERROR_NOT_SUPPORTED` (801), returned by
+/// CUDA drivers on platforms without `CU_MEM_LOCATION_TYPE_HOST_NUMA` VMM support
+/// (such as Windows WDDM and integrated Tegra/GA10B GPUs).
+fn is_host_numa_unsupported(status: c_int) -> bool {
+    matches!(status, 1 | 801)
+}
+
 /// Reserve one range and back it with one pinned host part per `(context,
 /// device, bytes)` request, in request order. Each part is created on the host
 /// NUMA node closest to its device, rounded up to the allocation granularity,
 /// and made accessible to that device and the host only. Each request's
 /// context is made current on the calling thread while its part is planned
 /// and created.
-pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<DeviceHostParts> {
+///
+/// Returns `Ok(None)` when the driver reports `HOST_NUMA` VMM allocation is
+/// unsupported on this platform; real failures (such as out-of-memory) return `Err`.
+pub(crate) fn try_map_device_host_parts(
+    requests: &[(usize, i32, usize)],
+) -> Result<Option<DeviceHostParts>> {
     let invalid = |message: String| Error::execution(ExecutionError::State, message);
     if requests.is_empty() || requests.iter().any(|(_, _, bytes)| *bytes == 0) {
         return Err(invalid(
@@ -485,16 +600,20 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
         // this call; every output pointer is valid for its call.
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
-            driver.check(
-                "cuDeviceGetAttribute",
-                (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device),
-            )?;
+            let node_status =
+                (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device);
+            if is_host_numa_unsupported(node_status) {
+                return Ok(None);
+            }
+            driver.check("cuDeviceGetAttribute", node_status)?;
             // A host without NUMA reports -1 and takes node 0.
             properties.location.id = node.max(0);
-            driver.check(
-                "cuMemGetAllocationGranularity",
-                (driver.granularity)(&mut granularity, &properties, GRANULARITY_MINIMUM),
-            )?;
+            let gran_status =
+                (driver.granularity)(&mut granularity, &properties, GRANULARITY_MINIMUM);
+            if is_host_numa_unsupported(gran_status) {
+                return Ok(None);
+            }
+            driver.check("cuMemGetAllocationGranularity", gran_status)?;
         }
         let granularity = granularity.max(1);
         let offset = total.checked_next_multiple_of(granularity);
@@ -545,10 +664,11 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
         // reservation, and `memory` records each step so its drop undoes it.
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.set_context)(context as Handle))?;
-            driver.check(
-                "cuMemCreate",
-                (driver.memory_create)(&mut handle, nbytes, &properties, 0),
-            )?;
+            let create_status = (driver.memory_create)(&mut handle, nbytes, &properties, 0);
+            if is_host_numa_unsupported(create_status) {
+                return Ok(None);
+            }
+            driver.check("cuMemCreate", create_status)?;
             memory.parts.push(HostPart {
                 offset,
                 nbytes,
@@ -559,18 +679,33 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
             if let Some(part) = memory.parts.last_mut() {
                 part.mapped = true;
             }
-            driver.check(
-                "cuMemSetAccess",
-                (driver.memory_access)(start, nbytes, access.as_ptr(), access.len()),
-            )?;
+            let access_status =
+                (driver.memory_access)(start, nbytes, access.as_ptr(), access.len());
+            if is_host_numa_unsupported(access_status) {
+                return Ok(None);
+            }
+            driver.check("cuMemSetAccess", access_status)?;
         }
     }
-    Ok(memory)
+    Ok(Some(memory))
+}
+
+/// Like [`try_map_device_host_parts`], returning an error when `HOST_NUMA` VMM
+/// allocation is unsupported on this device or driver.
+pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<DeviceHostParts> {
+    try_map_device_host_parts(requests)?.ok_or_else(|| {
+        Error::execution(
+            ExecutionError::State,
+            "HOST_NUMA virtual memory allocation is not supported on this device or driver",
+        )
+    })
 }
 
 pub(crate) struct Stream {
     driver: Arc<Driver>,
+    context: usize,
     handle: usize,
+    is_green_ctx: bool,
 }
 
 /// Reject a batch whose arrays disagree in length, that has more than
@@ -627,6 +762,21 @@ impl Stream {
         Ok(driver)
     }
 
+    fn query_is_green_ctx(driver: &Driver, handle: Handle) -> bool {
+        let Some(get_green_ctx) = driver.stream_get_green_ctx else {
+            return false;
+        };
+        let mut green_ctx: Handle = std::ptr::null_mut();
+        // SAFETY: `handle` is a live CUDA stream handle and `green_ctx` is a valid output pointer.
+        let status = unsafe { get_green_ctx(handle, &mut green_ctx) };
+        status == 0 && !green_ctx.is_null()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_green_ctx(&self) -> bool {
+        self.is_green_ctx
+    }
+
     pub(crate) fn open(context: usize, expected_device: i32) -> Result<Self> {
         let driver = Self::bind(context, expected_device)?;
         let mut handle = std::ptr::null_mut();
@@ -634,10 +784,24 @@ impl Stream {
         driver.check("cuStreamCreate", unsafe {
             (driver.stream_create)(&mut handle, STREAM_NON_BLOCKING)
         })?;
+        let is_green_ctx = Self::query_is_green_ctx(&driver, handle);
         Ok(Self {
             driver,
+            context,
             handle: handle as usize,
+            is_green_ctx,
         })
+    }
+
+    /// Report whether `device` is integrated with host memory and SoC power.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_integrated(&self, device: i32) -> Result<bool> {
+        let mut integrated = 0;
+        // SAFETY: `device` is a valid CUDA device ordinal and `integrated` is a valid output pointer.
+        self.driver.check("cuDeviceGetAttribute(INTEGRATED)", unsafe {
+            (self.driver.device_attribute)(&mut integrated, ATTRIBUTE_INTEGRATED, device)
+        })?;
+        Ok(integrated != 0)
     }
 
     /// A stream at the lowest priority the context supports, for copies that
@@ -654,9 +818,12 @@ impl Stream {
         driver.check("cuStreamCreateWithPriority", unsafe {
             (driver.stream_create_priority)(&mut handle, STREAM_NON_BLOCKING, least)
         })?;
+        let is_green_ctx = Self::query_is_green_ctx(&driver, handle);
         Ok(Self {
             driver,
+            context,
             handle: handle as usize,
+            is_green_ctx,
         })
     }
 
@@ -680,27 +847,44 @@ impl Stream {
         if sizes.is_empty() {
             return Ok(());
         }
-        let attributes = CopyAttributes {
-            source_order: SOURCE_ORDER_STREAM,
-            source_location: [0; 2],
-            destination_location: [0; 2],
-            flags: 0,
-        };
-        let first_entry = [0usize];
-        // SAFETY: The arrays have equal validated lengths, the single attribute
-        // applies from entry 0, and the caller guarantees every range's lifetime.
-        self.driver.check("cuMemcpyBatchAsync_v2", unsafe {
-            (self.driver.memcpy_batch)(
-                destinations.as_ptr(),
-                sources.as_ptr(),
-                sizes.as_ptr(),
-                sizes.len(),
-                &attributes,
-                first_entry.as_ptr(),
-                1,
-                self.handle as Handle,
-            )
-        })
+        // R580 drivers segfault inside `cuMemcpyBatchAsync_v2` when copying from
+        // `cuMemHostGetDevicePointer` into a `cuMemMap` VMM range on a Green Context
+        // stream; route Green Context streams through `cuMemcpyAsync`.
+        if !self.is_green_ctx
+            && let Some(memcpy_batch) = self.driver.memcpy_batch
+        {
+            let attributes = CopyAttributes {
+                source_order: SOURCE_ORDER_STREAM,
+                source_location: [0; 2],
+                destination_location: [0; 2],
+                flags: 0,
+            };
+            let first_entry = [0usize];
+            // SAFETY: The arrays have equal validated lengths, the single attribute
+            // applies from entry 0, and the caller guarantees every range's lifetime.
+            return self.driver.check("cuMemcpyBatchAsync_v2", unsafe {
+                memcpy_batch(
+                    destinations.as_ptr(),
+                    sources.as_ptr(),
+                    sizes.as_ptr(),
+                    sizes.len(),
+                    &attributes,
+                    first_entry.as_ptr(),
+                    1,
+                    self.handle as Handle,
+                )
+            });
+        }
+        // Fallback for CUDA < 13.0 drivers (e.g. JetPack 6 / CUDA 12.6 on Jetson Orin
+        // and discrete CUDA 12.x GPUs) where cuMemcpyBatchAsync_v2 is absent: issue
+        // individual UVA stream-ordered copies via cuMemcpyAsync, which accepts device
+        // addresses, registered host aliases, and raw cuMemHostAlloc(..., flags=0) pointers.
+        for ((&dst, &src), &size) in destinations.iter().zip(sources.iter()).zip(sizes.iter()) {
+            self.driver.check("cuMemcpyAsync", unsafe {
+                (self.driver.copy_async)(dst, src, size, self.handle as Handle)
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn launch(&self, graph: usize) -> Result<()> {
@@ -718,6 +902,15 @@ impl Stream {
     }
 
     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
+        let mut ctx: Handle = std::ptr::null_mut();
+        self.driver
+            .check("cuCtxGetCurrent", unsafe { (self.driver.get_context)(&mut ctx) })?;
+        if ctx.is_null() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "pinned host allocation requires a current CUDA context",
+            ));
+        }
         let mut handle = std::ptr::null_mut();
         self.driver.check("cuMemHostAlloc", unsafe {
             (self.driver.host_alloc)(&mut handle, nbytes, flags)
@@ -727,6 +920,7 @@ impl Stream {
         }
         Ok(PinnedHost {
             driver: self.driver.clone(),
+            context: ctx as usize,
             handle: handle as usize,
             nbytes,
         })
@@ -748,6 +942,15 @@ impl Stream {
     }
 
     fn create_event(&self, flags: c_uint) -> Result<Event> {
+        let mut ctx: Handle = std::ptr::null_mut();
+        self.driver
+            .check("cuCtxGetCurrent", unsafe { (self.driver.get_context)(&mut ctx) })?;
+        if ctx.is_null() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "CUDA event creation requires a current CUDA context",
+            ));
+        }
         let mut handle = std::ptr::null_mut();
         // SAFETY: The driver owns the ABI and `handle` is a valid output pointer.
         self.driver.check("cuEventCreate", unsafe {
@@ -755,6 +958,7 @@ impl Stream {
         })?;
         Ok(Event {
             driver: self.driver.clone(),
+            context: ctx as usize,
             handle: handle as usize,
         })
     }
@@ -929,14 +1133,228 @@ impl Stream {
 
     pub(crate) fn destroy(mut self) -> Result<()> {
         let handle = std::mem::take(&mut self.handle);
-        self.driver.check("cuStreamDestroy_v2", unsafe {
-            (self.driver.stream_destroy)(handle as Handle)
+        if handle == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuStreamDestroy_v2",
+                    (self.driver.stream_destroy)(handle as Handle),
+                )
+            })
+        }
+    }
+
+    pub(crate) fn alloc_device(&self, bytes: usize) -> Result<DeviceBuffer> {
+        let mut ctx: Handle = std::ptr::null_mut();
+        self.driver
+            .check("cuCtxGetCurrent", unsafe { (self.driver.get_context)(&mut ctx) })?;
+        if ctx.is_null() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "device buffer allocation requires a current CUDA context",
+            ));
+        }
+        let size = bytes.max(64);
+        let mut ptr = 0u64;
+        self.driver
+            .check("cuMemAlloc_v2", unsafe { (self.driver.mem_alloc)(&mut ptr, size) })?;
+        Ok(DeviceBuffer {
+            driver: Arc::clone(&self.driver),
+            context: ctx as usize,
+            ptr,
+            bytes: size,
         })
+    }
+
+    pub(crate) fn load_module(&self, image: &[u8]) -> Result<LoadedModule> {
+        let mut ctx: Handle = std::ptr::null_mut();
+        self.driver
+            .check("cuCtxGetCurrent", unsafe { (self.driver.get_context)(&mut ctx) })?;
+        if ctx.is_null() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "module load requires a current CUDA context",
+            ));
+        }
+        let mut handle: Handle = std::ptr::null_mut();
+        self.driver.check("cuModuleLoadData", unsafe {
+            (self.driver.module_load_data)(&mut handle, image.as_ptr().cast())
+        })?;
+        Ok(LoadedModule {
+            driver: Arc::clone(&self.driver),
+            context: ctx as usize,
+            handle,
+        })
+    }
+
+    pub(crate) unsafe fn launch_1d(
+        &self,
+        func: usize,
+        grid: u32,
+        block: u32,
+        shared_bytes: u32,
+        args: &mut [*mut c_void],
+        label: &str,
+    ) -> Result<()> {
+        self.driver.check(label, unsafe {
+            (self.driver.launch_kernel)(
+                func as Handle,
+                grid,
+                1,
+                1,
+                block,
+                1,
+                1,
+                shared_bytes,
+                self.handle as Handle,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    pub(crate) unsafe fn memset_d8_async(&self, dst: u64, value: u8, nbytes: usize) -> Result<()> {
+        self.driver.check("cuMemsetD8Async", unsafe {
+            (self.driver.memset_d8)(dst, value, nbytes, self.handle as Handle)
+        })
+    }
+
+    pub(crate) unsafe fn copy_dtod_async(&self, dst: u64, src: u64, nbytes: usize) -> Result<()> {
+        self.driver.check("cuMemcpyDtoDAsync_v2", unsafe {
+            (self.driver.copy_dtod)(dst, src, nbytes, self.handle as Handle)
+        })
+    }
+
+    pub(crate) unsafe fn copy_htod_async(
+        &self,
+        dst: u64,
+        src: *const c_void,
+        nbytes: usize,
+    ) -> Result<()> {
+        self.driver.check("cuMemcpyHtoDAsync_v2", unsafe {
+            (self.driver.upload)(dst, src, nbytes, self.handle as Handle)
+        })
+    }
+
+    pub(crate) unsafe fn copy_dtoh_async(
+        &self,
+        dst: *mut c_void,
+        src: u64,
+        nbytes: usize,
+    ) -> Result<()> {
+        self.driver.check("cuMemcpyDtoHAsync_v2", unsafe {
+            (self.driver.download)(dst, src, nbytes, self.handle as Handle)
+        })
+    }
+}
+
+pub(crate) struct DeviceBuffer {
+    driver: Arc<Driver>,
+    context: usize,
+    ptr: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    bytes: usize,
+}
+
+impl DeviceBuffer {
+    pub(crate) fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        if self.ptr == 0 {
+            return;
+        }
+        let result = unsafe {
+            let mut previous: Handle = std::ptr::null_mut();
+            let had_previous = (self.driver.get_context)(&mut previous) == 0;
+            let outcome = self
+                .driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))
+                .and_then(|()| {
+                    self.driver
+                        .check("cuMemFree_v2", (self.driver.mem_free)(self.ptr))
+                });
+            if had_previous && previous != self.context as Handle {
+                let _ = (self.driver.set_context)(previous);
+            }
+            outcome
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "warning: cannot free device buffer at {:#x}: {error}",
+                self.ptr
+            );
+        }
+    }
+}
+
+pub(crate) struct LoadedModule {
+    driver: Arc<Driver>,
+    context: usize,
+    handle: Handle,
+}
+
+unsafe impl Send for LoadedModule {}
+
+impl LoadedModule {
+    pub(crate) fn function(&self, name: &CStr) -> Result<usize> {
+        let mut func: Handle = std::ptr::null_mut();
+        self.driver.check("cuModuleGetFunction", unsafe {
+            (self.driver.module_get_function)(&mut func, self.handle, name.as_ptr())
+        })?;
+        Ok(func as usize)
+    }
+
+    pub(crate) fn set_max_dynamic_shared_bytes(&self, func: usize, bytes: i32) -> Result<()> {
+        self.driver.check("cuFuncSetAttribute", unsafe {
+            (self.driver.func_set_attribute)(
+                func as Handle,
+                FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes,
+            )
+        })
+    }
+}
+
+impl Drop for LoadedModule {
+    fn drop(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        let result = unsafe {
+            let mut previous: Handle = std::ptr::null_mut();
+            let had_previous = (self.driver.get_context)(&mut previous) == 0;
+            let outcome = self
+                .driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))
+                .and_then(|()| {
+                    self.driver
+                        .check("cuModuleUnload", (self.driver.module_unload)(self.handle))
+                });
+            if had_previous && previous != self.context as Handle {
+                let _ = (self.driver.set_context)(previous);
+            }
+            outcome
+        };
+        if let Err(error) = result {
+            eprintln!("warning: cannot unload CUDA module: {error}");
+        }
     }
 }
 
 pub(crate) struct Event {
     driver: Arc<Driver>,
+    context: usize,
     handle: usize,
 }
 
@@ -975,14 +1393,26 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        unsafe {
-            (self.driver.event_destroy)(self.handle as Handle);
+        if self.handle == 0 {
+            return;
+        }
+        let result = unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuEventDestroy_v2",
+                    (self.driver.event_destroy)(self.handle as Handle),
+                )
+            })
+        };
+        if let Err(error) = result {
+            eprintln!("warning: cannot destroy CUDA event: {error}");
         }
     }
 }
 
 pub(crate) struct PinnedHost {
     driver: Arc<Driver>,
+    context: usize,
     handle: usize,
     nbytes: usize,
 }
@@ -1001,8 +1431,22 @@ impl PinnedHost {
 
 impl Drop for PinnedHost {
     fn drop(&mut self) {
-        unsafe {
-            (self.driver.host_free)(self.handle as Handle);
+        if self.handle == 0 {
+            return;
+        }
+        let result = unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuMemFreeHost",
+                    (self.driver.host_free)(self.handle as Handle),
+                )
+            })
+        };
+        if let Err(error) = result {
+            eprintln!(
+                "warning: cannot free pinned host memory at {:#x}: {error}",
+                self.handle
+            );
         }
     }
 }
@@ -1011,8 +1455,16 @@ impl Drop for Stream {
     fn drop(&mut self) {
         if self.handle != 0 {
             // Explicit synchronization reports errors; Drop only releases the stream handle.
-            unsafe {
-                (self.driver.stream_destroy)(self.handle as Handle);
+            let result = unsafe {
+                self.driver.with_context(self.context, || {
+                    self.driver.check(
+                        "cuStreamDestroy_v2",
+                        (self.driver.stream_destroy)(self.handle as Handle),
+                    )
+                })
+            };
+            if let Err(error) = result {
+                eprintln!("warning: cannot destroy CUDA stream: {error}");
             }
         }
     }
@@ -1150,6 +1602,64 @@ mod tests {
         assert!(read[..FILE_BYTES] == content[..]);
         assert!(read[FILE_BYTES..].iter().all(|byte| *byte == 0xA5));
         true
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn host_registration_unregisters_when_dropped_on_another_thread() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and the output pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let context = context as usize;
+        let bytes = crate::os::page_size();
+        let address = crate::os::map_host(bytes).unwrap();
+        let registration = std::thread::spawn(move || {
+            // SAFETY: The context and mapping remain live until both threads join.
+            unsafe { register_host(context, address, bytes) }.unwrap()
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            let driver = Driver::load().unwrap();
+            // SAFETY: A null context clears this thread's current context.
+            driver
+                .check("cuCtxSetCurrent", unsafe {
+                    (driver.set_context)(std::ptr::null_mut())
+                })
+                .unwrap();
+            drop(registration);
+            // SAFETY: The context and mapping remain live; re-registration proves drop succeeded.
+            let registration = unsafe { register_host(context, address, bytes) }
+                .expect("drop left the range registered");
+            drop(registration);
+        })
+        .join()
+        .unwrap();
+        // SAFETY: Registration ended and both worker threads have joined.
+        unsafe {
+            crate::os::unmap_host(address, bytes);
+            loader
+                .check(
+                    "cuCtxDestroy_v2",
+                    (loader.context_destroy)(context as Handle),
+                )
+                .unwrap();
+        }
     }
 
     #[cfg(feature = "runtime-core")]
@@ -1300,5 +1810,85 @@ mod tests {
             direct || std::env::var_os("FLARE_OFFLOAD_TEST_DIR").is_none(),
             "the configured test directory refused direct I/O"
         );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn pinned_host_event_and_stream_release_when_dropped_on_another_thread() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and the output pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let context_usize = context as usize;
+        let (stream, event, pinned, pinned_addr) = std::thread::spawn(move || {
+            let stream = Stream::open(context_usize, 0).unwrap();
+            let event = stream.event().unwrap();
+            let pinned = stream.host_buffer(64 * 1024).unwrap();
+            let addr = pinned.address();
+            (stream, event, pinned, addr)
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(move || {
+            let driver = Driver::load().unwrap();
+            // SAFETY: Clearing the thread context guarantees Drop must bind and restore it.
+            driver
+                .check("cuCtxSetCurrent", unsafe {
+                    (driver.set_context)(std::ptr::null_mut())
+                })
+                .unwrap();
+            drop(pinned);
+            drop(event);
+            drop(stream);
+            let mut after: Handle = std::ptr::null_mut();
+            driver
+                .check("cuCtxGetCurrent", unsafe {
+                    (driver.get_context)(&mut after)
+                })
+                .unwrap();
+            assert!(
+                after.is_null(),
+                "cross-thread CUDA resource drop must restore null thread context"
+            );
+            // Re-bind the allocating context and verify the pinned pointer was actually freed.
+            driver
+                .check("cuCtxSetCurrent", unsafe {
+                    (driver.set_context)(context_usize as Handle)
+                })
+                .unwrap();
+            let mut kind: c_int = 0;
+            let status = unsafe {
+                (driver.pointer_attribute)(
+                    (&mut kind as *mut c_int).cast(),
+                    2, // CU_POINTER_ATTRIBUTE_MEMORY_TYPE
+                    pinned_addr as u64,
+                )
+            };
+            assert_ne!(
+                status, 0,
+                "pinned host allocation must be freed by cross-thread drop"
+            );
+        })
+        .join()
+        .unwrap();
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
     }
 }

@@ -4,10 +4,13 @@
 
 """Configuration file validation and precedence."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from ignition.cli.config import Configuration, Setting, parse_size
 from ignition.errors import UsageError
+from ignition.parameters import ParameterContext, RecipeParameters
 
 
 def load(tmp_path, text):
@@ -24,6 +27,7 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.host") == Setting("127.0.0.1", "default")
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
+    assert configuration.get("server.advertise") == Setting(True, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
     assert configuration.directory("kernel_cache") == tmp_path / ".cache/flare/kernels"
@@ -67,32 +71,29 @@ def test_flags_override_the_file_which_overrides_the_recipe(tmp_path):
 [server]
 host = "0.0.0.0"
 port = 9000
+advertise = false
 thinking_token_budget = 1536
 
 [defaults]
 model = "qwen3.8-flash"
 max_concurrency = 6
-speculative_token_capacity = 32
 
 [memory]
 reserve = "16G"
 
 [models."qwen3.8-flash"]
 max_concurrency = 2
-speculative_token_capacity = 8
 """)
     assert configuration.get("server.host") == Setting("0.0.0.0", "[server]")
     assert configuration.get("server.port") == Setting(9000, "[server]")
     assert configuration.get("server.port", 7000) == Setting(7000, "flag")
     assert configuration.get("server.thinking_token_budget") == Setting(1536, "[server]")
+    assert configuration.get("server.advertise") == Setting(False, "[server]")
     assert configuration.model == "qwen3.8-flash" and configuration.reserve_bytes == 16 << 30
 
     assert configuration.max_concurrency("qwen3.8-flash", 4) == Setting(2, '[models."qwen3.8-flash"]')
     assert configuration.max_concurrency("glm-5.3-flash", 4) == Setting(6, "[defaults]")
     assert configuration.max_concurrency("qwen3.8-flash", 4, 9) == Setting(9, "flag")
-    assert configuration.model_setting("qwen3.8-flash", "speculative_token_capacity", None).value == 8
-    assert configuration.model_setting("glm-5.3-flash", "speculative_token_capacity", None).value == 32
-    assert configuration.model_setting("qwen3.8-flash", "speculative_token_capacity", None, 16).value == 16
 
 
 def test_prefix_cache_settings_validate(tmp_path):
@@ -118,34 +119,36 @@ def test_recipe_supplies_concurrency_when_the_file_is_silent(tmp_path):
     assert configuration.max_concurrency("qwen3.8-flash", 4) == Setting(4, "recipe")
 
 
-def test_image_concurrency_configuration_is_scoped_to_vision_and_flags_win(tmp_path):
-    from types import SimpleNamespace
-    from ignition.cli.preparation import image_capacity_setting
-
-    config = load(tmp_path, '[defaults]\nimage_concurrency = 4\n[models."vision"]\nimage_concurrency = 2\n')
-    def model(alias, images):
-        return SimpleNamespace(checkpoint=SimpleNamespace(alias=alias), recipe=SimpleNamespace(max_images=images))
-    assert image_capacity_setting(config, model("vision", 4)) == 2
-    assert image_capacity_setting(config, model("vision", 4), 1) == 1
-    assert image_capacity_setting(config, model("another-vision", 4)) == 4
-    assert image_capacity_setting(config, model("text", 0)) is None
-    assert image_capacity_setting(config, model("text", 0), 1) == 1
-    with pytest.raises(UsageError, match="at least 1"):
-        load(tmp_path, '[defaults]\nimage_concurrency = 0\n')
-
-
 def test_compiler_worker_flag_overrides_configured_host_budget(tmp_path):
-    from ignition.cli.preparation import compiler_workers
-
+    base = RecipeParameters()
+    ctx = ParameterContext(root=base, defaults=base)
     config = load(tmp_path, "[preparation]\ncompile_workers = 24\n")
-    assert compiler_workers(config) == 24
-    assert compiler_workers(config, 32) == 32
-    assert compiler_workers(load(tmp_path, "")) is None
-    for value in (0, -1):
-        with pytest.raises(UsageError, match="positive integer"):
-            compiler_workers(config, value)
+    assert base.resolve(SimpleNamespace(), config, "m", ctx).compile_workers == 24
+    assert base.resolve(SimpleNamespace(compile_workers=32), config, "m", ctx).compile_workers == 32
+    assert base.resolve(SimpleNamespace(), load(tmp_path, ""), "m", ctx).compile_workers is None
+    with pytest.raises(UsageError, match="positive integer"):
+        base.resolve(SimpleNamespace(compile_workers=0), config, "m", ctx)
+    resolved_neg = base.resolve(SimpleNamespace(compile_workers=-1), config, "m", ctx)
+    with pytest.raises(UsageError, match="positive integer"):
+        resolved_neg.validate(ctx)
     with pytest.raises(UsageError, match="at least 1"):
         load(tmp_path, "[preparation]\ncompile_workers = 0\n")
+
+
+@pytest.mark.parametrize("text", [
+    '[preparation]\nforce_moe_decode_a16 = true\n',
+    '[defaults]\nimage_concurrency = 4\n',
+    '[defaults]\nspeculative_token_capacity = 32\n',
+    '[defaults]\nspeculative_graph_budget = 64\n',
+    '[defaults]\nspeculative_method = "dflash2"\n',
+    '[models."demo"]\nimage_concurrency = 2\n',
+    '[models."demo"]\nspeculative_token_capacity = 32\n',
+    '[models."demo"]\nspeculative_graph_budget = 32\n',
+    '[models."demo"]\nspeculative_method = "mtp"\n',
+])
+def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text):
+    with pytest.raises(UsageError, match="unknown key"):
+        load(tmp_path, text)
 
 
 @pytest.mark.parametrize("text, message", [
@@ -153,6 +156,8 @@ def test_compiler_worker_flag_overrides_configured_host_budget(tmp_path):
     ("[engine]\npages = 4\n", "unknown section"),
     ("[server]\nport = \"8000\"\n", "port in .* must be int"),
     ("[server]\nport = 70000\n", "1 through 65535"),
+    ("[server]\nadvertise = \"off\"\n", "advertise in .* must be bool"),
+    ("[server]\nadvertise = 0\n", "advertise in .* must be bool"),
     ("[server]\nthinking_token_budget = 0\n", "positive 32-bit integer"),
     ("[server]\nthinking_token_budget = -1\n", "positive 32-bit integer"),
     ("[server]\nthinking_token_budget = 4294967296\n", "positive 32-bit integer"),
@@ -161,10 +166,6 @@ def test_compiler_worker_flag_overrides_configured_host_budget(tmp_path):
     ("[server]\nthinking_token_budget = \"1536\"\n", "must be int"),
     ("[defaults]\nmax_concurrency = true\n", "must be int"),
     ("[defaults]\nmax_concurrency = 0\n", "at least 1"),
-    ("[defaults]\nspeculative_token_capacity = 0\n", "at least 1"),
-    ("[defaults]\nspeculative_graph_budget = 0\n", "at least 1"),
-    ("[defaults]\nspeculative_graph_budget = true\n", "must be int"),
-    ('[models."deepseek-v4.1-flash"]\nspeculative_graph_budget = -1\n', "at least 1"),
     ("[memory]\nconversation_cache = 16\n", "unknown key conversation_cache"),
     ("[memory]\nreserve = \"lots\"\n", "memory size"),
     ("[memory]\nreserve = 16\n", "must be str"),
@@ -198,33 +199,16 @@ def test_shard_size_is_not_a_publishing_setting(tmp_path):
 
 @pytest.mark.parametrize("effort", ["off", "default", "audit"])
 def test_autotune_effort_configuration_and_flag_precedence(tmp_path, effort):
-    from ignition.cli.preparation import tuning_effort
-
-    assert tuning_effort(load(tmp_path, "")) == "default"
+    base = RecipeParameters()
+    ctx = ParameterContext(root=base, defaults=base)
+    assert base.resolve(SimpleNamespace(), load(tmp_path, ""), "m", ctx).autotune_effort == "default"
     config = load(tmp_path, f'[preparation]\nautotune_effort = "{effort}"\n')
-    assert tuning_effort(config) == effort
-    assert tuning_effort(config, "off") == "off"
-    assert tuning_effort(config, "audit") == "audit"
+    assert base.resolve(SimpleNamespace(), config, "m", ctx).autotune_effort == effort
+    assert base.resolve(SimpleNamespace(autotune_effort="off"), config, "m", ctx).autotune_effort == "off"
+    assert base.resolve(SimpleNamespace(autotune_effort="audit"), config, "m", ctx).autotune_effort == "audit"
     for legacy in ("exhaustive", "medium", "max"):
         with pytest.raises(UsageError, match="autotune_effort"):
             load(tmp_path, f'[preparation]\nautotune_effort = "{legacy}"\n')
-
-
-@pytest.mark.parametrize("recipe_mode", ["static", "runtime"])
-@pytest.mark.parametrize("configured", [None, "static", "runtime"])
-@pytest.mark.parametrize("flag", [None, "static", "runtime"])
-def test_collective_tuning_resolves_flag_configuration_and_recipe(tmp_path, recipe_mode, configured, flag):
-    from types import SimpleNamespace
-    from ignition.cli.preparation import collective_tuning_mode
-
-    config = load(tmp_path, "" if configured is None else f'[preparation]\ncollective_tuning = "{configured}"\n')
-    model = SimpleNamespace(recipe=SimpleNamespace(collective_tuning=recipe_mode))
-    assert collective_tuning_mode(config, model, flag) == (flag or configured or recipe_mode)
-
-
-def test_collective_tuning_rejects_unknown_policy(tmp_path):
-    with pytest.raises(UsageError, match="collective_tuning must be static or runtime"):
-        load(tmp_path, '[preparation]\ncollective_tuning = "dynamic"')
 
 
 @pytest.mark.parametrize("value", ["on", "off", "0", "90s", "1.5m", "20ms", "2h", "0.001"])
@@ -238,3 +222,135 @@ def test_shutdown_drain_configuration(tmp_path, value):
 def test_invalid_shutdown_drain_configuration(tmp_path, value):
     with pytest.raises(UsageError, match="drain_on_shutdown"):
         load(tmp_path, f'[prefix_cache]\ndrain_on_shutdown = "{value}"\n')
+
+
+@pytest.mark.parametrize("value", [0, 0.05, 1])
+def test_checkpoint_extra_work_fraction_configuration(tmp_path, value):
+    key = "server.scheduler_checkpoint_extra_work_fraction"
+    configuration = load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
+    assert configuration.get(key) == Setting(value, "[server]")
+    assert configuration.get(key, 0) == Setting(0, "flag")
+
+
+@pytest.mark.parametrize("value", ["-0.01", "1.01", "nan", "inf", "true", '\"0.05\"'])
+def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, value):
+    with pytest.raises(UsageError, match="scheduler_checkpoint_extra_work_fraction"):
+        load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", ["", "  ", "0", "0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K"])
+def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots"])
+def test_pool_memory_limits_reject_invalid_values(tmp_path, key, value):
+    with pytest.raises(UsageError, match=f"memory {key}"):
+        load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("literal", ["12", "0.5", "true"])
+def test_pool_memory_limits_require_string_values(tmp_path, key, literal):
+    with pytest.raises(UsageError, match=f"{key} in .* must be str"):
+        load(tmp_path, f"[memory]\n{key} = {literal}\n")
+
+
+def _parse_rust_configuration_schema(rust_source: str) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Extract section fields and serde aliases declared by `flare::configuration::Configuration`."""
+    import re
+
+    structs: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for match in re.finditer(r"pub struct (\w+)\s*\{([^}]*)\}", rust_source, re.DOTALL):
+        name, body = match.group(1), match.group(2)
+        fields: list[tuple[str, str, list[str]]] = []
+        pending_aliases: list[str] = []
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("//"):
+                continue
+            alias_matches = re.findall(r'alias\s*=\s*"([^"]+)"', line)
+            if alias_matches:
+                pending_aliases.extend(alias_matches)
+                continue
+            field_match = re.match(r"pub\s+(\w+)\s*:\s*(.+?)\s*,?$", line)
+            if field_match:
+                fields.append((field_match.group(1), field_match.group(2).strip(), pending_aliases))
+                pending_aliases = []
+        structs[name] = fields
+
+    sections: dict[str, set[str]] = {}
+    aliases: dict[str, set[str]] = {}
+    for section, ty, _ in structs["Configuration"]:
+        struct_name = ty.split(",")[-1].strip().rstrip(">") if "<" in ty else ty
+        sections[section] = {field for field, _, _ in structs[struct_name]}
+        section_aliases = {alias for _, _, field_aliases in structs[struct_name] for alias in field_aliases}
+        if section_aliases:
+            aliases[section] = section_aliases
+    return sections, aliases
+
+
+def test_python_config_schema_matches_rust_configuration(tmp_path):
+    from pathlib import Path
+    from ignition.cli import config as py_config
+
+    rust_path = Path(__file__).resolve().parents[2] / "flare" / "src" / "configuration.rs"
+    assert rust_path.is_file()
+    rust_sections, rust_aliases = _parse_rust_configuration_schema(rust_path.read_text())
+    assert rust_sections, "expected non-empty Rust Configuration schema"
+
+    for section, fields in rust_sections.items():
+        if section == "models":
+            assert fields <= set(py_config._MODEL_KEYS), f"missing [models.*] keys: {fields - set(py_config._MODEL_KEYS)}"
+        else:
+            assert section in py_config._SECTIONS, f"missing Rust section [{section}] in ignition/cli/config.py"
+            missing = fields - set(py_config._SECTIONS[section])
+            assert not missing, f"missing keys in [{section}]: {sorted(missing)}"
+
+    # Exercise `Configuration.load` against a TOML file populating every Rust field.
+    sample_values: dict[tuple[str, str], str] = {
+        ("server", "host"): '"127.0.0.1"',
+        ("server", "port"): "9001",
+        ("server", "api_key"): '"secret"',
+        ("server", "advertise"): "false",
+        ("server", "thinking_token_budget"): "1024",
+        ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("defaults", "max_concurrency"): "4",
+        ("models", "max_concurrency"): "2",
+        ("memory", "reserve"): '"4G"',
+        ("memory", "pool_vram"): '"12G"',
+        ("memory", "pool_ram"): '"-16G"',
+        ("prefix_cache", "memory"): '"2G"',
+        ("prefix_cache", "disk_limit"): '"10G"',
+        ("prefix_cache", "drain_on_shutdown"): '"30s"',
+        ("prefix_cache", "max_age"): '"2h"',
+        ("prefix_cache", "compression"): '"cpu"',
+        ("paths", "core_cache"): '"/tmp/cores"',
+        ("paths", "prefix_cache"): '"/tmp/prefix"',
+        ("paths", "hub_cache"): '"/tmp/hub"',
+    }
+    rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
+    assert set(sample_values) == rust_pairs, (
+        f"update parity test sample_values to match flare/src/configuration.rs: "
+        f"missing={sorted(rust_pairs - set(sample_values))}, extra={sorted(set(sample_values) - rust_pairs)}"
+    )
+
+    lines: list[str] = []
+    for section, fields in rust_sections.items():
+        header = '[models."demo"]' if section == "models" else f"[{section}]"
+        lines.append(header)
+        for field in sorted(fields):
+            lines.append(f"{field} = {sample_values[(section, field)]}")
+        lines.append("")
+    loaded = load(tmp_path, "\n".join(lines))
+    assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
+    assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
+
+    for section, section_aliases in rust_aliases.items():
+        for alias in section_aliases:
+            assert section == "paths" and alias == "package_cache"
+            aliased = load(tmp_path, f'[{section}]\n{alias} = "/tmp/legacy-cores"\n')
+            assert aliased.get("paths.core_cache") == Setting("/tmp/legacy-cores", "[paths]")

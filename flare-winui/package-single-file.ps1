@@ -120,8 +120,8 @@ try {
     $bundleExecutable = Join-Path $env:CARGO_TARGET_DIR "$bundleTarget/release/flare-launcher.exe"
     $bundleDestination = Join-Path $bundleRepository ".local-dev/winui/$Platform/SingleFile"
     New-Item -ItemType Directory -Force -Path $bundleDestination | Out-Null
-    Copy-Item -LiteralPath $bundleExecutable -Destination (Join-Path $bundleDestination 'Flare.exe') -Force
-    Write-Host "Single-file desktop: $(Join-Path $bundleDestination 'Flare.exe')"
+    Copy-Item -LiteralPath $bundleExecutable -Destination (Join-Path $bundleDestination 'flare-app.exe') -Force
+    Write-Host "Single-file desktop: $(Join-Path $bundleDestination 'flare-app.exe')"
 } finally {
     $env:CARGO_TARGET_DIR = $bundleCargoTargetBefore
     $env:RUSTFLAGS = $bundleRustFlagsBefore

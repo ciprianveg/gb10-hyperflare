@@ -27,6 +27,8 @@ pub enum SourceId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    pub packed: bool,
+    pub required_profiles: Vec<Vec<u8>>,
     pub key: Key,
     pub parent: Option<Key>,
     pub bucket: Bucket,
@@ -136,6 +138,8 @@ impl ScopeIndex {
 /// One node of a chain a lookup walked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainStep {
+    pub packed: bool,
+    pub required_profiles: Vec<Vec<u8>>,
     pub key: Key,
     pub tail_pages: u32,
     pub row: bool,
@@ -164,17 +168,20 @@ pub fn walk_chain(
     start_page: u64,
     max_nodes: usize,
 ) -> Option<ChainWalk> {
-    if page_tokens == 0 {
+    if page_tokens == 0 || max_nodes == 0 {
         return None;
     }
     let end_of = |key: Key| key.consumed_tokens / page_tokens;
     let mut nodes = vec![ChainStep {
+        packed: endpoint.packed,
+        required_profiles: endpoint.required_profiles.clone(),
         key: endpoint.key,
         tail_pages: endpoint.tail_pages,
         row: endpoint.row,
     }];
     let endpoint_end = end_of(endpoint.key);
     let mut current = endpoint.clone();
+    let mut steps = 1usize;
     loop {
         let end = end_of(current.key);
         let first = end.checked_sub(u64::from(current.tail_pages))?;
@@ -182,15 +189,35 @@ pub fn walk_chain(
             break;
         }
         let parent_key = current.parent?;
-        let parent = index.get(source, parent_key, endpoint.tier)?;
+        if parent_key.consumed_tokens == 0
+            || parent_key.consumed_tokens >= current.key.consumed_tokens
+            || steps >= max_nodes
+        {
+            return None;
+        }
+        let parent = index.get(source, parent_key, endpoint.tier).or_else(|| {
+            // The manager reads a chain record by record from its own memory or disk.
+            if source != SourceId::Manager {
+                return None;
+            }
+            let tier = if endpoint.tier == Tier::Dram {
+                Tier::Nvme
+            } else {
+                Tier::Dram
+            };
+            index.get(source, parent_key, tier)
+        })?;
         // The parent must end exactly where this node starts.
         if end_of(parent.key) != first || nodes.len() >= max_nodes {
             return None;
         }
+        steps += 1;
         // A checkpoint that ends in the page its parent ended in holds no page of its
         // own, and a record with no page and no row is not part of a claim.
         if parent.tail_pages > 0 {
             nodes.push(ChainStep {
+                packed: parent.packed,
+                required_profiles: parent.required_profiles.clone(),
                 key: parent.key,
                 tail_pages: parent.tail_pages,
                 row: parent.row,
@@ -228,6 +255,8 @@ mod tests {
 
     fn entry(tokens: u64, tag: u8, parent: Option<(u64, u8)>, tail: u32, tier: Tier) -> Entry {
         Entry {
+            packed: false,
+            required_profiles: Default::default(),
             key: key(tokens, tag),
             parent: parent.map(|(tokens, tag)| key(tokens, tag)),
             bucket: [9; 16],
@@ -302,6 +331,26 @@ mod tests {
     }
 
     #[test]
+    fn a_manager_chain_can_cross_memory_and_disk() {
+        for (parent_tier, child_tier) in [(Tier::Dram, Tier::Nvme), (Tier::Nvme, Tier::Dram)] {
+            let parent = entry(128, 1, None, 2, parent_tier);
+            let child = entry(256, 2, Some((128, 1)), 2, child_tier);
+            let mut index = ScopeIndex::default();
+            for source in [SourceId::Manager, SOURCE] {
+                index.upsert(source, parent.clone());
+                index.upsert(source, child.clone());
+            }
+            let walk = walk_chain(&index, SourceId::Manager, &child, 64, 1, 3).unwrap();
+            assert_eq!((walk.skip_pages, walk.pages), (1, 3));
+            assert_eq!(
+                walk.nodes.iter().map(|node| node.key).collect::<Vec<_>>(),
+                [parent.key, child.key],
+            );
+            assert!(walk_chain(&index, SOURCE, &child, 64, 1, 3).is_none());
+        }
+    }
+
+    #[test]
     fn a_checkpoint_that_holds_no_page_is_not_a_record_of_the_walk() {
         let mut index = ScopeIndex::default();
         // Root = pages [0, 2); a checkpoint at 150 tokens ends in the same page and
@@ -349,5 +398,32 @@ mod tests {
         let endpoint = entry(384, 3, Some((128, 1)), 3, Tier::Dram);
         index.upsert(SOURCE, endpoint.clone());
         assert!(walk_chain(&index, SOURCE, &endpoint, 64, 0, 100).is_none());
+    }
+
+    #[test]
+    fn walk_chain_rejects_self_parent_cycles_and_zero_page_chains_beyond_max_nodes() {
+        // Self-parenting zero-tail entry must terminate and return None.
+        let mut index = ScopeIndex::default();
+        let self_parent = entry(128, 1, Some((128, 1)), 0, Tier::Dram);
+        index.upsert(SOURCE, self_parent.clone());
+        assert!(walk_chain(&index, SOURCE, &self_parent, 64, 0, 100).is_none());
+
+        // Two-node cycle with tail_pages == 0 must terminate and return None.
+        let mut index = ScopeIndex::default();
+        let a = entry(128, 1, Some((128, 2)), 0, Tier::Dram);
+        let b = entry(128, 2, Some((128, 1)), 0, Tier::Dram);
+        index.upsert(SOURCE, a.clone());
+        index.upsert(SOURCE, b);
+        assert!(walk_chain(&index, SOURCE, &a, 64, 0, 100).is_none());
+
+        // Strictly decreasing zero-tail chain longer than max_nodes must be bounded.
+        let mut index = ScopeIndex::default();
+        index.upsert(SOURCE, entry(128, 0, None, 2, Tier::Dram));
+        index.upsert(SOURCE, entry(129, 1, Some((128, 0)), 0, Tier::Dram));
+        index.upsert(SOURCE, entry(130, 2, Some((129, 1)), 0, Tier::Dram));
+        let tip = entry(131, 3, Some((130, 2)), 0, Tier::Dram);
+        index.upsert(SOURCE, tip.clone());
+        assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 3).is_none());
+        assert!(walk_chain(&index, SOURCE, &tip, 64, 0, 4).is_some());
     }
 }

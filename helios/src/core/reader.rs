@@ -9,14 +9,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use prost::Message;
 
 use super::{
+    PayloadId,
     container::{self, Container, Slice},
     invalid,
-    protection::VerifiedCore,
+    protection::{BodyStore, VerifiedCore},
     schema::{self, Catalog, wire},
 };
 use crate::Result;
@@ -25,6 +27,31 @@ use ring::digest;
 pub const MANIFEST: &str = "flare.manifest";
 pub const LOCATIONS: &str = "flare.locations";
 pub const DERIVATIONS: &str = "flare.derivations";
+/// Prefix for external zstd-compressed signed metadata body tensors in the primary container.
+pub const EXTERNAL_BODY_PREFIX: &str = "flare.body.";
+
+/// Deterministic primary tensor name for one SHA-256-referenced external metadata body.
+pub fn external_body_tensor(sha256: &[u8; 32]) -> String {
+    format!("{EXTERNAL_BODY_PREFIX}{}", PayloadId::from_bytes(*sha256))
+}
+
+impl BodyStore for Container {
+    fn read_body(&self, sha256: &[u8; 32], stored_nbytes: u64) -> Result<Vec<u8>> {
+        if stored_nbytes == 0 || stored_nbytes > schema::MAX_BODY as u64 {
+            return Err(invalid("external metadata body length exceeds its limit"));
+        }
+        let name = external_body_tensor(sha256);
+        let slice = self.tensor(&name)?;
+        if slice.len() != stored_nbytes {
+            return Err(invalid(
+                "external metadata body tensor length differs from its declaration",
+            ));
+        }
+        let mut bytes = vec![0u8; stored_nbytes as usize];
+        slice.read_at(0, &mut bytes)?;
+        Ok(bytes)
+    }
+}
 
 /// Primary metadata is untrusted until its envelope has been authenticated.
 pub struct Metadata {
@@ -32,7 +59,7 @@ pub struct Metadata {
     pub envelope: Vec<u8>,
     pub locations: wire::LocationSet,
     pub derivations: Option<wire::DerivationSet>,
-    primary: Container,
+    primary: Arc<Container>,
 }
 
 /// The declared `__metadata__.format` of a safetensors header, read leniently within the largest
@@ -79,7 +106,7 @@ impl Metadata {
         } else {
             path.to_owned()
         };
-        let primary = Container::open(&path)?;
+        let primary = Arc::new(Container::open(&path)?);
         if primary.format() != container::PAYLOAD_FORMAT {
             return Err(invalid("expected a payload-format model core"));
         }
@@ -109,6 +136,11 @@ impl Metadata {
 
     pub fn primary(&self) -> &Container {
         &self.primary
+    }
+
+    /// Pinned reader for external signed metadata body tensors stored in this primary container.
+    pub fn body_store(&self) -> Arc<dyn BodyStore> {
+        Arc::clone(&self.primary) as Arc<dyn BodyStore>
     }
 
     /// Open only the requested payloads, checking lengths against authenticated descriptors.
@@ -142,7 +174,18 @@ impl Metadata {
                 self.primary.tensor(&location.tensor)?
             } else {
                 if !containers.contains_key(&location.file) {
-                    let (_, file) = container::open_relative(root, &location.file)?;
+                    let (_, file) = container::open_relative(root, &location.file).map_err(
+                        |error| {
+                            if location.external_repository_id != 0 {
+                                invalid(format!(
+                                    "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                                    location.file, location.external_repository_id
+                                ))
+                            } else {
+                                error
+                            }
+                        },
+                    )?;
                     containers.insert(location.file.clone(), Container::open_pinned(file)?);
                 }
                 let companion = &containers[&location.file];
@@ -181,43 +224,49 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
     for asset in &core.core().assets {
         add(asset.payload.as_ref())?;
     }
-    for rank in core.ranks() {
-        for initializer in &rank.initializers {
-            add(initializer.source.as_ref())?;
-        }
-        for module in &rank.modules {
-            for global in &module.globals {
-                add(global.contents.as_ref())?;
-            }
-        }
-    }
     if let Some(engram) = core
         .deployment()
         .and_then(|deployment| deployment.engram.as_ref())
     {
         for table in &engram.tables {
+            let has_scales = super::schema::engram_encoding_has_scales(table.encoding)?;
             if table.shards.is_empty() {
                 add(table.weights.as_ref())?;
-                add(table.scales.as_ref())?;
+                if has_scales {
+                    add(table.scales.as_ref())?;
+                }
             } else {
                 for shard in &table.shards {
                     if core.rank(shard.rank).is_some() {
                         add(shard.weights.as_ref())?;
-                        add(shard.scales.as_ref())?;
+                        if has_scales {
+                            add(shard.scales.as_ref())?;
+                        }
                     }
                 }
             }
         }
     }
     for rank in core.ranks() {
-        for resource in &rank.resources {
-            let slice = resource
-                .stored
-                .as_ref()
-                .ok_or_else(|| invalid("executable resource has no stored slice"))?;
+        rank.try_visit_payload_uses(|use_| -> Result<()> {
+            let slice = use_.slice().ok_or_else(|| {
+                invalid(match use_ {
+                    schema::RankPayloadUse::ExecutableResource(..) => {
+                        "executable resource has no stored slice"
+                    }
+                    schema::RankPayloadUse::Initializer(..)
+                    | schema::RankPayloadUse::StridedInitializer(..)
+                    | schema::RankPayloadUse::ModuleGlobal(..)
+                    | schema::RankPayloadUse::ExternalExtentDirectory(..)
+                    | schema::RankPayloadUse::ExternalExtentSegment(..) => {
+                        "payload consumer has no source slice"
+                    }
+                })
+            })?;
             core.catalog().check_slice(slice)?;
             ids.insert(slice.payload_id.clone());
-        }
+            Ok(())
+        })?;
     }
     Ok(ids)
 }
@@ -459,6 +508,7 @@ mod tests {
                     version: schema::FORMAT_VERSION,
                     locations,
                     available_deployments: vec![],
+                    external_repositories: vec![],
                 }
                 .encode_to_vec(),
             ),
@@ -575,6 +625,7 @@ mod tests {
                 payload_id: id.as_bytes().to_vec(),
                 file: String::new(),
                 tensor: "weights.layer-000".into(),
+                external_repository_id: 0,
             }],
             Some(bytes.clone()),
         );
@@ -629,11 +680,13 @@ mod tests {
                     payload_id: id.as_bytes().to_vec(),
                     file: "layer.safetensors".into(),
                     tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: missing.as_bytes().to_vec(),
                     file: "missing.safetensors".into(),
                     tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             None,
@@ -692,6 +745,7 @@ mod tests {
                 payload_id: id.as_bytes().to_vec(),
                 file: "weights/tp4/rank-0/layer.safetensors".into(),
                 tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 0,
             }],
             None,
         );

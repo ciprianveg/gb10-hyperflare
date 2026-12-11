@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use helios_core::core::{cache, protection, reader, schema::wire as pwire};
+use helios_core::core::{
+    cache, protection, reader,
+    schema::{RankPayloadUse, wire as pwire},
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::{Deserialize, Serialize};
 
@@ -20,9 +23,20 @@ use super::{
 pub(crate) struct Source {
     #[serde(with = "envelope_base64")]
     envelope: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    external_bodies: Vec<ExternalBodyEntry>,
     publishers: Vec<helios_core::runtime_core::Publisher>,
     #[serde(default)]
+    preparation_manifest: Option<serde_json::Value>,
+    #[serde(default)]
     rebuild_manifest: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ExternalBodyEntry {
+    sha256: String,
+    #[serde(with = "envelope_base64")]
+    bytes: Vec<u8>,
 }
 
 mod envelope_base64 {
@@ -100,8 +114,8 @@ pub(crate) fn open_source(
     })?;
     let metadata = reader::Metadata::open(&root.primary(&entry)?)?;
     let publishers = super::conversion::payload_publishers(&profiles)?;
-    let catalog = protection::verify(
-        &metadata.envelope,
+    let catalog = protection::verify_metadata(
+        &metadata,
         &publishers,
         protection::Selection::Catalog,
     )?;
@@ -110,8 +124,8 @@ pub(crate) fn open_source(
     }
     let mut payloads = BTreeSet::new();
     for deployment in 0..catalog.deployment_count() {
-        let verified = protection::verify(
-            &metadata.envelope,
+        let verified = protection::verify_metadata(
+            &metadata,
             &publishers,
             protection::Selection::Deployment {
                 deployment,
@@ -119,20 +133,25 @@ pub(crate) fn open_source(
             },
         )?;
         for rank in verified.ranks() {
-            for initializer in &rank.initializers {
-                let Some(source) = initializer
-                    .source
-                    .as_ref()
-                    .filter(|source| is_weight(source.role))
-                else {
-                    continue;
+            rank.try_visit_payload_uses(|use_| -> Result<()> {
+                let source = match use_ {
+                    RankPayloadUse::Initializer(_, source)
+                    | RankPayloadUse::StridedInitializer(_, source)
+                    | RankPayloadUse::ExternalExtentDirectory(_, source) => source,
+                    RankPayloadUse::ExternalExtentSegment(_, source) => Some(source),
+                    RankPayloadUse::ModuleGlobal(..) | RankPayloadUse::ExecutableResource(..) => {
+                        return Ok(());
+                    }
+                };
+                let Some(source) = source.filter(|source| is_weight(source.role)) else {
+                    return Ok(());
                 };
                 let slice = source
                     .slice
                     .as_ref()
-                    .ok_or_else(|| invalid("weight initializer has no payload slice"))?;
+                    .ok_or_else(|| invalid("weight payload use has no slice"))?;
                 if payloads.contains(&slice.payload_id) {
-                    continue;
+                    return Ok(());
                 }
                 let id = helios_core::core::PayloadId::from_bytes(
                     slice.payload_id.as_slice().try_into()?,
@@ -146,7 +165,8 @@ pub(crate) fn open_source(
                     )));
                 }
                 payloads.insert(slice.payload_id.clone());
-            }
+                Ok(())
+            })?;
         }
         if let Some(engram) = verified.deployment().and_then(|body| body.engram.as_ref()) {
             for source in engram_uses(engram) {
@@ -174,10 +194,22 @@ pub(crate) fn open_source(
             "--reuse-weights requires a cached model version containing weights",
         ));
     }
+    let envelope_wire = protection::envelope(&metadata.envelope)?;
+    let body_store = metadata.body_store();
+    let mut external_bodies = Vec::new();
+    for (sha256, stored_nbytes) in protection::external_body_refs(&envelope_wire)? {
+        let bytes = body_store.read_body(&sha256, stored_nbytes)?;
+        external_bodies.push(ExternalBodyEntry {
+            sha256: helios_core::core::PayloadId::from_bytes(sha256).to_hex(),
+            bytes,
+        });
+    }
     Ok(NativeWeightSource {
         source: Source {
             envelope: metadata.envelope,
+            external_bodies,
             publishers,
+            preparation_manifest: None,
             rebuild_manifest: None,
         },
         _entry: entry,
@@ -226,13 +258,29 @@ pub(crate) fn numeric_ranges(
     Ok(super::reachability::merge_ranges(ranges))
 }
 
-fn same_draft_body_quantization(
-    previous: &super::wire::RebuildManifest,
-    expected: &super::wire::RebuildManifest,
-) -> bool {
-    // An export without a draft only reuses target views, checked separately.
-    expected.speculation.is_none()
-        || previous.effective_draft_body_quantization() == expected.effective_draft_body_quantization()
+#[allow(deprecated)]
+fn expected_preparation(source: &Source) -> Result<super::wire::PreparationManifest> {
+    match (&source.preparation_manifest, &source.rebuild_manifest) {
+        (Some(_), Some(_)) => Err(invalid(
+            "--reuse-weights cannot specify both preparation_manifest and deprecated rebuild_manifest",
+        )),
+        (Some(value), None) => {
+            let manifest: super::wire::PreparationManifest =
+                super::binding::message("PreparationManifest", value)?;
+            helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
+            Ok(manifest)
+        }
+        (None, Some(value)) => {
+            let legacy: super::wire::RebuildManifest =
+                super::binding::message("RebuildManifest", value)?;
+            Ok(helios_core::runtime_core::from_legacy_rebuild_manifest(
+                &legacy,
+            ))
+        }
+        (None, None) => Err(invalid(
+            "--reuse-weights requires preparation input metadata",
+        )),
+    }
 }
 
 impl Source {
@@ -285,22 +333,35 @@ impl Source {
         )
     }
 
+    fn body_store(&self) -> Result<Option<std::sync::Arc<dyn protection::BodyStore>>> {
+        if self.external_bodies.is_empty() {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(self.external_bodies.len());
+        for entry in &self.external_bodies {
+            let id = helios_core::core::PayloadId::parse(&entry.sha256)?;
+            entries.push((*id.as_bytes(), entry.bytes.clone()));
+        }
+        Ok(Some(std::sync::Arc::new(
+            protection::MemoryBodyStore::from_entries(entries),
+        )))
+    }
+
+    #[allow(deprecated)]
     fn deployment(
         &self,
         request: &CaptureRequest,
         output: &RankOutput,
     ) -> Result<protection::VerifiedCore> {
-        let expected: super::wire::RebuildManifest = super::binding::message(
-            "RebuildManifest",
-            self.rebuild_manifest
-                .as_ref()
-                .ok_or_else(|| invalid("--reuse-weights requires preparation input metadata"))?,
-        )?;
-        let shared = protection::verify(
+        let expected = expected_preparation(self)?;
+        let bodies = self.body_store()?;
+        let shared = protection::verify_with_bodies(
             &self.envelope,
+            bodies.clone(),
             &self.publishers,
             protection::Selection::Catalog,
         )?;
+        let mut incompatible = false;
         for deployment in 0..shared.deployment_count() {
             let body = shared.deployment_body(deployment)?;
             if body.tensor_parallel as usize != request.world_size
@@ -308,32 +369,33 @@ impl Source {
             {
                 continue;
             }
-            let previous = body
-                .rebuild
-                .as_ref()
-                .ok_or_else(|| invalid("cached deployment has no preparation input metadata"))?;
-            if previous.recipe != expected.recipe
-                || previous.checkpoint_repository != expected.checkpoint_repository
-                || previous.checkpoint_revision != expected.checkpoint_revision
-                || previous.local_checkpoint != expected.local_checkpoint
-                || previous.tensor_parallel != expected.tensor_parallel
-                || previous.online_mxfp8 != expected.online_mxfp8
-                || (if previous.online_mxfp8_scope.is_empty() { "all" } else { &previous.online_mxfp8_scope })
-                    != (if expected.online_mxfp8_scope.is_empty() { "all" } else { &expected.online_mxfp8_scope })
-                || !same_draft_body_quantization(previous, &expected)
+            let Some(previous) = helios_core::runtime_core::resolve_preparation(
+                body.preparation.as_ref(),
+                body.rebuild.as_ref(),
+            )?
+            else {
+                incompatible = true;
+                continue;
+            };
+            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected)
             {
-                return Err(invalid(
-                    "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and draft conversion settings",
-                ));
+                incompatible = true;
+                continue;
             }
-            return Ok(protection::verify(
+            return Ok(protection::verify_with_bodies(
                 &self.envelope,
+                bodies,
                 &self.publishers,
                 protection::Selection::Deployment {
                     deployment,
                     rank: Some(request.rank as u32),
                 },
             )?);
+        }
+        if incompatible {
+            return Err(invalid(
+                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
+            ));
         }
         Err(invalid(
             "--reuse-weights has no cached deployment with the requested architecture and tensor-parallel size",
@@ -440,6 +502,7 @@ fn rebind_engram(previous: &pwire::Engram, current: &super::wire::Engram) -> Res
         old.hash_buffer = new.hash_buffer.clone();
         old.ready_event = new.ready_event.clone();
         old.request_buffer = new.request_buffer.clone();
+        old.prefetch_buffer = new.prefetch_buffer.clone();
     }
     Ok(result)
 }
@@ -523,6 +586,51 @@ fn map_groups(
             (group, allocations)
         })
         .collect();
+    let current_names: BTreeSet<&str> = current.views.iter().map(|view| view.name.as_str()).collect();
+    // Views present in the cached core but absent from the current export (for
+    // example speculative draft weights under `--no-mtp`) may be omitted without
+    // relaxing coverage validation for retained views. Protect any bytes also
+    // covered by a retained view (for example tied `embed_tokens`/`lm_head`).
+    let mut retained_by_allocation = BTreeMap::<&str, Vec<(u64, u64)>>::new();
+    let mut raw_omitted_by_allocation = BTreeMap::<&str, Vec<(u64, u64)>>::new();
+    for old in &prior.views {
+        if old.nbytes == 0 {
+            continue;
+        }
+        let Some(old_allocation) = previous.allocations.get(old.allocation as usize) else {
+            return Err(invalid("cached weight allocation is absent"));
+        };
+        let end = old
+            .offset
+            .checked_add(old.nbytes)
+            .ok_or_else(|| invalid("cached weight view extent overflow"))?;
+        let target = if current_names.contains(old.name.as_str()) {
+            &mut retained_by_allocation
+        } else {
+            &mut raw_omitted_by_allocation
+        };
+        target
+            .entry(old_allocation.name.as_str())
+            .or_default()
+            .push((old.offset, end));
+    }
+    for ranges in retained_by_allocation.values_mut() {
+        *ranges = super::reachability::merge_ranges(std::mem::take(ranges));
+    }
+    let mut omitted_by_allocation = BTreeMap::<&str, Vec<(u64, u64)>>::new();
+    for (allocation, ranges) in raw_omitted_by_allocation {
+        let retained = retained_by_allocation
+            .get(allocation)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut exclusively_omitted = Vec::new();
+        for (start, end) in super::reachability::merge_ranges(ranges) {
+            exclusively_omitted.extend(super::reachability::subtract_ranges(start, end, retained));
+        }
+        if !exclusively_omitted.is_empty() {
+            omitted_by_allocation.insert(allocation, exclusively_omitted);
+        }
+    }
     let mut result = BTreeMap::<String, WeightPayloadGroup>::new();
     for initializer in &previous.initializers {
         let Some(source) = initializer
@@ -536,52 +644,79 @@ fn map_groups(
             .slice
             .as_ref()
             .ok_or_else(|| invalid("cached weight initializer has no slice"))?;
+        let old_start = initializer.destination_offset;
+        let old_end = old_start
+            .checked_add(slice.nbytes)
+            .ok_or_else(|| invalid("cached weight initializer extent overflow"))?;
+        let excluded = omitted_by_allocation
+            .get(initializer.allocation.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let retained_pieces = super::reachability::subtract_ranges(old_start, old_end, excluded);
+        if retained_pieces.is_empty() {
+            continue;
+        }
         let Some((allocation, old_origin, origin)) = placements.get(&initializer.allocation) else {
             return Err(invalid(
                 "cached weight allocation has no matching declared views",
             ));
         };
-        let offset = i128::from(initializer.destination_offset) + i128::from(*origin)
-            - i128::from(*old_origin);
-        let offset = u64::try_from(offset)
-            .map_err(|_| invalid("reused weight offset is outside its allocation"))?;
-        let end = offset
-            .checked_add(slice.nbytes)
-            .ok_or_else(|| invalid("reused weight extent overflow"))?;
         let storage = if source.role == pwire::PayloadRole::TunedWeights as i32 {
             weight_payload::StorageClass::Tuned
         } else {
             weight_payload::StorageClass::Stable
         };
-        let group = coverage.iter().find(|(group, allocations)| group.storage == storage &&
-            allocations.get(allocation.as_str()).is_some_and(|ranges|
-                ranges.iter().any(|&(start, stop)| start <= offset && end <= stop)))
-            .map(|(group, _)| *group)
-            .ok_or_else(|| invalid(format!(
-                "rank {} cached {} weight initializer {}[{offset}..{end}] is not covered by one declared weight group; export with weights",
-                previous.rank, storage.as_str(), allocation,
-            )))?;
-        let resolved = result
-            .entry(group.name.clone())
-            .or_insert_with(|| WeightPayloadGroup {
-                name: group.name.clone(),
-                storage: group.storage.as_str().to_string(),
-                nbytes: 0,
-                spans: Vec::new(),
-                payload_id: slice.payload_id.clone(),
+        for (piece_old_start, piece_old_end) in retained_pieces {
+            let offset = i128::from(piece_old_start) + i128::from(*origin) - i128::from(*old_origin);
+            let offset = u64::try_from(offset)
+                .map_err(|_| invalid("reused weight offset is outside its allocation"))?;
+            let nbytes = piece_old_end - piece_old_start;
+            let end = offset
+                .checked_add(nbytes)
+                .ok_or_else(|| invalid("reused weight extent overflow"))?;
+            let group = coverage
+                .iter()
+                .find(|(group, allocations)| {
+                    group.storage == storage
+                        && allocations.get(allocation.as_str()).is_some_and(|ranges| {
+                            ranges.iter().any(|&(start, stop)| start <= offset && end <= stop)
+                        })
+                })
+                .map(|(group, _)| *group)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "rank {} cached {} weight initializer {}[{offset}..{end}] is not covered by one declared weight group; export with weights",
+                        previous.rank,
+                        storage.as_str(),
+                        allocation,
+                    ))
+                })?;
+            let source_offset = slice
+                .offset
+                .checked_add(piece_old_start - old_start)
+                .ok_or_else(|| invalid("reused weight source offset overflow"))?;
+            let resolved = result
+                .entry(group.name.clone())
+                .or_insert_with(|| WeightPayloadGroup {
+                    name: group.name.clone(),
+                    storage: group.storage.as_str().to_string(),
+                    nbytes: 0,
+                    spans: Vec::new(),
+                    payload_id: slice.payload_id.clone(),
+                });
+            if resolved.payload_id != slice.payload_id {
+                return Err(invalid(
+                    "cached weight group uses multiple payload objects; export with weights",
+                ));
+            }
+            resolved.nbytes = payloads.length(&slice.payload_id)?;
+            resolved.spans.push(WeightPayloadSourceSpan {
+                allocation: allocation.clone(),
+                destination_offset: offset,
+                source_offset,
+                nbytes,
             });
-        if resolved.payload_id != slice.payload_id {
-            return Err(invalid(
-                "cached weight group uses multiple payload objects; export with weights",
-            ));
         }
-        resolved.nbytes = payloads.length(&slice.payload_id)?;
-        resolved.spans.push(WeightPayloadSourceSpan {
-            allocation: allocation.clone(),
-            destination_offset: offset,
-            source_offset: slice.offset,
-            nbytes: slice.nbytes,
-        });
     }
     Ok(result.into_values().collect())
 }
@@ -594,10 +729,22 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Source, same_draft_body_quantization};
-    use helios_core::runtime_core::wire::{RebuildManifest, RebuildSpeculation};
+    use super::Source;
+    use helios_core::runtime_core::{
+        compatible_for_weight_reuse, from_legacy_rebuild_manifest,
+        wire::{RebuildManifest, RebuildSpeculation},
+    };
+
+    #[allow(deprecated)]
+    fn legacy_compatible(previous: &RebuildManifest, expected: &RebuildManifest) -> bool {
+        compatible_for_weight_reuse(
+            &from_legacy_rebuild_manifest(previous),
+            &from_legacy_rebuild_manifest(expected),
+        )
+    }
 
     #[test]
+    #[allow(deprecated)]
     fn draft_body_quantization_must_match_for_weight_reuse() {
         let manifest = |value: Option<&str>| RebuildManifest {
             speculation: Some(RebuildSpeculation {
@@ -606,13 +753,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(same_draft_body_quantization(&manifest(None), &manifest(None)));
-        assert!(same_draft_body_quantization(
+        assert!(legacy_compatible(&manifest(None), &manifest(None)));
+        assert!(legacy_compatible(
             &manifest(Some("mxfp8")),
             &manifest(Some("mxfp8"))
         ));
         for (previous, expected) in [(None, Some("mxfp8")), (Some("mxfp8"), None)] {
-            assert!(!same_draft_body_quantization(
+            assert!(!legacy_compatible(
                 &manifest(previous),
                 &manifest(expected)
             ));
@@ -620,6 +767,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn weight_reuse_resolves_inherited_dflash_body_precision() {
         for (online, scope, equivalent) in [
             (true, "all", true),
@@ -643,21 +791,15 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .draft_body_quantization = Some("mxfp8".into());
-            assert_eq!(
-                same_draft_body_quantization(&implicit, &explicit),
-                equivalent
-            );
-            assert_eq!(
-                same_draft_body_quantization(&explicit, &implicit),
-                equivalent
-            );
+            assert_eq!(legacy_compatible(&implicit, &explicit), equivalent);
+            assert_eq!(legacy_compatible(&explicit, &implicit), equivalent);
             // Disabling drafts reuses only target views, whose compatibility is
             // validated independently of the unconsumed draft-body setting.
             let mut target_only = implicit.clone();
             target_only.speculation = None;
-            assert!(same_draft_body_quantization(&implicit, &target_only));
-            assert!(same_draft_body_quantization(&explicit, &target_only));
-            assert!(!same_draft_body_quantization(&target_only, &explicit));
+            assert!(legacy_compatible(&implicit, &target_only));
+            assert!(legacy_compatible(&explicit, &target_only));
+            assert!(!legacy_compatible(&target_only, &explicit));
         }
     }
 
@@ -667,8 +809,10 @@ mod tests {
         for length in [0, 1, 2, 3, 255, 256] {
             let source = Source {
                 envelope: bytes[..length].to_vec(),
+                external_bodies: Vec::new(),
                 publishers: Vec::new(),
-                rebuild_manifest: Some(serde_json::json!({"recipe":"fixture"})),
+                preparation_manifest: Some(serde_json::json!({"version":1,"recipe":"fixture"})),
+                rebuild_manifest: None,
             };
             let json = serde_json::to_string(&source).unwrap();
             let metadata: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -678,7 +822,7 @@ mod tests {
             let from_value: Source = serde_json::from_value(metadata).unwrap();
             for restored in [from_json, from_value] {
                 assert_eq!(restored.envelope, source.envelope);
-                assert_eq!(restored.rebuild_manifest, source.rebuild_manifest);
+                assert_eq!(restored.preparation_manifest, source.preparation_manifest);
             }
         }
     }
@@ -687,7 +831,9 @@ mod tests {
     fn source_metadata_uses_standard_padded_base64() {
         let source = Source {
             envelope: vec![0xfb, 0xff],
+            external_bodies: Vec::new(),
             publishers: Vec::new(),
+            preparation_manifest: None,
             rebuild_manifest: None,
         };
         let metadata = serde_json::to_value(&source).unwrap();
@@ -712,5 +858,386 @@ mod tests {
                 "{metadata}"
             );
         }
+    }
+
+    #[test]
+    fn map_groups_skips_omitted_draft_weights_and_clips_coalesced_initializers() {
+        use super::super::{RankOutput, WeightPayloadSources, WeightPayloadView, weight_payload, wire};
+        use helios_core::core::schema::{Catalog, wire as pwire};
+
+        let base_id = vec![0x11u8; 32];
+        let draft_id = vec![0x22u8; 32];
+        let mut payloads = Catalog::new();
+        payloads
+            .insert_all(&[
+                pwire::PayloadDescriptor {
+                    id: base_id.clone(),
+                    nbytes: 512,
+                },
+                pwire::PayloadDescriptor {
+                    id: draft_id.clone(),
+                    nbytes: 256,
+                },
+            ])
+            .unwrap();
+
+        // Previous core had a shared arena holding base weights at [0..256) coalesced
+        // with draft weights at [256..512), plus a separate draft-only allocation.
+        let prior_catalog = pwire::PreparedWeightCatalog {
+            version: 1,
+            views: vec![
+                pwire::PreparedWeightView {
+                    name: "layers.0.w".into(),
+                    group: "layer-000".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "draft.0.w".into(),
+                    group: "draft".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 256,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "draft.1.w".into(),
+                    group: "draft".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 1,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+            ],
+            unavailable: vec![],
+        };
+        let previous = pwire::RankBody {
+            rank: 0,
+            allocations: vec![
+                pwire::Allocation {
+                    name: "weights-0".into(),
+                    nbytes: 512,
+                    ..Default::default()
+                },
+                pwire::Allocation {
+                    name: "draft-only".into(),
+                    nbytes: 256,
+                    ..Default::default()
+                },
+            ],
+            initializers: vec![
+                // Coalesced across base [0..256) and dropped draft [256..512).
+                pwire::Initializer {
+                    allocation: "weights-0".into(),
+                    destination_offset: 0,
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: base_id.clone(),
+                            offset: 0,
+                            nbytes: 512,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                },
+                // Separate draft-only allocation absent from `--no-mtp` export.
+                pwire::Initializer {
+                    allocation: "draft-only".into(),
+                    destination_offset: 0,
+                    source: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: draft_id,
+                            offset: 0,
+                            nbytes: 256,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            prepared_weights: Some(prior_catalog),
+            ..Default::default()
+        };
+
+        // Target `--no-mtp` export declares only `layers.0.w` shifted by +64 bytes.
+        let mut output = RankOutput {
+            index: wire::ModelIndex::default(),
+            payload: vec![],
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: None,
+            weight_payload: None,
+            hardware: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+            payload_leases: Default::default(),
+        };
+        output.index.ranks.push(wire::BundleIndex {
+            allocations: vec![wire::Allocation {
+                name: "new-weights".into(),
+                nbytes: 512,
+                ..Default::default()
+            }],
+            rebuild_weights: Some(wire::RebuildWeights {
+                version: 1,
+                tensors: vec![wire::RebuildTensor {
+                    name: "layers.0.w".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    storage: Some(wire::Reference {
+                        allocation: "new-weights".into(),
+                        offset: 64,
+                    }),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        });
+        let catalog = weight_payload::WeightPayloadCatalog {
+            groups: vec![weight_payload::WeightGroupPayload {
+                name: "layer-000".into(),
+                storage: weight_payload::StorageClass::Stable,
+                nbytes: 256,
+                spans: vec![weight_payload::PayloadSpan {
+                    payload_offset: 0,
+                    allocation: "new-weights".into(),
+                    destination_offset: 64,
+                    nbytes: 256,
+                }],
+            }],
+            state: weight_payload::WeightGroupPayload {
+                name: "initial-state".into(),
+                storage: weight_payload::StorageClass::State,
+                nbytes: 0,
+                spans: vec![],
+            },
+            aliases: vec![],
+        };
+        let views = WeightPayloadSources {
+            views: vec![WeightPayloadView {
+                name: "layers.0.w".into(),
+                group: "layer-000".into(),
+                storage: "stable".into(),
+                sources: vec![],
+                packing: String::new(),
+                packing_parameters: None,
+                statistics_domain: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let groups = super::map_groups(&previous, &payloads, &output, &catalog, &views).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "layer-000");
+        assert_eq!(groups[0].payload_id, base_id);
+        assert_eq!(groups[0].spans.len(), 1);
+        assert_eq!(groups[0].spans[0].allocation, "new-weights");
+        assert_eq!(groups[0].spans[0].destination_offset, 64);
+        assert_eq!(groups[0].spans[0].source_offset, 0);
+        assert_eq!(groups[0].spans[0].nbytes, 256);
+    }
+
+    #[test]
+    fn map_groups_preserves_retained_initializer_when_omitted_view_aliases_it() {
+        use super::super::{
+            RankOutput, WeightPayloadSources, WeightPayloadView, weight_payload, wire,
+        };
+        use helios_core::core::schema::{Catalog, wire as pwire};
+
+        let embed_id = vec![0x33u8; 32];
+        let mut payloads = Catalog::new();
+        payloads
+            .insert_all(&[pwire::PayloadDescriptor {
+                id: embed_id.clone(),
+                nbytes: 512,
+            }])
+            .unwrap();
+        // Prior core has `embed_tokens` at [0, 256), a tied omitted draft view
+        // `mtp.embed_tokens` aliasing [0, 256), and a separate omitted draft
+        // projection `mtp.fc` at [256, 512) in the same coalesced initializer.
+        let prior_catalog = pwire::PreparedWeightCatalog {
+            version: 1,
+            views: vec![
+                pwire::PreparedWeightView {
+                    name: "embed_tokens".into(),
+                    group: "embed".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "mtp.embed_tokens".into(),
+                    group: "embed".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+                pwire::PreparedWeightView {
+                    name: "mtp.fc".into(),
+                    group: "draft".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 256,
+                    nbytes: 256,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let previous = pwire::RankBody {
+            allocations: vec![pwire::Allocation {
+                name: "old-embed".into(),
+                nbytes: 512,
+                ..Default::default()
+            }],
+            initializers: vec![pwire::Initializer {
+                allocation: "old-embed".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: embed_id.clone(),
+                        offset: 0,
+                        nbytes: 512,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            prepared_weights: Some(prior_catalog),
+            ..Default::default()
+        };
+        let mut output = RankOutput {
+            index: wire::ModelIndex::default(),
+            payload: vec![],
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: None,
+            weight_payload: None,
+            hardware: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+            payload_leases: Default::default(),
+        };
+        output.index.ranks.push(wire::BundleIndex {
+            allocations: vec![wire::Allocation {
+                name: "new-embed".into(),
+                nbytes: 256,
+                ..Default::default()
+            }],
+            rebuild_weights: Some(wire::RebuildWeights {
+                version: 1,
+                tensors: vec![wire::RebuildTensor {
+                    name: "embed_tokens".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![128],
+                    stride: vec![1],
+                    layout_type: String::new(),
+                    storage: Some(wire::Reference {
+                        allocation: "new-embed".into(),
+                        offset: 0,
+                    }),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        });
+        let catalog = weight_payload::WeightPayloadCatalog {
+            groups: vec![weight_payload::WeightGroupPayload {
+                name: "embed".into(),
+                storage: weight_payload::StorageClass::Stable,
+                nbytes: 256,
+                spans: vec![weight_payload::PayloadSpan {
+                    payload_offset: 0,
+                    allocation: "new-embed".into(),
+                    destination_offset: 0,
+                    nbytes: 256,
+                }],
+            }],
+            state: weight_payload::WeightGroupPayload {
+                name: "initial-state".into(),
+                storage: weight_payload::StorageClass::State,
+                nbytes: 0,
+                spans: vec![],
+            },
+            aliases: vec![],
+        };
+        let views = WeightPayloadSources {
+            views: vec![WeightPayloadView {
+                name: "embed_tokens".into(),
+                group: "embed".into(),
+                storage: "stable".into(),
+                sources: vec![],
+                packing: String::new(),
+                packing_parameters: None,
+                statistics_domain: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let groups = super::map_groups(&previous, &payloads, &output, &catalog, &views).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "embed");
+        assert_eq!(groups[0].payload_id, embed_id);
+        assert_eq!(groups[0].spans.len(), 1);
+        assert_eq!(groups[0].spans[0].allocation, "new-embed");
+        assert_eq!(groups[0].spans[0].destination_offset, 0);
+        assert_eq!(groups[0].spans[0].source_offset, 0);
+        assert_eq!(groups[0].spans[0].nbytes, 256);
     }
 }

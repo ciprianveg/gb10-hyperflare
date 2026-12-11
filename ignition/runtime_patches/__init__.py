@@ -103,9 +103,10 @@ def apply() -> None:
             if torch.__version__ != _TORCH_VERSION:
                 raise PreparationError(f"Ignition runtime patches require torch=={_TORCH_VERSION}; "
                                        f"found {torch.__version__}")
-            from . import dynamo, functionalization, scheduler, static_triton, workers
+            from . import dynamo, functionalization, memory_planning, operator_layouts, scheduler, static_triton, workers
 
             replacements = (*dynamo.replacements(), *functionalization.replacements(), *scheduler.replacements(),
+                            *memory_planning.replacements(), *operator_layouts.replacements(),
                             *static_triton.replacements(), *workers.replacements())
             originals = [(owner, name, vars(owner).get(name, _MISSING)) for owner, name, _ in replacements]
             # Build and check every replacement before publishing any of them.
@@ -115,8 +116,10 @@ def apply() -> None:
             try:
                 for owner, name, replacement in replacements:
                     setattr(owner, name, replacement)
+                workers.register_hooks()
                 torch.compiler.config.cache_key_tag = cache_tag
             except Exception:
+                workers.unregister_hooks()
                 for owner, name, original in originals:
                     if original is _MISSING:
                         if name in vars(owner):

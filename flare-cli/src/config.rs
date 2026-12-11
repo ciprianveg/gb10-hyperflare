@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
     offload::{parse_drain_on_shutdown, parse_max_age},
-    runtime_core::MemoryLimit,
+    runtime_core::{MemoryLimit, PoolMemoryLimit},
 };
 
 use crate::cli;
@@ -36,7 +36,7 @@ impl Configuration {
         )?))
     }
     #[cfg(test)]
-    fn parse(text: &str) -> Result<Self, Failure> {
+    pub(crate) fn parse(text: &str) -> Result<Self, Failure> {
         Ok(Self(flare::configuration::Configuration::parse(text)?))
     }
     pub(crate) fn apply(
@@ -67,10 +67,34 @@ impl Configuration {
                         run.port = port.get();
                     }
                 }
+                if self.server.advertise == Some(false) {
+                    run.no_advertise = true;
+                }
+                if run.scheduler_checkpoint_extra_work_fraction.is_none() {
+                    run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
+                }
                 let serving = &mut run.serving;
                 if serving.memory_limit.is_none() {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
                         .map(MemoryLimit::Reserve);
+                }
+                if serving.pool_vram.is_none() {
+                    serving.pool_vram = nonempty(self.memory.pool_vram.as_deref())
+                        .map(|value| {
+                            value
+                                .parse::<PoolMemoryLimit>()
+                                .map_err(|error| format!("memory.pool_vram: {error}"))
+                        })
+                        .transpose()?;
+                }
+                if serving.pool_ram.is_none() {
+                    serving.pool_ram = nonempty(self.memory.pool_ram.as_deref())
+                        .map(|value| {
+                            value
+                                .parse::<PoolMemoryLimit>()
+                                .map_err(|error| format!("memory.pool_ram: {error}"))
+                        })
+                        .transpose()?;
                 }
                 if serving.prefix_cache_memory.is_none() {
                     serving.prefix_cache_memory = size(
@@ -94,6 +118,16 @@ impl Configuration {
                     serving.prefix_cache_max_age = nonempty(self.prefix_cache.max_age.as_deref())
                         .map(parse_max_age)
                         .transpose()?;
+                }
+                if serving.lossless_kv_compression.is_none() {
+                    serving.lossless_kv_compression =
+                        nonempty(self.prefix_cache.compression.as_deref())
+                            .map(|value| {
+                                value
+                                    .parse()
+                                    .map_err(|error| format!("prefix_cache.compression: {error}"))
+                            })
+                            .transpose()?;
                 }
                 if serving.prefix_cache_disk.is_none() {
                     serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
@@ -122,8 +156,24 @@ impl Configuration {
                     _ => {}
                 }
             }
+            cli::Command::Agent(args) => match &mut args.command {
+                None => {
+                    args.core_cache.get_or_insert(cache);
+                }
+                Some(cli::AgentCommand::Install { core_cache, .. }) => {
+                    if core_cache.is_none() {
+                        *core_cache = args.core_cache.clone().or_else(|| self.core_cache(home));
+                    }
+                }
+                _ => {}
+            },
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
+                    if run.serving.memory_limit.is_none() {
+                        run.config_memory_limit =
+                            size(self.memory.reserve.as_deref(), "memory.reserve")?
+                                .map(MemoryLimit::Reserve);
+                    }
                     run.serving.hub.core_cache.get_or_insert(cache);
                     run.serving.hub.hub_cache = Some(hub_cache.clone());
                 }
@@ -185,6 +235,35 @@ mod tests {
         };
         config.apply_model(&mut run.serving, names).unwrap();
         (config, *run)
+    }
+
+    #[test]
+    fn checkpoint_extra_work_fraction_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        assert_eq!(configured("", &args, &[]).1.scheduler_checkpoint_extra_work_fraction, None);
+        for fraction in [0.0, 0.05, 1.0] {
+            let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={fraction}");
+            assert_eq!(configured(&text, &args, &[]).1.scheduler_checkpoint_extra_work_fraction, Some(fraction));
+            let explicit = ["flare", "run", "model.safetensors", "--scheduler-checkpoint-extra-work-fraction", "0"];
+            assert_eq!(configured(&text, &explicit, &[]).1.scheduler_checkpoint_extra_work_fraction, Some(0.0));
+        }
+        for invalid in ["-0.01", "1.01", "nan", "inf", "'0.05'", "true"] {
+            let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={invalid}");
+            assert!(Configuration::parse(&text).is_err());
+        }
+    }
+
+    #[test]
+    fn advertisement_is_on_unless_the_configuration_or_the_flag_disables_it() {
+        let args = ["flare", "run", "model.safetensors"];
+        let flag = ["flare", "run", "model.safetensors", "--no-advertise"];
+        assert!(!configured("", &args, &[]).1.no_advertise);
+        assert!(!configured("[server]\nadvertise=true", &args, &[]).1.no_advertise);
+        assert!(configured("[server]\nadvertise=false", &args, &[]).1.no_advertise);
+        for text in ["", "[server]\nadvertise=true", "[server]\nadvertise=false"] {
+            assert!(configured(text, &flag, &[]).1.no_advertise);
+        }
+        assert!(Configuration::parse("[server]\nadvertise='off'").is_err());
     }
 
     #[test]
@@ -653,13 +732,43 @@ namespace = "publisher"
             );
         }
         let (_, run) = configured(
-            "[prefix_cache]\nmemory=''\ndisk_limit=''\n[paths]\nprefix_cache=''",
+            "[prefix_cache]\nmemory=''\ndisk_limit=''\ncompression=''\n[paths]\nprefix_cache=''",
             &["flare", "run", "model"],
             &[],
         );
         assert!(run.prefix_cache_memory.is_none());
         assert!(run.prefix_cache_disk_limit.is_none());
         assert!(run.prefix_cache_disk.is_none());
+        assert!(run.lossless_kv_compression.is_none());
+    }
+
+    #[test]
+    fn prefix_cache_compression_config_and_flag_precedence() {
+        let (_, run) = configured(
+            "[prefix_cache]\ncompression='gpu'\nmemory='1G'\n",
+            &["flare", "run", "model.safetensors"],
+            &[],
+        );
+        assert_eq!(
+            run.load_options().prefix_cache.compression,
+            flare_helios::offload::KvCompression::Gpu
+        );
+        let (_, overridden) = configured(
+            "[prefix_cache]\ncompression='gpu'\nmemory='1G'\n",
+            &[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--lossless-kv-compression",
+                "cpu",
+            ],
+            &[],
+        );
+        assert_eq!(
+            overridden.load_options().prefix_cache.compression,
+            flare_helios::offload::KvCompression::Cpu
+        );
+        assert!(Configuration::parse("[prefix_cache]\ncompression='invalid'\n").is_err());
     }
     #[test]
     fn prefix_cache_age_reaches_flags_config_and_ranks() {
@@ -695,5 +804,268 @@ namespace = "publisher"
         for invalid in ["on", "0", "-1s", "NaN", "2d"] {
             assert!(Configuration::parse(&format!("[prefix_cache]\nmax_age='{invalid}'")).is_err());
         }
+    }
+
+    #[test]
+    fn agent_core_cache_uses_config_and_flag_override_and_orbit_omits_roce_from_serving() {
+        let home = Path::new("/home/test-user");
+        let config = Configuration::parse("[paths]\ncore_cache = '/data/flare-cores'\n").unwrap();
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "agent"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut parsed, &matches, home).unwrap();
+        let cli::Command::Agent(agent) = parsed.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agent.core_cache.as_deref(), Some(Path::new("/data/flare-cores")));
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "agent", "--core-cache", "/override/cores"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut parsed, &matches, home).unwrap();
+        let cli::Command::Agent(agent) = parsed.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agent.core_cache.as_deref(), Some(Path::new("/override/cores")));
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--roce-ring",
+                "--max-concurrency",
+                "8",
+            ])
+            .unwrap();
+        let parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        let cli::Command::Orbit(orbit) = parsed.command else {
+            panic!("expected orbit command");
+        };
+        let cli::OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        let options = run.rank_options(run_matches);
+        assert!(run.roce_ring);
+        assert!(!options.iter().any(|arg| arg == "--roce-ring" || arg == "--roce-chain"));
+        assert!(options.iter().any(|arg| arg == "--max-concurrency"));
+    }
+
+    #[test]
+    fn agent_install_propagates_config_and_top_level_core_cache_with_subcommand_precedence() {
+        let home = Path::new("/home/test-user");
+        let configured =
+            Configuration::parse("[paths]\ncore_cache = '/data/flare-cores'\n").unwrap();
+        let empty = Configuration::default();
+
+        let parse_install = |args: &[&str], cfg: &Configuration| -> Option<PathBuf> {
+            let matches = cli::Cli::command().try_get_matches_from(args).unwrap();
+            let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+            cfg.apply(&mut parsed, &matches, home).unwrap();
+            let cli::Command::Agent(agent) = parsed.command else {
+                panic!("expected agent command");
+            };
+            let Some(cli::AgentCommand::Install { core_cache, .. }) = agent.command else {
+                panic!("expected agent install");
+            };
+            core_cache
+        };
+
+        assert_eq!(parse_install(&["flare", "agent", "install"], &empty), None);
+        assert_eq!(
+            parse_install(&["flare", "agent", "install"], &configured).as_deref(),
+            Some(Path::new("/data/flare-cores"))
+        );
+        assert_eq!(
+            parse_install(
+                &["flare", "agent", "--core-cache", "/top/cores", "install"],
+                &configured
+            )
+            .as_deref(),
+            Some(Path::new("/top/cores"))
+        );
+        assert_eq!(
+            parse_install(
+                &[
+                    "flare",
+                    "agent",
+                    "--core-cache",
+                    "/top/cores",
+                    "install",
+                    "--core-cache",
+                    "/sub/cores"
+                ],
+                &configured
+            )
+            .as_deref(),
+            Some(Path::new("/sub/cores"))
+        );
+    }
+
+    #[test]
+    fn pool_memory_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, empty) = configured("", &args, &[]);
+        assert_eq!(empty.pool_vram, None);
+        assert_eq!(empty.pool_ram, None);
+
+        let text = "[memory]\npool_vram = '12G'\npool_ram = '-16G'\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(
+            from_cfg.pool_vram,
+            Some("12G".parse::<PoolMemoryLimit>().unwrap())
+        );
+        assert_eq!(
+            from_cfg.pool_ram,
+            Some("-16G".parse::<PoolMemoryLimit>().unwrap())
+        );
+
+        let (_, overridden) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--pool-vram",
+                "0",
+                "--pool-ram",
+                "0.5",
+            ],
+            &[],
+        );
+        assert_eq!(
+            overridden.pool_vram,
+            Some("0".parse::<PoolMemoryLimit>().unwrap())
+        );
+        assert_eq!(
+            overridden.pool_ram,
+            Some("0.5".parse::<PoolMemoryLimit>().unwrap())
+        );
+
+        let (_, blank) = configured("[memory]\npool_vram = ''\npool_ram = '  '\n", &args, &[]);
+        assert_eq!(blank.pool_vram, None);
+        assert_eq!(blank.pool_ram, None);
+
+        for invalid in ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "2P"] {
+            assert!(
+                Configuration::parse(&format!("[memory]\npool_vram = '{invalid}'")).is_err(),
+                "pool_vram={invalid}"
+            );
+            assert!(
+                Configuration::parse(&format!("[memory]\npool_ram = '{invalid}'")).is_err(),
+                "pool_ram={invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn orbit_run_inherits_memory_reserve_unless_explicit_limit_is_set() {
+        let home = Path::new("/home/test-user");
+        let configured = Configuration::parse("[memory]\nreserve = '12 GiB'\n").unwrap();
+
+        let parse_orbit_run =
+            |args: &[&str], cfg: &Configuration| -> (cli::OrbitRun, Vec<String>) {
+                let matches = cli::Cli::command().try_get_matches_from(args).unwrap();
+                let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+                cfg.apply(&mut parsed, &matches, home).unwrap();
+                let cli::Command::Orbit(orbit) = parsed.command else {
+                    panic!("expected orbit command");
+                };
+                let cli::OrbitCommand::Run(run) = orbit.command else {
+                    panic!("expected orbit run");
+                };
+                let run_matches = matches
+                    .subcommand_matches("orbit")
+                    .unwrap()
+                    .subcommand_matches("run")
+                    .unwrap();
+                let options = run.rank_options(run_matches);
+                (*run, options)
+            };
+
+        // Omitted --memory-limit inherits [memory] reserve into config_memory_limit, keeping it
+        // out of rank_options so persistent groups never freeze the config default.
+        let (inherited, options) =
+            parse_orbit_run(&["flare", "orbit", "run", "model.safetensors"], &configured);
+        assert_eq!(inherited.serving.memory_limit, None);
+        assert_eq!(
+            inherited.config_memory_limit,
+            Some(MemoryLimit::Reserve(12 << 30))
+        );
+        assert!(
+            !options.iter().any(|arg| arg.starts_with("--memory-limit")),
+            "{options:?}"
+        );
+
+        // Explicit --memory-limit takes precedence over [memory] reserve and enters rank_options.
+        let (explicit_fraction, options) = parse_orbit_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--memory-limit=0.8",
+            ],
+            &configured,
+        );
+        assert_eq!(
+            explicit_fraction.serving.memory_limit,
+            Some(MemoryLimit::Fraction(0.8))
+        );
+        assert_eq!(explicit_fraction.config_memory_limit, None);
+        assert!(
+            options
+                .iter()
+                .any(|arg| arg == &format!("--memory-limit={}", MemoryLimit::Fraction(0.8))),
+            "{options:?}"
+        );
+
+        let (explicit_reserve, options) = parse_orbit_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--memory-limit=-4G",
+            ],
+            &configured,
+        );
+        assert_eq!(
+            explicit_reserve.serving.memory_limit,
+            Some(MemoryLimit::Reserve(4 << 30))
+        );
+        assert_eq!(explicit_reserve.config_memory_limit, None);
+        assert!(
+            options
+                .iter()
+                .any(|arg| arg == &format!("--memory-limit={}", MemoryLimit::Reserve(4 << 30))),
+            "{options:?}"
+        );
+
+        // Unset config leaves both memory_limit and config_memory_limit None.
+        let empty = Configuration::default();
+        let (unset, options) =
+            parse_orbit_run(&["flare", "orbit", "run", "model.safetensors"], &empty);
+        assert_eq!(unset.serving.memory_limit, None);
+        assert_eq!(unset.config_memory_limit, None);
+        assert!(
+            !options.iter().any(|arg| arg.starts_with("--memory-limit")),
+            "{options:?}"
+        );
+
+        // Invalid [memory] reserve is rejected when loading configuration.
+        let err = Configuration::parse("[memory]\nreserve = 'not-a-size'\n")
+            .err()
+            .expect("invalid memory.reserve should fail");
+        assert!(err.to_string().contains("memory.reserve"), "{err}");
     }
 }

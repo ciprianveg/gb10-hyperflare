@@ -10,7 +10,7 @@ use crate::{
     output::{Event, Termination},
     server::{
         inference::{Tool, ToolChoice},
-        output::{Accumulator, Block, Change, ResponseOutput},
+        output::{Accumulator, Block, Change, ResponseOutput, drops_unfinished_call},
     },
 };
 use serde_json::{Value, json};
@@ -18,6 +18,62 @@ use sha2::{Digest, Sha256};
 
 pub(super) fn thinking_signature(text: &str) -> String {
     format!("flare-thinking-v1:{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn responses_tool_entry(tool: &Tool) -> Value {
+    let mut entry = if tool.custom {
+        let format = match &tool.grammar {
+            Some(grammar) => json!({
+                "type": "grammar",
+                "syntax": grammar.syntax,
+                "definition": grammar.source,
+            }),
+            None => json!({"type": "text"}),
+        };
+        json!({
+            "type": "custom",
+            "name": tool.name,
+            "format": format,
+        })
+    } else {
+        json!({
+            "type": "function",
+            "name": tool.name,
+            "parameters": if tool.declared_parameters {
+                tool.parameters.clone()
+            } else {
+                Value::Null
+            },
+            "strict": tool.strict,
+        })
+    };
+    if !tool.description.is_empty() {
+        entry["description"] = json!(tool.description);
+    }
+    entry
+}
+fn build_responses_tools(tools: &[Tool]) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut namespaces: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for tool in tools {
+        let entry = responses_tool_entry(tool);
+        if let Some(ns) = tool.namespace.as_deref() {
+            if let Some(&index) = namespaces.get(ns) {
+                out[index]["tools"].as_array_mut().unwrap().push(entry);
+            } else {
+                namespaces.insert(ns, out.len());
+                out.push(json!({
+                    "type": "namespace",
+                    "name": ns,
+                    "description": tool.namespace_description.as_deref().unwrap_or(""),
+                    "tools": [entry],
+                }));
+            }
+        } else {
+            out.push(entry);
+        }
+    }
+    Value::Array(out)
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
@@ -86,7 +142,10 @@ pub(crate) struct Encoder {
     tools: Vec<Tool>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
+    pub tool_limit_reached: bool,
     tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    pending_strict_calls: Vec<Option<(usize, String, Option<String>, String)>>,
     prompts: Vec<PromptUsage>,
     choices_per_prompt: usize,
     usage: Vec<Usage>,
@@ -94,6 +153,8 @@ pub(crate) struct Encoder {
     stop: Option<String>,
     sequence: u64,
     metadata: Value,
+    responses_tools: Value,
+    text_format: Option<Value>,
     incomplete_item: Option<usize>,
 }
 impl Encoder {
@@ -111,6 +172,11 @@ impl Encoder {
         metadata: Value,
     ) -> Self {
         let choices = prompts.len() * choices_per_prompt;
+        let responses_tools = if protocol == Protocol::Responses {
+            build_responses_tools(&tools)
+        } else {
+            Value::Null
+        };
         Self {
             protocol,
             logprob_format: None,
@@ -136,7 +202,10 @@ impl Encoder {
             tools,
             tool_choice,
             parallel_tool_calls,
+            tool_limit_reached: false,
             tool_grammars: Default::default(),
+            strict_validators: Default::default(),
+            pending_strict_calls: vec![None; choices],
             prompts,
             choices_per_prompt,
             include_usage,
@@ -144,14 +213,25 @@ impl Encoder {
             stop: None,
             sequence: 0,
             metadata,
+            responses_tools,
+            text_format: None,
             incomplete_item: None,
         }
+    }
+    pub fn set_text_format(&mut self, format: Option<Value>) {
+        self.text_format = format;
     }
     pub fn set_tool_grammars(
         &mut self,
         grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     ) {
         self.tool_grammars = grammars;
+    }
+    pub(crate) fn set_strict_validators(
+        &mut self,
+        validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    ) {
+        self.strict_validators = validators;
     }
     pub fn set_logprobs(&mut self, options: Option<crate::server::inference::LogprobOptions>, frontend: std::sync::Arc<crate::frontend::Frontend>, streaming: bool) {
         self.logprob_format = options.map(|options| (options, frontend));
@@ -205,6 +285,11 @@ impl Encoder {
     pub fn observe_generated_token(&mut self, index: usize) {
         self.usage[index].generated += 1;
     }
+    /// Record the reused prompt tokens finalized when a choice produces its
+    /// first token so streaming usage reports cache hits before `finish`.
+    pub fn report_cached_tokens(&mut self, index: usize, cached: u64) {
+        self.usage[index].cached = cached;
+    }
     /// Record how many of a choice's generated tokens the output pipeline
     /// published as reasoning. The count is absolute, so streaming usage can
     /// refresh it with the decoder's running total on every chunk.
@@ -244,8 +329,8 @@ impl Encoder {
             Protocol::Responses => {
                 let response = self.response();
                 vec![
-                    self.named("response.created", json!({"response":response})),
-                    self.named("response.in_progress", json!({"response":self.response()})),
+                    self.named("response.created", json!({"response": response.clone()})),
+                    self.named("response.in_progress", json!({"response": response})),
                 ]
             }
         }
@@ -388,11 +473,13 @@ impl Encoder {
                 frames.push(self.named(name, data));
             }
             (Protocol::Responses, Change::End(i)) => {
-                if let Block::Tool {
-                    name, arguments, ..
-                } = &self.outputs[0].blocks[i]
+                let abandoned = self.outputs[0].is_abandoned(i);
+                let mut custom = false;
+                if let Block::Tool { name, arguments, .. } = &self.outputs[0].blocks[i]
+                    && self.tool(name).is_some_and(|tool| tool.custom)
                 {
-                    if self.tool(name).is_some_and(|tool| tool.custom) {
+                    custom = true;
+                    if !abandoned {
                         let value: Value = serde_json::from_str(arguments)
                             .map_err(|e| format!("invalid custom tool arguments: {e}"))?;
                         if !value.get("input").is_some_and(Value::is_string) {
@@ -403,7 +490,10 @@ impl Encoder {
                         }
                     }
                 }
-                let item = self.item(i, true);
+                // A truncated custom call has no complete input, so its item
+                // reports an empty string instead of the partial arguments.
+                let complete = !(abandoned && custom);
+                let item = self.item(i, complete);
                 match &self.outputs[0].blocks[i] {
                     Block::Text(text) | Block::Reasoning(text) => {
                         let name = if matches!(&self.outputs[0].blocks[i], Block::Text(_)) {
@@ -423,8 +513,10 @@ impl Encoder {
                             if !item["input"].is_string() {
                                 return Err("custom tool input must be text".into());
                             }
-                            frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
-                            frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
+                            if !abandoned {
+                                frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
+                                frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
+                            }
                         } else {
                             frames.push(self.named("response.function_call_arguments.done",json!({"item_id":self.item_id(i),"output_index":i,"arguments":item["arguments"]})));
                         }
@@ -443,6 +535,9 @@ impl Encoder {
         let mut frames = vec![];
         let mut content_logprobs = Vec::new();
         for event in events {
+            if self.tool_limit_reached {
+                break;
+            }
             if matches!(self.tool_choice, ToolChoice::Named(_))
                 && matches!(&event, Event::Content(_) | Event::ContentLogprobs(_))
             {
@@ -478,29 +573,78 @@ impl Encoder {
                 }
                 _ => {}
             }
-            if let Event::ToolBegin { name, .. } = &event {
+            if let Event::ToolBegin {
+                index: call_idx,
+                name,
+                id,
+            } = &event
+            {
+                if self.pending_strict_calls[index].is_some() {
+                    return Err("tool call began before the pending strict call ended".into());
+                }
+                if !self.parallel_tool_calls && self.outputs[index].has_tools() {
+                    self.tool_limit_reached = true;
+                    break;
+                }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
                     if name != selected {
                         return Err(format!("model emitted tool {name:?}, but tool_choice selects {selected:?}").into());
                     }
                 }
-                if !self.parallel_tool_calls && self.outputs[index].has_tools() {
-                    return Err("parallel tool calls are disabled, but the model produced more than one tool call".into());
-                }
                 if self.tool_choice != ToolChoice::Auto && self.tool(name).is_none() {
                     return Err(format!("model emitted undeclared tool {name}").into());
                 }
-            }
-            if self.protocol == Protocol::Chat {
-                for delta in self.chats[index].apply(vec![event.clone()])? {
-                    frames.push(self.chunk(index, delta, Value::Null));
-                }
-            } else if self.protocol == Protocol::Completions {
-                if let Event::Content(text) = &event {
-                    frames.push(self.chunk(index, json!(text), Value::Null));
+                if self.tool(name).is_some_and(|t| t.strict) {
+                    self.pending_strict_calls[index] =
+                        Some((*call_idx, name.clone(), id.clone(), String::new()));
+                    continue;
                 }
             }
-            for change in self.outputs[index].apply(event, &self.id)? {
+            if let Event::ToolArguments { index: arg_idx, text } = &event
+                && let Some((call_idx, _, _, pending_args)) = &mut self.pending_strict_calls[index]
+            {
+                if arg_idx != call_idx {
+                    return Err("argument index does not match the pending strict call".into());
+                }
+                pending_args.push_str(text);
+                continue;
+            }
+            let (single, group) = if let Event::ToolEnd { index: end_idx } = &event
+                && let Some((pending_idx, ..)) = &self.pending_strict_calls[index]
+            {
+                if end_idx != pending_idx {
+                    return Err("end index does not match the pending strict call".into());
+                }
+                let (call_idx, name, id, arguments) = self.pending_strict_calls[index].take().unwrap();
+                self.strict_validators.get(&name)
+                    .ok_or_else(|| format!("missing compiled strict validator for tool {name:?}"))?
+                    .validate(&arguments)?;
+                (None, Some([
+                    Event::ToolBegin {
+                        index: call_idx,
+                        name,
+                        id,
+                    },
+                    Event::ToolArguments {
+                        index: call_idx,
+                        text: arguments,
+                    },
+                    Event::ToolEnd { index: call_idx },
+                ]))
+            } else {
+                (Some(event), None)
+            };
+            for event in single.into_iter().chain(group.into_iter().flatten()) {
+                if self.protocol == Protocol::Chat {
+                    for delta in self.chats[index].apply(vec![event.clone()])? {
+                        frames.push(self.chunk(index, delta, Value::Null));
+                    }
+                } else if self.protocol == Protocol::Completions {
+                    if let Event::Content(text) = &event {
+                        frames.push(self.chunk(index, json!(text), Value::Null));
+                    }
+                }
+                for change in self.outputs[index].apply(event, &self.id)? {
                 if let Change::Delta(part, _) = &change {
                     if self.protocol == Protocol::Responses && self.logprob_format.is_some()
                         && matches!(self.outputs[index].blocks[*part], Block::Text(_)) {
@@ -517,7 +661,8 @@ impl Encoder {
                         continue;
                     }
                 }
-                frames.extend(self.change(change)?);
+                    frames.extend(self.change(change)?);
+                }
             }
         }
         Ok(frames)
@@ -530,17 +675,40 @@ impl Encoder {
         cached: u64,
         stop: Option<String>,
     ) -> Result<Vec<Frame>> {
+        let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
+        if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
+            && cause == Termination::Eos
+        {
+            return Err(format!("incomplete strict tool call {name:?} at end of generation").into());
+        }
+        let stop = if self.tool_limit_reached { None } else { stop };
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
+            if drops_unfinished_call(cause) {
+                self.chats[index].discard_unfinished_call();
+            }
             self.chats[index].finish()?;
         }
-        for change in self.outputs[index].finish()? {
-            if self.protocol == Protocol::Responses && cause == Termination::OutputLimit {
-                if let Change::End(i) = change {
-                    self.incomplete_item = Some(i);
+        let mut abandoned = false;
+        for change in self.outputs[index].finish(cause)? {
+            if self.protocol == Protocol::Responses
+                && let Change::End(i) = &change
+            {
+                // An abandoned block is incomplete whatever ended it. Any other
+                // block is incomplete only when the output limit cut it short.
+                let truncated = self.outputs[index].is_abandoned(*i);
+                if truncated || cause == Termination::OutputLimit {
+                    self.incomplete_item = Some(*i);
                 }
+                abandoned |= truncated;
             }
             frames.extend(self.change(change)?);
+        }
+        self.outputs[index].discard_abandoned();
+        // The buffered response is rendered after this returns, so the marking
+        // outlives the change that set it unless the item is gone.
+        if abandoned {
+            self.incomplete_item = None;
         }
         if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
             && !self.outputs[index].has_tools()
@@ -681,7 +849,11 @@ impl Encoder {
                         "name": name,
                     }),
                 };
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":[],"text":{"format":{"type":"text"}}})
+                let text_format = self
+                    .text_format
+                    .clone()
+                    .unwrap_or_else(|| json!({"type": "text"}));
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

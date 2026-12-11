@@ -28,6 +28,14 @@ pub struct OutputConfig {
     pub tools: Vec<Value>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Candidate {
+    Complete(Vec<(String, String)>),
+    InJsonString,
+    /// Apparent closing tag appeared inside an open non-JSON argument value.
+    IncompleteValue,
+}
+
 pub trait ToolDialect {
     const NAME: &'static str;
     const TRIM_NEWLINES: bool;
@@ -35,7 +43,27 @@ pub trait ToolDialect {
     const CLOSE: &'static str;
     const FUNCTION: Option<(&'static str, &'static str)> = None;
     const TOOL_ENDS_REASONING: bool = false;
+    /// True when the entire tool body is a single JSON value, so `TaggedTools` tracks
+    /// JSON string boundaries incrementally in O(n) rather than rescanning from byte 0.
+    const JSON_BODY: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
+    /// Evaluates whether `body` before a candidate closing tag completes a call,
+    /// sits inside an open JSON string (`Candidate::InJsonString`), or sits inside
+    /// an open non-JSON argument value (`Candidate::IncompleteValue`).
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        Self::parse(body, tools).map(Candidate::Complete)
+    }
+    /// Advances linearly across an open non-JSON argument value after
+    /// `Candidate::IncompleteValue`. Returns `Ok(advance)` when a value-ending
+    /// boundary appears at `tail[..advance]` (resuming closer scanning at
+    /// `tail[advance..]`), or `Err(safe_advance)` to advance `search_from` past
+    /// bytes that cannot start a value-ending boundary and wait for more input.
+    fn scan_value_end(_tail: &str) -> std::result::Result<usize, usize> {
+        Ok(0)
+    }
+    /// Parse an unclosed call body at natural end-of-sequence (`Termination::Eos`).
+    /// Accepts only structurally complete, self-delimited, non-strict calls.
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
     /// Whether text beginning with `OPEN` or the function opener starts a call
     /// rather than mentioning the tag in prose; `None` until more text decides.
     fn starts_call(_text: &str) -> Option<bool> {
@@ -48,6 +76,7 @@ pub struct ThinkReasoning<D: ToolDialect> {
     buffer: String,
     open: String,
     close: String,
+    tool_open: String,
     trim_newlines: usize,
     tools: bool,
     trim_wrap: bool,
@@ -131,8 +160,8 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
             .find_delimiter(&self.buffer, start, true)
             .map(|at| (at, self.close.len()));
         let mut undecided = None;
-        if self.tools && self.tool_ends_reasoning {
-            for (at, _) in self.buffer.match_indices(D::OPEN) {
+        if self.tools && self.tool_ends_reasoning && !self.tool_open.is_empty() {
+            for (at, _) in self.buffer.match_indices(self.tool_open.as_str()) {
                 if boundary.is_some_and(|(end, _)| end < at) {
                     break;
                 }
@@ -172,8 +201,8 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
                 if !self.open_token {
                     hold = hold.max(partial_marker(&self.buffer, &[&self.open]));
                 }
-                if self.tools {
-                    hold = hold.max(partial_marker(&self.buffer, &[D::OPEN]));
+                if self.tools && !self.tool_open.is_empty() {
+                    hold = hold.max(partial_marker(&self.buffer, &[self.tool_open.as_str()]));
                 }
             }
             if let Some(at) = undecided {
@@ -206,8 +235,90 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
 pub struct TaggedTools<D: ToolDialect> {
     dialect: std::marker::PhantomData<D>,
     buffer: String,
+    close: String,
+    search_from: usize,
+    in_json_string: bool,
+    in_value: bool,
+    escaped: bool,
+    confirmed: bool,
+    outer_closed: bool,
     tools: Arc<[Value]>,
     index: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EosDecision {
+    Omit,
+    Reject,
+    ParseEos,
+}
+
+fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
+    for &b in bytes {
+        if *escaped {
+            *escaped = false;
+        } else if *in_string && b == b'\\' {
+            *escaped = true;
+        } else if b == b'"' {
+            *in_string = !*in_string;
+        }
+    }
+}
+
+fn select_candidate(
+    outer: Option<usize>,
+    outer_len: usize,
+    inner: Option<usize>,
+    inner_len: usize,
+) -> Option<(usize, usize, bool)> {
+    let mut candidate = outer.map(|at| (at, at + outer_len, true));
+    if let Some(at) = inner
+        && candidate.is_none_or(|(end, _, _)| at < end)
+    {
+        candidate = Some((at + inner_len, at + inner_len, false));
+    }
+    candidate
+}
+
+impl<D: ToolDialect> TaggedTools<D> {
+    fn eos_decision(&self, cause: Termination) -> EosDecision {
+        if matches!(
+            cause,
+            Termination::Cancelled
+                | Termination::ExecutionError
+                | Termination::UserStop
+                | Termination::OutputLimit
+        ) {
+            EosDecision::Omit
+        } else if !self.confirmed || self.in_json_string || self.in_value {
+            EosDecision::Reject
+        } else {
+            EosDecision::ParseEos
+        }
+    }
+    fn emit_calls(&self, calls: Vec<(String, String)>) -> Vec<Event> {
+        let mut events = Vec::with_capacity(calls.len() * 3);
+        for (offset, (name, arguments)) in calls.into_iter().enumerate() {
+            let index = self.index + offset;
+            events.push(Event::ToolBegin {
+                index,
+                name,
+                id: None,
+            });
+            events.push(Event::ToolArguments {
+                index,
+                text: arguments,
+            });
+            events.push(Event::ToolEnd { index });
+        }
+        events
+    }
+    fn incomplete_error() -> crate::Error {
+        let mut message = String::with_capacity(21 + D::NAME.len());
+        message.push_str("incomplete ");
+        message.push_str(D::NAME);
+        message.push_str(" tool call");
+        message.into()
+    }
 }
 impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
     fn push(&mut self, input: Input<'_>) -> Result<Progress> {
@@ -218,58 +329,103 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
         if self.buffer.len() > 1024 * 1024 {
             return Err("tool call exceeds the 1 MiB parser bound".into());
         }
-        let mut boundary = self
-            .buffer
-            .find(D::CLOSE)
-            .map(|at| (at, at + D::CLOSE.len()));
-        if let Some((_, close)) = D::FUNCTION {
-            if let Some(at) = self.buffer.find(close) {
-                if boundary.is_none_or(|(end, _)| at < end) {
-                    boundary = Some((at + close.len(), at + close.len()));
+        let calls = loop {
+            if self.in_json_string {
+                while self.search_from < self.buffer.len() {
+                    let b = self.buffer.as_bytes()[self.search_from];
+                    self.search_from += 1;
+                    if self.escaped {
+                        self.escaped = false;
+                    } else if b == b'\\' {
+                        self.escaped = true;
+                    } else if b == b'"' {
+                        self.in_json_string = false;
+                        break;
+                    }
+                }
+                if self.in_json_string {
+                    return Ok(Progress::default());
                 }
             }
-        }
-        let Some((end, consumed)) = boundary else {
-            return Ok(Progress::default());
+            if self.in_value {
+                match D::scan_value_end(&self.buffer[self.search_from..]) {
+                    Ok(advance) => {
+                        self.search_from += advance;
+                        self.in_value = false;
+                    }
+                    Err(advance) => {
+                        self.search_from += advance;
+                        return Ok(Progress::default());
+                    }
+                }
+            }
+            let tail = &self.buffer[self.search_from..];
+            let (inner, inner_len) = match D::FUNCTION {
+                Some((_, close)) => (tail.find(close), close.len()),
+                None => (None, 0),
+            };
+            let Some((end, consumed, outer_closed)) = select_candidate(
+                tail.find(self.close.as_str()),
+                self.close.len(),
+                inner,
+                inner_len,
+            ) else {
+                return Ok(Progress::default());
+            };
+            let prev = self.search_from;
+            let end = prev + end;
+            self.search_from = prev + consumed;
+            if D::JSON_BODY {
+                advance_json_string(
+                    &self.buffer.as_bytes()[prev..end],
+                    &mut self.in_json_string,
+                    &mut self.escaped,
+                );
+                if self.in_json_string {
+                    // Advance across the skipped delimiter bytes too so `(in_json_string, escaped)`
+                    // remains exact at `self.search_from` even if `self.close` contains `\` or `"`.
+                    advance_json_string(
+                        &self.buffer.as_bytes()[end..self.search_from],
+                        &mut self.in_json_string,
+                        &mut self.escaped,
+                    );
+                    continue;
+                }
+            }
+            match D::parse_candidate(&self.buffer[..end], &self.tools)? {
+                Candidate::Complete(calls) => {
+                    self.buffer.drain(..self.search_from);
+                    self.search_from = 0;
+                    self.in_json_string = false;
+                    self.in_value = false;
+                    self.escaped = false;
+                    self.outer_closed = outer_closed;
+                    break calls;
+                }
+                Candidate::InJsonString => self.in_json_string = true,
+                Candidate::IncompleteValue => self.in_value = true,
+            }
         };
-        let calls = D::parse(&self.buffer[..end], &self.tools)?;
-        self.buffer.drain(..consumed);
-        let events = calls
-            .into_iter()
-            .enumerate()
-            .flat_map(|(offset, (name, arguments))| {
-                let index = self.index + offset;
-                [
-                    Event::ToolBegin {
-                        index,
-                        name,
-                        id: None,
-                    },
-                    Event::ToolArguments {
-                        index,
-                        text: arguments,
-                    },
-                    Event::ToolEnd { index },
-                ]
-            })
-            .collect();
         Ok(Progress {
-            events,
+            events: self.emit_calls(calls),
             remainder: Some(std::mem::take(&mut self.buffer)),
         })
     }
     fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
-        if matches!(
-            cause,
-            Termination::Cancelled
-                | Termination::ExecutionError
-                | Termination::UserStop
-                | Termination::OutputLimit
-        ) {
-            self.buffer.clear();
-            return Ok(vec![]);
+        let decision = self.eos_decision(cause);
+        let body = std::mem::take(&mut self.buffer);
+        self.search_from = 0;
+        self.in_json_string = false;
+        self.in_value = false;
+        self.escaped = false;
+        match decision {
+            EosDecision::Omit => Ok(vec![]),
+            EosDecision::Reject => Err(Self::incomplete_error()),
+            EosDecision::ParseEos => {
+                let calls = D::parse_eos(&body, &self.tools)?;
+                Ok(self.emit_calls(calls))
+            }
         }
-        Err(format!("incomplete {} tool call", D::NAME).into())
     }
 }
 
@@ -291,6 +447,8 @@ pub struct TaggedOutput<D: ToolDialect> {
     buffer: String,
     trim_newlines: usize,
     tools: Arc<[Value]>,
+    tool_open: String,
+    tool_close: String,
     reasoning: ThinkReasoning<D>,
     tool: Option<TaggedTools<D>>,
     calls: usize,
@@ -302,6 +460,17 @@ pub struct TaggedOutput<D: ToolDialect> {
 impl<D: ToolDialect> TaggedOutput<D> {
     pub fn reasoning_open(&self) -> bool {
         matches!(self.mode, Mode::Reasoning) && !self.reasoning.tool_undecided
+    }
+
+    /// Override the tool envelope delimiters for dialects whose tags come from the contract.
+    pub fn with_tool_delimiters(mut self, open: &str, close: &str) -> Self {
+        self.tool_open = open.to_owned();
+        self.tool_close = close.to_owned();
+        self.reasoning.tool_open = open.to_owned();
+        if let Some(tool) = &mut self.tool {
+            tool.close = close.to_owned();
+        }
+        self
     }
 
     /// `control_tokens` lists delimiters that occupy one tokenizer token; those
@@ -330,8 +499,8 @@ impl<D: ToolDialect> TaggedOutput<D> {
                 .any(|(_, m)| *m == syntax.close);
         }
         self.reasoning.trim_wrap = syntax.is_some_and(|s| s.wrapping_newlines > 0);
-        self.reasoning.tool_ends_reasoning =
-            syntax.is_some_and(|s| s.terminal_markers.iter().any(|m| m == D::OPEN));
+        self.reasoning.tool_ends_reasoning = !self.tool_open.is_empty()
+            && syntax.is_some_and(|s| s.terminal_markers.iter().any(|m| m == &self.tool_open));
         self
     }
 }
@@ -346,7 +515,9 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             reasoning_enabled: true,
             initial_close: false,
             mode: match config.start {
-                OutputStart::Content | OutputStart::RecipientHeader | OutputStart::RecipientFrame => Mode::Content,
+                OutputStart::Content
+                | OutputStart::RecipientHeader
+                | OutputStart::RecipientFrame => Mode::Content,
                 OutputStart::Reasoning => Mode::Reasoning,
                 OutputStart::ToolBody => Mode::Tool,
             },
@@ -355,10 +526,13 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             buffer: String::new(),
             trim_newlines: 0,
             tools: definitions.clone(),
+            tool_open: D::OPEN.to_owned(),
+            tool_close: D::CLOSE.to_owned(),
             reasoning: ThinkReasoning {
                 buffer: String::new(),
                 open: "<think>".into(),
                 close: "</think>".into(),
+                tool_open: D::OPEN.to_owned(),
                 trim_newlines: 0,
                 tools,
                 trim_wrap: D::TRIM_NEWLINES,
@@ -374,6 +548,13 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             tool: (config.start == OutputStart::ToolBody).then(|| TaggedTools {
                 dialect: std::marker::PhantomData,
                 buffer: String::new(),
+                close: D::CLOSE.to_owned(),
+                search_from: 0,
+                in_json_string: false,
+                in_value: false,
+                escaped: false,
+                confirmed: true,
+                outer_closed: false,
                 tools: definitions,
                 index: 0,
             }),
@@ -388,8 +569,8 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     fn grammar_envelope(config: &Self::Config) -> Option<crate::grammar::OutputEnvelope> {
         Some(crate::grammar::OutputEnvelope {
             recipient: None,
-            reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>"),
-            tool: (!config.tools.is_empty()).then_some((D::OPEN, D::CLOSE)),
+            reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>".into()),
+            tool: (!config.tools.is_empty()).then_some((D::OPEN.into(), D::CLOSE.into())),
             function: D::FUNCTION,
             tool_ends_reasoning: D::TOOL_ENDS_REASONING,
             response: None,
@@ -463,7 +644,14 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         let mut output = self.push(Input::Text(""))?;
         match self.mode {
             Mode::Reasoning => output.extend(self.reasoning.finish(cause)?),
-            Mode::Tool => output.extend(self.tool.as_mut().unwrap().finish(cause)?),
+            Mode::Tool => {
+                let events = self.tool.as_mut().unwrap().finish(cause)?;
+                self.calls += events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ToolBegin { .. }))
+                    .count();
+                output.extend(events);
+            }
             _ => {
                 let start = self.received - self.buffer.len();
                 let text = std::mem::take(&mut self.buffer);
@@ -527,8 +715,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     if reasoning {
                         self.trim_newlines = if self.reasoning.trim_wrap { 2 } else { 0 };
                     } else {
+                        let outer_closed =
+                            self.tool.as_ref().is_some_and(|tool| tool.outer_closed);
                         self.tool = None;
-                        self.outer_tool_pending = D::FUNCTION.is_some();
+                        self.outer_tool_pending = D::FUNCTION.is_some() && !outer_closed;
                     }
                 }
                 Mode::Content => {
@@ -550,7 +740,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     if self.outer_tool_pending {
                         let text = self.buffer.trim_start();
                         if text.is_empty()
-                            || (D::CLOSE.starts_with(text) && text.len() < D::CLOSE.len())
+                            || (self.tool_close.starts_with(text) && text.len() < self.tool_close.len())
                             || D::FUNCTION.is_some_and(|(open, _)| {
                                 open.starts_with(text) && text.len() < open.len()
                             })
@@ -558,9 +748,9 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             return Ok(output);
                         }
                         self.outer_tool_pending = false;
-                        if text.starts_with(D::CLOSE) {
-                            let at = self.buffer.find(D::CLOSE).unwrap();
-                            self.buffer.drain(..at + D::CLOSE.len());
+                        if !self.tool_close.is_empty() && text.starts_with(self.tool_close.as_str()) {
+                            let at = self.buffer.find(self.tool_close.as_str()).unwrap();
+                            self.buffer.drain(..at + self.tool_close.len());
                             continue;
                         }
                         if D::FUNCTION.is_some_and(|(open, _)| text.starts_with(open)) {
@@ -575,9 +765,9 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             return Ok(output);
                         }
                         let markers = [
-                            D::OPEN,
-                            D::CLOSE,
-                            D::FUNCTION.map_or(D::OPEN, |(open, _)| open),
+                            self.tool_open.as_str(),
+                            self.tool_close.as_str(),
+                            D::FUNCTION.map_or(self.tool_open.as_str(), |(open, _)| open),
                             if self.reasoning.close_token {
                                 ""
                             } else {
@@ -608,12 +798,16 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             .find_delimiter(&self.buffer, start, false)
                             .is_some_and(|opener| opener < at)
                             || (!self.tools.is_empty()
-                                && [D::OPEN, D::FUNCTION.map_or(D::OPEN, |(open, _)| open)]
-                                    .iter()
-                                    .flat_map(|marker| self.buffer[..at].match_indices(marker))
-                                    .any(|(open, _)| {
-                                        D::starts_call(&self.buffer[open..]) != Some(false)
-                                    }));
+                                && [
+                                    self.tool_open.as_str(),
+                                    D::FUNCTION.map_or(self.tool_open.as_str(), |(open, _)| open),
+                                ]
+                                .iter()
+                                .filter(|marker| !marker.is_empty())
+                                .flat_map(|marker| self.buffer[..at].match_indices(marker))
+                                .any(|(open, _)| {
+                                    D::starts_call(&self.buffer[open..]) != Some(false)
+                                }));
                         if !earlier {
                             let prefix: String = self.buffer.drain(..at).collect();
                             self.buffer.drain(..self.reasoning.close.len());
@@ -630,11 +824,12 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         .flatten()
                         .map(|at| (at, false));
                     let mut bare_function = false;
+                    let mut confirmed = true;
                     let mut undecided = None;
-                    if !self.tools.is_empty() {
+                    if !self.tools.is_empty() && !self.tool_open.is_empty() {
                         let mut openers: Vec<_> = self
                             .buffer
-                            .match_indices(D::OPEN)
+                            .match_indices(self.tool_open.as_str())
                             .chain(
                                 D::FUNCTION
                                     .into_iter()
@@ -649,9 +844,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             match D::starts_call(&self.buffer[at..]) {
                                 Some(false) => continue,
                                 None if !self.finishing => undecided = Some(at),
-                                _ => {
+                                decision => {
                                     marker = Some((at, true));
-                                    bare_function = opener != D::OPEN;
+                                    bare_function = opener != self.tool_open.as_str();
+                                    confirmed = decision == Some(true);
                                 }
                             }
                             break;
@@ -677,7 +873,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             ..at + if bare_function {
                                 0
                             } else if tool {
-                                D::OPEN.len()
+                                self.tool_open.len()
                             } else {
                                 self.reasoning.open.len()
                             },
@@ -687,6 +883,13 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             self.tool = Some(TaggedTools {
                                 dialect: std::marker::PhantomData,
                                 buffer: String::new(),
+                                close: self.tool_close.clone(),
+                                search_from: 0,
+                                in_json_string: false,
+                                in_value: false,
+                                escaped: false,
+                                confirmed,
+                                outer_closed: false,
                                 tools: self.tools.clone(),
                                 index: self.calls,
                             });
@@ -696,6 +899,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 buffer: String::new(),
                                 open: self.reasoning.open.clone(),
                                 close: self.reasoning.close.clone(),
+                                tool_open: self.tool_open.clone(),
                                 trim_newlines: u8::from(self.reasoning.trim_wrap) as usize,
                                 trim_wrap: self.reasoning.trim_wrap,
                                 tool_ends_reasoning: self.reasoning.tool_ends_reasoning,
@@ -709,14 +913,14 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             };
                         }
                     } else {
-                        let newline = format!("\n{}", D::OPEN);
-                        let double_newline = format!("\n\n{}", D::OPEN);
+                        let newline = format!("\n{}", self.tool_open);
+                        let double_newline = format!("\n\n{}", self.tool_open);
                         let mut markers = vec![];
                         if self.reasoning_enabled && !self.reasoning.open_token {
                             markers.push(self.reasoning.open.as_str());
                         }
-                        if !self.tools.is_empty() {
-                            markers.extend([D::OPEN, &double_newline, &newline]);
+                        if !self.tools.is_empty() && !self.tool_open.is_empty() {
+                            markers.extend([self.tool_open.as_str(), &double_newline, &newline]);
                         }
                         let mut hold = partial_marker(&self.buffer, &markers);
                         if self.reasoning.tool_ends_reasoning && !self.reasoning.close_token {
@@ -728,7 +932,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         if !self.tools.is_empty()
                             && let Some((open, _)) = D::FUNCTION
                         {
-                            hold = hold.max(partial_marker(&self.buffer, &[open, D::CLOSE]));
+                            hold = hold.max(partial_marker(
+                                &self.buffer,
+                                &[open, self.tool_close.as_str()],
+                            ));
                         }
                         if let Some(at) = undecided {
                             hold = hold.max(
@@ -749,42 +956,236 @@ impl<D: ToolDialect> TaggedOutput<D> {
     }
 }
 
-fn partial_marker(text: &str, markers: &[&str]) -> usize {
-    markers
-        .iter()
-        .flat_map(|marker| {
-            marker
-                .char_indices()
-                .map(|(index, _)| index)
-                .filter(|index| *index > 0)
-                .rev()
-                .filter(|length| text.ends_with(&marker[..*length]))
-                .take(1)
-        })
-        .max()
-        .unwrap_or(0)
+pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
+    let mut best = 0;
+    for marker in markers {
+        let mut len = text.len().min(marker.len().saturating_sub(1));
+        while len > best {
+            if marker.is_char_boundary(len) && text.ends_with(&marker[..len]) {
+                best = len;
+                break;
+            }
+            len -= 1;
+        }
+    }
+    best
 }
 
-pub(crate) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
-    let Some(schema) = schema else {
-        return Ok(Value::String(raw.into()));
+/// Insertion-ordered argument map that preserves raw JSON tokens.
+pub(super) struct RawArguments(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl RawArguments {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+    pub(super) fn insert(&mut self, key: String, value: Box<serde_json::value::RawValue>) {
+        self.0.push((key, value));
+    }
+    pub(super) fn insert_value(&mut self, key: String, value: &Value) -> Result<()> {
+        let raw = serde_json::value::to_raw_value(value).map_err(|error| {
+            crate::FrontendError::Input(crate::Failure::caused_by(error.to_string(), error))
+        })?;
+        self.0.push((key, raw));
+        Ok(())
+    }
+    pub(super) fn to_json_string(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| {
+            crate::FrontendError::Input(crate::Failure::caused_by(error.to_string(), error)).into()
+        })
+    }
+}
+
+impl serde::Serialize for RawArguments {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+/// Preserve exact raw JSON tokens (such as >64-bit integers) on strict non-string scalars.
+pub(super) fn strict_nonstring_raw(
+    raw: &str,
+    schema: Option<&Value>,
+) -> Option<Box<serde_json::value::RawValue>> {
+    let kinds = schema?.get("type")?;
+    let is_nonstring = kinds.as_str().is_some_and(|t| t != "string")
+        || kinds
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && !a.iter().any(|k| k.as_str() == Some("string")));
+    if !is_nonstring {
+        return None;
+    }
+    serde_json::from_str::<Box<serde_json::value::RawValue>>(raw.trim()).ok()
+}
+
+/// Parse a declared JSON container before interpreting tag text inside it.
+/// Raw strings and malformed non-strict values retain their dialect's fallback.
+pub(super) fn container_parameter<'a>(
+    raw: &'a str,
+    schema: Option<&Value>,
+) -> std::result::Result<Option<(Box<serde_json::value::RawValue>, &'a str)>, InJsonString> {
+    let trimmed = raw.trim_start();
+    let first = trimmed.as_bytes().first().copied();
+    let expected = match first {
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        _ => return Ok(None),
     };
+    let kinds = schema.and_then(|s| s.get("type"));
+    if !kinds.is_some_and(|t| {
+        t.as_str() == Some(expected)
+            || t.as_array().is_some_and(|a| {
+                a.iter().any(|k| k.as_str() == Some(expected))
+                    && !a.iter().any(|k| k.as_str() == Some("string"))
+            })
+    }) {
+        return Ok(None);
+    }
+    let mut stream =
+        serde_json::Deserializer::from_str(trimmed).into_iter::<Box<serde_json::value::RawValue>>();
+    match stream.next() {
+        Some(Ok(value)) => Ok(Some((value, trimmed[stream.byte_offset()..].trim_start()))),
+        Some(Err(e)) if e.is_eof() => {
+            let (mut quoted, mut escaped) = (false, false);
+            advance_json_string(trimmed.as_bytes(), &mut quoted, &mut escaped);
+            if quoted { Err(InJsonString) } else { Ok(None) }
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(super) struct InJsonString;
+
+pub(crate) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
+    // Tool schemas guide tag-to-JSON conversion; non-strict calls retain invalid values.
+    Ok(match declared_value(raw, schema, 0)? {
+        Declared::Value(value) => value,
+        Declared::Unconstrained | Declared::NoMatch => {
+            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
+        }
+    })
+}
+
+enum Declared {
+    Value(Value),
+    Unconstrained,
+    NoMatch,
+}
+
+fn matches_json_kind(value: &Value, kind: &str) -> bool {
+    match kind {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+fn declared_value(raw: &str, schema: Option<&Value>, depth: usize) -> Result<Declared> {
+    let Some(schema) = schema else {
+        return Ok(Declared::Value(Value::String(raw.into())));
+    };
+    if depth >= 128 {
+        return Ok(Declared::Unconstrained);
+    }
+    if let Some(allowed) = schema.as_bool() {
+        return Ok(if allowed {
+            Declared::Unconstrained
+        } else {
+            Declared::NoMatch
+        });
+    }
     let types = schema.get("type");
     if types == Some(&Value::String("string".into())) {
-        return Ok(Value::String(raw.into()));
+        return Ok(Declared::Value(Value::String(raw.into())));
     }
     if types.is_none() {
+        if let Some(constant) = schema.get("const") {
+            return Ok(if constant.is_string() {
+                Declared::Value(Value::String(raw.into()))
+            } else {
+                Declared::NoMatch
+            });
+        }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            if !values.is_empty() && values.iter().all(Value::is_string) {
+                return Ok(Declared::Value(Value::String(raw.into())));
+            }
+            return Ok(Declared::NoMatch);
+        }
         for key in ["anyOf", "oneOf"] {
             if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+                let mut string_fallback = None;
+                let mut unconstrained = false;
+                let mut invalid = None;
                 for branch in branches {
-                    if let Ok(value) = parameter_value(raw, Some(branch)) {
-                        return Ok(value);
+                    match declared_value(raw, Some(branch), depth + 1) {
+                        Ok(Declared::Value(value)) if !value.is_string() => {
+                            return Ok(Declared::Value(value));
+                        }
+                        Ok(Declared::Value(value)) => {
+                            string_fallback.get_or_insert(value);
+                        }
+                        Ok(Declared::Unconstrained) => unconstrained = true,
+                        Ok(Declared::NoMatch) => {}
+                        Err(error) => invalid = invalid.or(Some(error)),
                     }
                 }
-                return Err("tool parameter does not match any declared type".into());
+                if unconstrained {
+                    return Ok(Declared::Unconstrained);
+                }
+                if let Some(value) = string_fallback {
+                    return Ok(Declared::Value(value));
+                }
+                return invalid.map_or(Ok(Declared::NoMatch), Err);
             }
         }
-        return Ok(Value::String(raw.into()));
+        if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+            let mut string_fallback = None;
+            let mut all_unconstrained = true;
+            let mut invalid = None;
+            for branch in branches {
+                match declared_value(raw, Some(branch), depth + 1) {
+                    Ok(Declared::Value(value)) if !value.is_string() => {
+                        return Ok(Declared::Value(value));
+                    }
+                    Ok(Declared::Value(value)) => {
+                        all_unconstrained = false;
+                        string_fallback.get_or_insert(value);
+                    }
+                    Ok(Declared::Unconstrained) => {}
+                    Ok(Declared::NoMatch) => all_unconstrained = false,
+                    Err(error) => {
+                        all_unconstrained = false;
+                        invalid = invalid.or(Some(error));
+                    }
+                }
+            }
+            if let Some(value) = string_fallback {
+                return Ok(Declared::Value(value));
+            }
+            if all_unconstrained {
+                return Ok(Declared::Unconstrained);
+            }
+            return invalid.map_or(Ok(Declared::NoMatch), Err);
+        }
+        return Ok(Declared::Unconstrained);
     }
     let kinds: Vec<_> = match types {
         Some(Value::String(kind)) => vec![kind.as_str()],
@@ -792,24 +1193,100 @@ pub(crate) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value
         _ => return Err("invalid tool parameter type declaration".into()),
     };
     let parsed: std::result::Result<Value, _> = serde_json::from_str(raw);
+    let mut allow_string = false;
     for kind in kinds {
         if kind == "string" {
-            return Ok(Value::String(raw.into()));
+            allow_string = true;
+            continue;
         }
-        if let Ok(value) = &parsed {
-            let valid = match kind {
-                "null" => value.is_null(),
-                "boolean" => value.is_boolean(),
-                "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-                "number" => value.is_number(),
-                "array" => value.is_array(),
-                "object" => value.is_object(),
-                _ => false,
-            };
-            if valid {
-                return Ok(value.clone());
+        if let Ok(value) = &parsed
+            && matches_json_kind(value, kind)
+        {
+            return Ok(Declared::Value(value.clone()));
+        }
+    }
+    if allow_string {
+        return Ok(Declared::Value(Value::String(raw.into())));
+    }
+    Ok(Declared::NoMatch)
+}
+
+#[cfg(kani)]
+mod kani_proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MultiCallDialect;
+    impl ToolDialect for MultiCallDialect {
+        const NAME: &'static str = "multi";
+        const TRIM_NEWLINES: bool = false;
+        const OPEN: &'static str = "<T>";
+        const CLOSE: &'static str = "</T>";
+        fn parse(body: &str, _tools: &[Value]) -> Result<Vec<(String, String)>> {
+            Ok(body
+                .split(',')
+                .map(|name| (name.to_owned(), "{}".to_owned()))
+                .collect())
+        }
+        fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+            Self::parse(body, tools)
+        }
+        fn starts_call(text: &str) -> Option<bool> {
+            let rest = text.strip_prefix(Self::OPEN).unwrap_or(text);
+            if rest.is_empty() || rest == "maybe" {
+                None
+            } else {
+                Some(true)
             }
         }
     }
-    Err("tool parameter value does not match its declared JSON type".into())
+
+    #[test]
+    fn emit_calls_and_finish_track_call_indices_and_reject_unconfirmed_or_json_string() {
+        let mut parser = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![serde_json::json!({"function": {"name": "a"}})],
+        });
+        let first = parser.push(Input::Text("<T>a</T><T>b,c")).unwrap();
+        assert_eq!(parser.calls, 1);
+        assert!(matches!(first[0], Event::ToolBegin { index: 0, .. }));
+        let rest = parser.finish(Termination::Eos).unwrap();
+        assert_eq!(parser.calls, 3);
+        let indices: Vec<_> = rest
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolBegin { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![1, 2]);
+
+        // Unconfirmed opener promoted at finish is rejected even if parse_eos would succeed.
+        let mut undecided = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![serde_json::json!({"function": {"name": "maybe"}})],
+        });
+        assert!(undecided.push(Input::Text("<T>maybe")).unwrap().is_empty());
+        assert!(undecided.finish(Termination::Eos).is_err());
+
+        // Unfinished JSON string inside TaggedTools is rejected at EOS even if confirmed.
+        let mut tools = TaggedTools::<MultiCallDialect> {
+            dialect: std::marker::PhantomData,
+            buffer: "a".into(),
+            close: MultiCallDialect::CLOSE.into(),
+            search_from: 0,
+            in_json_string: true,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools: Arc::from([]),
+            index: 0,
+        };
+        assert!(tools.finish(Termination::Eos).is_err());
+    }
 }

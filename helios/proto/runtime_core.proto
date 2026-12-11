@@ -72,14 +72,74 @@ message ModelIndex {
   // loads the one it serves.
   Cluster cluster = 9;
   ServingContract contract = 10;
-  // Preparation-only metadata. Absence means no rebuild description was recorded;
-  // serving uses contract and rank bundles regardless of this field's version.
-  RebuildManifest rebuild = 11;
+  // Deprecated preparation metadata retained to decode legacy cores.
+  RebuildManifest rebuild = 11 [deprecated = true];
+  // Preparation provenance and Ignition-owned options. Absence means no
+  // preparation description was recorded; serving uses contract and rank
+  // bundles regardless of this field's version.
+  PreparationManifest preparation = 12;
 }
 
-// Identifies the preparation inputs without embedding source code or checkpoint config files.
-// A compatible Ignition importer is required to prepare graphs from stored weight views.
+// Preparation provenance and Ignition-owned options. Serving ignores this
+// message regardless of its version.
+message PreparationManifest {
+  uint32 version = 1;
+  string recipe = 2;
+  string source_identity = 3;
+  string checkpoint_repository = 4;
+  string checkpoint_revision = 5;
+  // Local checkpoint overrides have no asserted upstream revision.
+  bool local_checkpoint = 6;
+  // Canonical `ignition export` arguments reproducing this deployment's
+  // preparation inputs, without host-local paths or secrets.
+  repeated string reproduction_args = 7;
+  // Ignition-owned preparation parameters, ordered strictly by unique key.
+  repeated PreparationParameter parameters = 8;
+}
+
+enum PreparationParameterScope {
+  PREPARATION_PARAMETER_SCOPE_UNSPECIFIED = 0;
+  // Deployment-local preparation option (capacities, transport, compiler,
+  // tuning). Preserved for inspection and reproduction; ignored by core
+  // combination and cached-weight reuse.
+  PREPARATION_PARAMETER_SCOPE_DEPLOYMENT = 1;
+  // Shared preparation semantics that must agree across combined deployments
+  // without constraining target-only cached-weight reuse.
+  PREPARATION_PARAMETER_SCOPE_COMBINE = 2;
+  // Target-model weight preparation semantics that must agree for both core
+  // combination and cached-weight reuse.
+  PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT = 3;
+  // Draft-model weight preparation semantics that must agree for core
+  // combination and for cached-weight reuse when the export prepares a draft
+  // model.
+  PREPARATION_PARAMETER_SCOPE_DRAFT_WEIGHT = 4;
+}
+
+message PreparationParameter {
+  string key = 1;
+  PreparationParameterScope scope = 2;
+  PreparationValue value = 3;
+}
+
+message PreparationValue {
+  oneof value {
+    bool bool_value = 1;
+    int64 int_value = 2;
+    uint64 uint_value = 3;
+    double float_value = 4;
+    string string_value = 5;
+    PreparationValueList list_value = 6;
+  }
+}
+
+message PreparationValueList {
+  repeated PreparationValue values = 1;
+}
+
+// Deprecated preparation input schema retained for compatibility with existing
+// cores. New exports write PreparationManifest instead.
 message RebuildManifest {
+  option deprecated = true;
   uint32 version = 1;
   string recipe = 2;
   string source_identity = 3;
@@ -104,20 +164,34 @@ message RebuildManifest {
   bool local_checkpoint = 21;
   // Neighbor relays over a chain in rank order; exclusive with roce_ring.
   bool roce_chain = 22;
-  // Preparation-only joint attention-plan selection across the captured text shapes.
-  bool joint_tuning = 23;
+  reserved 23;
+  reserved "joint_tuning";
   // Preparation-only lowrank hyperconnection partitioning with BF16 gate-logit reduction.
   bool shard_hyperconnections = 24;
-  // Preparation-time collective selection policy: static or runtime.
-  string collective_tuning = 25;
-  // Preparation-only offline geometry and runtime profile recommendations.
-  string collective_ladder_json = 26;
+  reserved 25, 26;
+  reserved "collective_tuning", "collective_ladder_json";
   // Preparation-only routed W4A16 decode/verification with calibrated A4 prefill.
   bool force_moe_decode_a16 = 27;
+  // Preparation-only row-sharded prefill collectives; requires RoCE proxy ABI 11+ or PCIe DMA row-shard surfaces.
+  bool row_shard_prefill = 28;
   // Preparation-only online conversion group; omitted means all eligible projections.
   string online_mxfp8_scope = 30;
+  // Preparation context group size; zero/absent retains full-TP context sharding when enabled.
+  uint32 context_parallel_size = 31;
+  // Preparation-only prompt-logprob prefill graph capture.
+  bool prompt_logprobs = 32;
+  // Preparation-only kernel search effort: off, default, or audit.
+  string autotune_effort = 33;
+  // Preparation-only quantized dense activations (A8/A4) instead of auto precision.
+  bool native_dense_activations = 34;
+  // Preparation-only GPU clock locking during autotuning.
+  bool lock_gpu_clocks = 35;
+  // Canonical `ignition export` arguments reproducing this deployment's preparation inputs,
+  // without host-local paths or secrets.
+  repeated string reproduction_args = 36;
 }
 message RebuildSpeculation {
+  option deprecated = true;
   uint32 draft_tokens = 1;
   bool adaptive = 2;
   string proposal_source = 3;
@@ -171,6 +245,7 @@ message ServingContract {
   reserved 10;
   repeated uint64 speculative_widths = 11;
   optional uint64 speculative_fixed_width = 12;
+  // Legacy copy-draft fields retained for wire compatibility with existing cores; ignored by serving.
   bool history_drafts = 13;
   string speculative_proposal_source = 14;
   optional uint64 max_new_tokens = 15;
@@ -196,6 +271,17 @@ message ModelContract {
   CacheContract cache = 5;
   repeated GraphContract graphs = 6;
   FrontendContract frontend = 7;
+  // Generic per-request FP32 values consumed by CORE_PARAMETER graph bindings.
+  repeated CoreParameter core_parameters = 8;
+}
+message CoreParameter {
+  string name = 1;
+  optional float default_value = 2;
+  CoreParameterRange range = 3;
+}
+message CoreParameterRange {
+  optional float min = 1;
+  optional float max = 2;
 }
 message VisionCapacity {
   // Zero inherits prepared execution concurrency when max_images is nonzero.
@@ -217,6 +303,25 @@ message CacheContract {
   uint64 page_tokens = 1;
   repeated HistoryRegion regions = 2;
   repeated PageTableView page_tables = 3;
+  // Optional storage description used for lossless checkpoint write-back and restore.
+  CodecLayout codec_layout = 4;
+}
+message CodecLayout {
+  // Revision 1 describes fields within a rank's page or continuation row.
+  uint32 revision = 1;
+  repeated CodecField fields = 2;
+  // Optional compiled cubin module name in each rank's `modules` table for
+  // GPU checkpoint compression. Loaded lazily only when GPU compression is active.
+  optional string gpu_module = 3;
+}
+message CodecField {
+  // Execution buffer containing this field.
+  string buffer = 1;
+  // Byte interval in one cache unit, relative to the buffer's base.
+  uint64 offset = 2;
+  uint64 length = 3;
+  // Block storage format defined in the prepared model contract.
+  uint32 encoding = 4;
 }
 message HistoryRegion {
   HistoryKind kind = 1;
@@ -260,6 +365,7 @@ enum ValueSource {
   PROMPT_HISTOGRAM = 28;
   GRAMMAR_MASK = 29;
   GRAMMAR_ENABLED = 30;
+  // Legacy copy-draft inputs retained for loading existing cores; packed as inactive sentinels.
   COPY_TOKEN_IDS = 31;
   COPY_TOKEN_COUNT = 32;
   COPY_CONSUMED_TOKENS = 33;
@@ -271,6 +377,12 @@ enum ValueSource {
   PROMPT_TARGET_TOKEN = 39;
   // Immutable per-request query-length ceiling for GPU-owned packed allocation.
   SPECULATIVE_PREFIX_LIMIT = 40;
+  // Prompt tokens immediately following each prefill lane's current chunk for graph-driven advisory prefetch.
+  PROMPT_LOOKAHEAD_TOKEN = 41;
+  // Number of valid lookahead tokens following each prefill lane's current chunk (zero when absent).
+  PROMPT_LOOKAHEAD_LENGTH = 42;
+  // Named FP32 parameter declared by ModelContract.core_parameters.
+  CORE_PARAMETER = 43;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -287,6 +399,8 @@ message ValueBinding {
   sint64 value_offset = 4;
   sint64 padding = 5;
   string tensor = 6;
+  // CoreParameter.name for CORE_PARAMETER; empty for every other source.
+  string parameter = 7;
 }
 enum StateAccessKind {
   STATE_ACCESS_UNSPECIFIED = 0;
@@ -322,7 +436,7 @@ enum GraphOperation {
   reserved 10, 11, 13;
   reserved "PROPOSAL", "VERIFICATION", "PACKED_SPECULATIVE";
   SCORED_PREFILL = 12;
-
+  TERMINAL_PREFILL = 14;
 }
 message TunedBinding { string buffer = 1; string tuning_graph = 2; }
 message GraphContract {
@@ -347,6 +461,8 @@ enum ToolParserKind {
   MINIMAX_XML = 5;
   GEMMA_CALL = 6;
   ATEM = 7;
+  TML_JSON = 8;
+  TAGGED_JSON = 9;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -355,6 +471,7 @@ enum ReasoningParserKind {
   MM_THINK = 3;
   CHANNEL_THOUGHT = 4;
   RECIPIENT_HEADERS = 5;
+  CONTENT_HEADERS = 6;
 }
 enum ImagePreparationKind {
   IMAGE_PREPARATION_UNSPECIFIED = 0;
@@ -367,6 +484,7 @@ enum ImagePreparationKind {
   DEEPSEEK_ROW_MAJOR_IMAGE_PREPARATION = 7;
   GLM_IMAGE_PREPARATION = 8;
   PATCH_MERGE_IMAGE_PREPARATION = 9;
+  PADDED_GRID_IMAGE_PREPARATION = 10;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -379,11 +497,14 @@ enum ImageLayoutKind {
   DEEPSEEK_ROW_MAJOR_IMAGE_LAYOUT = 7;
   GLM_IMAGE_LAYOUT = 8;
   BRACKETED_IMAGE_LAYOUT = 9;
+  CLASS_TOKEN_IMAGE_LAYOUT = 10;
 }
 message ToolParser {
   ToolParserKind kind = 1;
   uint32 wrapping_newlines = 2;
   string tag_separator = 3;
+  string open = 4;
+  string close = 5;
 }
 message ReasoningParser {
   ReasoningParserKind kind = 1;
@@ -471,6 +592,8 @@ enum PromptEncoder {
   PROMPT_JINJA = 0;
   DEEPSEEK_V4 = 1;
   DEEPSEEK_V41 = 2;
+  // TMLv0 message frames: role and content-kind control tokens around ordinary text.
+  TML_V0 = 3;
 }
 enum TemplateEncoding {
   TEMPLATE_TEXT = 0;
@@ -498,6 +621,7 @@ message ImageSettings {
     DeepseekRowMajorImageSettings deepseek_row_major = 7;
     Empty glm = 8;
     PatchMergeImageSettings patch_merge = 9;
+    Empty padded_grid = 10;
   }
 }
 message PatchMergeImageSettings {
@@ -536,7 +660,9 @@ message Engram {
   repeated EngramTable tables = 4;
 }
 message EngramTable {
-  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; }
+  // BF16 stores raw bfloat16 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`, `global_scale == 0`).
+  // FP8_E4M3_GLOBAL stores raw FP8 E4M3 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`) and a finite positive `global_scale`.
+  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; FP8_E4M3_GLOBAL = 4; }
   uint32 layer = 1;
   uint64 rows = 2;
   uint32 embedding_width = 3;
@@ -556,6 +682,9 @@ message EngramTable {
   // Disjoint row partitions owned by individual TP ranks. Empty retains the shared
   // weights/scales planes above. Partitioned tables publish partition-local row IDs.
   repeated EngramTableShard shards = 15;
+  // Optional mapped host int64 advisory row IDs followed by active row count and
+  // release-published submission sequence, used to warm host row caches ahead of the next step.
+  string prefetch_buffer = 16;
 }
 message EngramTableShard {
   uint32 rank = 1;
@@ -565,11 +694,13 @@ message EngramTableShard {
   Span scales = 5;
 }
 message EngramHash {
-  enum Method { UNSPECIFIED = 0; XOR_MODULO = 1; EOS_XOR_MODULO = 2; }
+  // IDENTITY selects 1-head direct indexing without token_map: requires `request_buffer`, empty
+  // hash arrays, and `compressed_vocabulary == rows`; mailboxes publish row IDs in `[0, stored_rows)` or `-1`.
+  enum Method { UNSPECIFIED = 0; XOR_MODULO = 1; EOS_XOR_MODULO = 2; IDENTITY = 3; }
   Method method = 1;
-  // One order, modulus, and row offset per lookup head, in output-column order.
+  // One order, modulus, and row offset per lookup head, in output-column order (empty for IDENTITY).
   repeated uint32 orders = 2;
-  // Multipliers by lag: current token first, then preceding tokens. Missing history uses pad_token_id.
+  // Multipliers by lag: current token first, then preceding tokens. Missing history uses pad_token_id (empty for IDENTITY).
   repeated uint64 multipliers = 3;
   repeated uint64 primes = 4;
   repeated uint64 offsets = 5;
@@ -624,6 +755,10 @@ message GraphIndex {
   uint64 node_count = 4;
   uint64 edge_count = 5;
   repeated uint64 functions = 6;
+  // Minimum compute SMs required for resident execution of this graph; 0 means unspecified.
+  uint32 min_compute_sms = 7;
+  // Maximum CTA cluster size declared by kernel nodes in this graph; 0 means unspecified.
+  uint32 max_cluster_size = 8;
 }
 
 
@@ -658,8 +793,14 @@ message Allocation {
   Memory memory = 8;
   Sizing sizing = 9;
 }
-enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; }
-message Sizing { Capacity capacity = 1; uint64 unit_bytes = 2; uint64 maximum = 3; }
+enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; DEVICE_POOL = 2; }
+message Sizing {
+  Capacity capacity = 1;
+  uint64 unit_bytes = 2;
+  uint64 maximum = 3;
+  // Minimum required units for runtime-sized allocations; zero means unspecified.
+  uint64 minimum = 4;
+}
 message Module { string name = 1; string file = 2; repeated Global globals = 3; }
 message Global { string symbol = 1; string file = 2; uint64 nbytes = 3; repeated Relocation relocations = 4; }
 message Function {
@@ -674,6 +815,18 @@ enum RelocationKind { POINTER = 0; TENSOR_MAP = 1; }
 message Relocation { uint64 offset = 1; Reference target = 2; RelocationKind kind = 3; }
 message Blob { bytes data = 1; repeated Relocation relocations = 2; }
 message Attribute { int32 id = 1; Blob value = 2; }
+// Grid-scaling contract for a kernel node carrying `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`.
+enum CooperativeGridPolicy {
+  // Default when omitted on a serialized kernel node; preserves largest-axis cooperative
+  // grid clamping for compatibility with cores exported without per-node policies.
+  COOPERATIVE_GRID_POLICY_UNSPECIFIED = 0;
+  // The kernel's largest grid dimension is a worker count that tolerates reduction to fit
+  // resident CTA capacity while preserving the other two dimensions.
+  COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS = 1;
+  // Captured cooperative grid dimensions are an exact execution invariant; loading must fail
+  // instead of clamping when resident CTA capacity is insufficient.
+  COOPERATIVE_GRID_POLICY_FIXED = 2;
+}
 message Kernel {
   uint64 function = 1;
   repeated uint32 grid = 2;
@@ -681,6 +834,7 @@ message Kernel {
   uint32 shared = 4;
   repeated Blob arguments = 5;
   repeated Attribute attributes = 6;
+  CooperativeGridPolicy cooperative_grid_policy = 7;
 }
 message Memset {
   Reference destination = 1;
@@ -712,6 +866,41 @@ message Execution {
   repeated ExecutionGraph graphs = 5;
   repeated TuningGraph tuning_graphs = 6;
   uint32 completion_token_capacity = 7;
+  // Optional dedicated worker graphs launched once on partitioned CUDA green contexts.
+  repeated PersistentWorker persistent_workers = 8;
+  // Optional stateless host-driven byte-copy channels between authenticated external
+  // extents, a runtime-sized host pool, and a device pool allocation.
+  repeated AsyncTransfer async_transfers = 9;
+}
+message AsyncTransfer {
+  // Channel name, nonempty and unique within the rank.
+  string name = 1;
+  // Target device allocation name (fixed or runtime-sized with Capacity::DEVICE_POOL).
+  string device_pool = 2;
+  // Mapped-host control header, command ring, telemetry counters, and host completion slots.
+  Reference control = 3;
+  uint64 control_bytes = 4;
+  // Optional device allocation range holding `completion_slots` 64-bit completion words
+  // written on the copy stream via `cuStreamWriteValue64` when supported.
+  Reference device_completions = 5;
+  uint32 completion_slots = 6;
+  // Command ring slot count (power of two, 16..=4096).
+  uint32 ring_capacity = 7;
+  // Upper bound on the runtime-sized host pool in bytes (zero disables the host pool).
+  uint64 max_host_pool_bytes = 8;
+  // Required byte alignment for extent reads and pool offsets (power of two, at least 4096).
+  uint32 alignment = 9;
+  // Legacy-core backing extents addressed by zero-based index; payload-format cores
+  // supply authenticated extents through `RankBody.external_extents`.
+  repeated Span extents = 10;
+}
+message PersistentWorker {
+  uint32 worker_sm_count = 1;
+  string graph = 2;
+  Reference stop_flag = 3;
+  // Optional 8-byte-aligned mapped-host range of `metrics_count` u64 counters.
+  Reference metrics = 4;
+  uint32 metrics_count = 5;
 }
 message TuningGraph {
   string name = 1;
@@ -748,5 +937,6 @@ message ExecutionGraph {
   uint32 confidence_width = 14;
   repeated TunedBinding tuned_bindings = 15;
 }
+// COPY_DRAFT (2) is retained to decode legacy cores; serving ignores COPY_DRAFT graphs.
 enum DraftSource { NO_DRAFT = 0; MTP = 1; COPY_DRAFT = 2; }
 message InputBinding { string buffer_name = 1; uint64 host_offset = 2; uint64 nbytes = 3; }

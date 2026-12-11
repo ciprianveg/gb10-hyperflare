@@ -53,7 +53,7 @@ use super::{
 
 #[cfg(any(test, feature = "test-support"))]
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
@@ -109,8 +109,14 @@ pub struct Faults {
     pub pause_at: Option<String>,
     pub signal: Option<PathBuf>,
     pub disk_full: Option<PathBuf>,
+    /// Fail directory sync after `rename` in `publish` when this path exists.
+    pub fail_dir_sync: Option<PathBuf>,
     pub delay_ms: u64,
     pub trace: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+    /// Force scoped page-hashing helper thread creation to fail so the disk thread recomputes inline.
+    pub fail_hash_spawn: Arc<AtomicBool>,
+    /// 1-based scoped helper index (`1..=3`) that panics mid-batch (`0` disables helper panics).
+    pub panic_hash_helper: Arc<AtomicUsize>,
 }
 #[cfg(any(test, feature = "test-support"))]
 impl Faults {
@@ -149,6 +155,15 @@ pub const QUEUE_DEPTH: usize = 64;
 pub const NICE: i32 = 10;
 /// Chunks the ring keeps in flight for one transfer.
 const RING_DEPTH: usize = 64;
+/// Minimum page count in one batch before hashing runs across scoped helper threads
+/// (so every active thread hashes at least one full page when `MAX_HASH_THREADS` is 4;
+/// total hashing threads are `parallel_cpus.min(MAX_HASH_THREADS).min(buffers.len())`).
+const HASH_PARALLEL_MIN_PAGES: usize = 4;
+/// Minimum logical CPUs required before spawning scoped page-hashing helpers,
+/// leaving cores for the HTTP runtime, frontend workers, and model worker thread.
+const HASH_PARALLEL_MIN_CPUS: usize = 4;
+/// Maximum threads (calling disk thread plus up to three scoped helpers) used to hash one batch.
+const MAX_HASH_THREADS: usize = 4;
 /// Bytes of the thread's aligned checksum scratch.
 const CHECKSUM_SCRATCH_BYTES: usize = 1 << 20;
 /// Tail pages per record the thread can write or open, bounded by the scratch
@@ -159,6 +174,8 @@ pub const MAX_TAIL_PAGES: u32 = (CHECKSUM_SCRATCH_BYTES / 8) as u32;
 pub enum Operation {
     ReadRecord,
     WriteRecord,
+    WritePacked,
+    ReadPacked,
     Create,
     WritePages,
     WriteRow,
@@ -170,6 +187,16 @@ pub enum Operation {
     Close,
     Truncate,
     Unlink,
+}
+
+/// Payload backing for [`Job::WritePacked`].
+#[derive(Debug)]
+pub enum PackedPayload {
+    /// Caller-owned buffers (e.g. standalone `DiskStore` device captures).
+    Owned(Vec<Vec<u8>>),
+    /// Pinned host `(addr, len)` spans that remain valid until the job replies
+    /// (e.g. `CompositeStore` spilling a pinned packed `MemoryRecord`).
+    Pinned(Vec<(usize, usize)>),
 }
 
 /// Work for the disk thread. Buffers are host addresses of page or row slots.
@@ -193,6 +220,23 @@ pub enum Job {
         temporary: PathBuf,
         span: Span,
         publish: Option<(PathBuf, u64)>,
+    },
+    /// Write a complete v4 packed (or literal-fallback v3) record file and publish it.
+    WritePacked {
+        id: JobId,
+        temporary: PathBuf,
+        path: PathBuf,
+        header: Header,
+        metadata: Vec<u8>,
+        payloads: PackedPayload,
+        sync: bool,
+    },
+    /// Read a contiguous byte range from an open v4 packed record file.
+    ReadPacked {
+        id: JobId,
+        window: u32,
+        offset: u64,
+        length: usize,
     },
     /// Create the temporary file for a record and keep it open under `id`.
     Create {
@@ -286,11 +330,27 @@ pub struct Reply {
     pub operation: Operation,
     pub window: u32,
     pub result: Result<()>,
+    /// True when a failed publish already renamed over the destination path and
+    /// removed it, so any prior committed file at that path is no longer readable.
+    pub invalidated: bool,
     /// Bytes moved by this job; for `Commit`, every byte written for the record.
     pub bytes: u64,
     pub elapsed: std::time::Duration,
-    /// The header read by `Open`.
+    /// The header read by `Open` or committed by `Commit` / `WritePacked`.
     pub header: Option<Header>,
+    /// Payload bytes returned by `ReadPacked`.
+    pub payload: Option<Arc<Vec<u8>>>,
+}
+
+/// Outcome of [`DiskThread::wait_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStatus {
+    /// One or more replies were collected from the worker.
+    Replied,
+    /// Blocked for the requested timeout without receiving a reply.
+    TimedOut,
+    /// Did not block because the worker was idle, disconnected, or timeout was zero.
+    Unavailable,
 }
 
 pub struct DiskThread {
@@ -306,6 +366,21 @@ impl DiskThread {
     pub fn start(name: &str) -> Result<Self> {
         Self::start_inner(
             name,
+            None,
+            #[cfg(any(test, feature = "test-support"))]
+            Faults::default(),
+        )
+    }
+
+    /// Spawn the thread under `name` and invoke `on_reply` after each job reply
+    /// is queued so callers can wake an event loop without waiting for a poll tick.
+    pub fn start_with_wakeup(
+        name: &str,
+        on_reply: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        Self::start_inner(
+            name,
+            Some(on_reply),
             #[cfg(any(test, feature = "test-support"))]
             Faults::default(),
         )
@@ -313,25 +388,38 @@ impl DiskThread {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn start_with_faults(name: &str, faults: Faults) -> Result<Self> {
-        Self::start_inner(name, faults)
+        Self::start_inner(name, None, faults)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_with_faults_and_wakeup(
+        name: &str,
+        faults: Faults,
+        on_reply: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        Self::start_inner(name, Some(on_reply), faults)
     }
 
     fn start_inner(
         name: &str,
+        on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
         #[cfg(any(test, feature = "test-support"))] faults: Faults,
     ) -> Result<Self> {
         let ring = Ring::new()?;
         let scratch = AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES)?;
         let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
         let (replies, receiver) = mpsc::channel();
+        let worker_name = name.to_owned();
         let thread = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 run(
+                    worker_name,
                     ring,
                     scratch,
                     jobs,
                     replies,
+                    on_reply,
                     #[cfg(any(test, feature = "test-support"))]
                     faults,
                 )
@@ -366,11 +454,43 @@ impl DiskThread {
         Ok(())
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.outstanding.get() == 0
+    }
+
     pub fn poll(&self, replies: &mut Vec<Reply>) {
         while let Ok(reply) = self.receiver.try_recv() {
             self.outstanding
                 .set(self.outstanding.get().saturating_sub(1));
             replies.push(reply);
+        }
+    }
+
+    /// Block up to `timeout` for at least one reply from the worker, then drain
+    /// every ready reply without blocking again.
+    pub fn wait_reply(
+        &self,
+        timeout: std::time::Duration,
+        replies: &mut Vec<Reply>,
+    ) -> WaitStatus {
+        let before = replies.len();
+        self.poll(replies);
+        if replies.len() > before {
+            return WaitStatus::Replied;
+        }
+        if self.is_idle() || timeout.is_zero() {
+            return WaitStatus::Unavailable;
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok(reply) => {
+                self.outstanding
+                    .set(self.outstanding.get().saturating_sub(1));
+                replies.push(reply);
+                self.poll(replies);
+                WaitStatus::Replied
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => WaitStatus::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => WaitStatus::Unavailable,
         }
     }
 
@@ -426,20 +546,22 @@ pub fn aligned(value: u64) -> bool {
 }
 
 fn run(
+    name: String,
     ring: Ring,
     scratch: AlignedBuffer,
     jobs: Receiver<Job>,
     replies: mpsc::Sender<Reply>,
+    on_reply: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(any(test, feature = "test-support"))] faults: Faults,
 ) {
     lower_priority();
-    let mut worker = Worker {
+    let mut worker = Worker::new(
+        name,
         ring,
         scratch,
-        records: HashMap::new(),
         #[cfg(any(test, feature = "test-support"))]
         faults,
-    };
+    );
     while let Ok(job) = jobs.recv() {
         let started = std::time::Instant::now();
         let mut reply = worker.execute(job);
@@ -447,12 +569,171 @@ fn run(
         if replies.send(reply).is_err() {
             break;
         }
+        if let Some(wake) = &on_reply {
+            wake();
+        }
     }
 }
 
 /// Lower scheduling priority where the host permits it.
 fn lower_priority() {
     flare_eos::lower_priority(NICE);
+}
+
+/// Compute one 64-bit xxh3 checksum per address in `buffers` into `out`,
+/// fanning batches of at least [`HASH_PARALLEL_MIN_PAGES`] pages across
+/// `parallel_cpus.min(MAX_HASH_THREADS).min(buffers.len())` scoped threads
+/// when `parallel_cpus >= HASH_PARALLEL_MIN_CPUS`.
+///
+/// # Safety
+/// Every address in `buffers` must point to `page_bytes` readable, unchanged
+/// bytes for the duration of this call.
+unsafe fn hash_pages_parallel(
+    thread_name: &str,
+    parallel_cpus: usize,
+    buffers: &[usize],
+    page_bytes: usize,
+    out: &mut [u64],
+    #[cfg(any(test, feature = "test-support"))] faults: &Faults,
+) {
+    let threads = if buffers.len() < HASH_PARALLEL_MIN_PAGES
+        || page_bytes == 0
+        || parallel_cpus < HASH_PARALLEL_MIN_CPUS
+    {
+        1
+    } else {
+        parallel_cpus.min(MAX_HASH_THREADS).min(buffers.len())
+    };
+    // SAFETY: Caller upholds buffer validity for the duration of this call.
+    unsafe {
+        hash_pages_scoped(
+            thread_name,
+            buffers,
+            page_bytes,
+            out,
+            threads,
+            #[cfg(any(test, feature = "test-support"))]
+            faults,
+        );
+    }
+}
+
+/// # Safety
+/// Every address in `buffers` must point to `page_bytes` readable, unchanged
+/// bytes for the duration of this call.
+unsafe fn hash_pages_scoped(
+    thread_name: &str,
+    buffers: &[usize],
+    page_bytes: usize,
+    out: &mut [u64],
+    threads: usize,
+    #[cfg(any(test, feature = "test-support"))] faults: &Faults,
+) {
+    assert_eq!(buffers.len(), out.len());
+    let threads = threads.clamp(1, MAX_HASH_THREADS).min(buffers.len().max(1));
+    if threads <= 1 || buffers.is_empty() || page_bytes == 0 {
+        // SAFETY: Caller upholds buffer validity and `out` matches `buffers.len()`.
+        unsafe {
+            hash_pages_serial(buffers, page_bytes, out);
+        }
+        return;
+    }
+    let chunk_len = buffers.len().div_ceil(threads);
+    let mut completed = [false; MAX_HASH_THREADS];
+    completed[0] = true;
+    std::thread::scope(|scope| {
+        let mut chunks = buffers.chunks(chunk_len).zip(out.chunks_mut(chunk_len));
+        let Some((first_buffers, first_out)) = chunks.next() else {
+            return;
+        };
+        let mut handles = Vec::with_capacity(threads - 1);
+        for (index, (chunk_buffers, chunk_out)) in (1..).zip(chunks) {
+            let spawned = spawn_hash_helper(
+                scope,
+                thread_name,
+                index,
+                chunk_buffers,
+                page_bytes,
+                chunk_out,
+                #[cfg(any(test, feature = "test-support"))]
+                faults,
+            );
+            if let Ok(handle) = spawned {
+                handles.push((index, handle));
+            }
+        }
+        // SAFETY: `first_buffers` and `first_out` are disjoint from every helper chunk.
+        unsafe {
+            hash_pages_serial(first_buffers, page_bytes, first_out);
+        }
+        for (index, handle) in handles {
+            if handle.join().is_ok() {
+                completed[index] = true;
+            }
+        }
+    });
+    for (index, (chunk_buffers, chunk_out)) in buffers
+        .chunks(chunk_len)
+        .zip(out.chunks_mut(chunk_len))
+        .enumerate()
+    {
+        if !completed[index] {
+            // Recompute any unspawned or panicked partition inline on the disk thread.
+            // SAFETY: `scope` exited so all chunk borrows ended, and buffers remain valid.
+            unsafe {
+                hash_pages_serial(chunk_buffers, page_bytes, chunk_out);
+            }
+        }
+    }
+}
+
+fn spawn_hash_helper<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    thread_name: &str,
+    index: usize,
+    chunk_buffers: &'env [usize],
+    page_bytes: usize,
+    chunk_out: &'env mut [u64],
+    #[cfg(any(test, feature = "test-support"))] faults: &Faults,
+) -> io::Result<std::thread::ScopedJoinHandle<'scope, ()>> {
+    #[cfg(any(test, feature = "test-support"))]
+    if faults.fail_hash_spawn.load(Ordering::Acquire) {
+        return Err(io::Error::other("injected scoped helper spawn failure"));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    let panic_now = faults.panic_hash_helper.load(Ordering::Acquire) == index;
+    // On Linux, `clone` inherits the disk thread's `SCHED_BATCH` policy and
+    // nice value; non-Linux targets lower priority explicitly in the helper.
+    std::thread::Builder::new()
+        .name(format!("{thread_name}-hash-{index}"))
+        .spawn_scoped(scope, move || {
+            #[cfg(not(target_os = "linux"))]
+            lower_priority();
+            #[cfg(any(test, feature = "test-support"))]
+            if panic_now {
+                panic!("injected mid-batch scoped hash helper failure");
+            }
+            // SAFETY: Caller keeps `chunk_buffers` valid throughout `scope`,
+            // and `chunk_out` is a disjoint mutable slice.
+            unsafe {
+                hash_pages_serial(chunk_buffers, page_bytes, chunk_out);
+            }
+        })
+}
+
+/// # Safety
+/// Every address in `buffers` must point to `page_bytes` readable, unchanged bytes.
+unsafe fn hash_pages_serial(buffers: &[usize], page_bytes: usize, out: &mut [u64]) {
+    debug_assert_eq!(buffers.len(), out.len());
+    for (&address, slot) in buffers.iter().zip(out.iter_mut()) {
+        let bytes = if page_bytes == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `address` is readable for `page_bytes` bytes.
+            unsafe { std::slice::from_raw_parts(address as *const u8, page_bytes) }
+        };
+        *slot = checksum(bytes);
+    }
 }
 
 /// A record being written: its temporary file, header, and the checksums of
@@ -494,8 +775,11 @@ enum Record {
 }
 
 struct Worker {
+    name: String,
     ring: Ring,
     scratch: AlignedBuffer,
+    parallel_cpus: usize,
+    page_sums: Vec<u64>,
     records: HashMap<JobId, Record>,
     #[cfg(any(test, feature = "test-support"))]
     faults: Faults,
@@ -512,6 +796,42 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    fn new(
+        name: impl Into<String>,
+        ring: Ring,
+        scratch: AlignedBuffer,
+        #[cfg(any(test, feature = "test-support"))] faults: Faults,
+    ) -> Self {
+        let parallel_cpus =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Self {
+            name: name.into(),
+            ring,
+            scratch,
+            parallel_cpus,
+            page_sums: Vec::new(),
+            records: HashMap::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            faults,
+        }
+    }
+
+    fn scratch_prefix_span(&self, checksum_bytes: usize) -> Span {
+        Span {
+            address: self.scratch.address(),
+            offset: 0,
+            length: HEADER_BYTES + checksum_bytes,
+        }
+    }
+
+    fn scratch_checksum_span(&self, checksum_bytes: usize) -> Span {
+        Span {
+            address: self.scratch.address() + HEADER_BYTES,
+            offset: HEADER_BYTES as u64,
+            length: checksum_bytes,
+        }
+    }
+
     fn execute(&mut self, job: Job) -> Reply {
         match job {
             #[cfg(unix)]
@@ -521,7 +841,26 @@ impl Worker {
                     if let Some(gate) = &self.faults.read_gate {
                         gate.wait().map_err(Error::carrying)?;
                     }
-                    self.ring.transfer(&file, &[span], false)
+                    let required_end = span
+                        .offset
+                        .checked_add(span.length as u64)
+                        .ok_or_else(|| invalid("record read offset overflow"))?;
+                    let span = Span {
+                        length: span
+                            .length
+                            .checked_next_multiple_of(4096)
+                            .ok_or_else(|| invalid("record read length overflow"))?,
+                        ..span
+                    };
+                    let bytes =
+                        self.ring
+                            .transfer_until(&file, &[span], false, Some(required_end))?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_DIRECT != 0
+                    {
+                        self.faults.trace(b'r');
+                    }
+                    Ok(bytes)
                 })();
                 #[cfg(any(test, feature = "test-support"))]
                 self.faults.trace(b'R');
@@ -534,7 +873,7 @@ impl Worker {
                 span,
                 publish,
             } => {
-                let result = (|| {
+                let result: std::result::Result<u64, PublishError> = (|| {
                     #[cfg(any(test, feature = "test-support"))]
                     {
                         self.faults.before_io().map_err(Error::carrying)?;
@@ -545,20 +884,76 @@ impl Worker {
                             self.faults.checkpoint("parent_write");
                         }
                     }
-                    let file = flare_eos::direct_update_file(&temporary, true)
-                        .map_err(|e| io_failure("open record writer", e))?;
-                    let bytes = self.ring.transfer(&file, &[span], true)?;
+                    let whole_record = span.offset == 0
+                        && publish
+                            .as_ref()
+                            .is_some_and(|(_, size)| *size == span.length as u64);
+                    let (file, bytes) = if span.aligned() || whole_record {
+                        match flare_eos::direct_update_file(&temporary, true) {
+                            Ok(file) => {
+                                let bytes = self.write_record_direct(&file, span)?;
+                                self.trace_direct_write(&file);
+                                (file, bytes)
+                            }
+                            Err(e) if is_direct_unsupported(&e) => {
+                                self.write_record_buffered(&temporary, span)?
+                            }
+                            Err(e) => return Err(io_failure("open record writer", e).into()),
+                        }
+                    } else {
+                        // Partial unaligned streaming windows cannot be block-rounded without
+                        // overwriting an adjacent window in the temporary file.
+                        self.write_record_buffered(&temporary, span)?
+                    };
                     if let Some((path, final_length)) = publish {
+                        #[cfg(any(test, feature = "test-support"))]
+                        self.faults.checkpoint("before_truncate");
                         file.set_len(final_length)
                             .map_err(|e| io_failure("size record", e))?;
                         self.publish(&file, &temporary, &path, true)?;
+                        if span.offset == 0 {
+                            // SAFETY: The caller retains immutable input until this job completes.
+                            let bytes = unsafe { raw_slice(span.address, span.length) };
+                            if let Some(meta) = crate::record::Header::metadata_slice(bytes) {
+                                crate::shared::catalog::append_published(&path, &file, meta);
+                            }
+                        }
                     }
                     Ok(bytes)
                 })();
                 #[cfg(any(test, feature = "test-support"))]
                 self.faults.trace(b'W');
-                reply(id, Operation::WriteRecord, 0, result)
+                reply_publish(id, Operation::WriteRecord, 0, result)
             }
+            Job::WritePacked {
+                id,
+                temporary,
+                path,
+                header,
+                metadata,
+                payloads,
+                sync,
+            } => match self.write_packed(temporary, &path, header, &metadata, &payloads, sync) {
+                Ok((bytes, header)) => {
+                    let mut done = reply(id, Operation::WritePacked, 0, Ok(bytes));
+                    done.header = Some(header);
+                    done
+                }
+                Err(error) => reply_publish(id, Operation::WritePacked, 0, Err(error)),
+            },
+            Job::ReadPacked {
+                id,
+                window,
+                offset,
+                length,
+            } => match self.read_packed(id, offset, length) {
+                Ok(payload) => {
+                    let mut done = reply(id, Operation::ReadPacked, window, Ok(payload.len() as u64));
+                    done.payload = Some(payload);
+                    done
+                }
+                Err(error) => reply(id, Operation::ReadPacked, window, Err(error)),
+            },
             Job::Create {
                 id,
                 temporary,
@@ -592,7 +987,7 @@ impl Worker {
                     done.header = Some(header);
                     done
                 }
-                Err(error) => reply(id, Operation::Commit, 0, Err(error)),
+                Err(error) => reply_publish(id, Operation::Commit, 0, Err(error)),
             },
             Job::Abort { id } => reply(id, Operation::Abort, 0, self.abort(id)),
             Job::Open { id, path, expected } => match self.open(id, path, expected) {
@@ -601,9 +996,11 @@ impl Worker {
                     operation: Operation::Open,
                     window: 0,
                     result: Ok(()),
+                    invalidated: false,
                     bytes,
                     elapsed: std::time::Duration::ZERO,
                     header: Some(header),
+                    payload: None,
                 },
                 Err(error) => reply(id, Operation::Open, 0, Err(error)),
             },
@@ -733,17 +1130,23 @@ impl Worker {
             })
             .collect();
         let moved = self.ring.transfer(&writing.file, &spans, true)?;
-        for (page, address) in pages.zip(buffers) {
-            // SAFETY: The transfer checked the span's alignment and completed;
-            // the caller keeps the slot at `address` valid and unchanged for
+        if !writing.hashed {
+            // SAFETY: The transfer checked each span's alignment and completed;
+            // the caller keeps every slot in `buffers` valid and unchanged for
             // `page_bytes` until this job's reply.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(*address as *const u8, page_bytes as usize) };
-            if !writing.hashed {
-                writing.checksums[page] = checksum(bytes);
+            unsafe {
+                hash_pages_parallel(
+                    &self.name,
+                    self.parallel_cpus,
+                    buffers,
+                    page_bytes as usize,
+                    &mut writing.checksums[pages.clone()],
+                    #[cfg(any(test, feature = "test-support"))]
+                    &self.faults,
+                );
             }
-            writing.written[page] = true;
         }
+        writing.written[pages].fill(true);
         writing.bytes += moved;
         Ok(moved)
     }
@@ -790,7 +1193,12 @@ impl Worker {
         }
     }
 
-    fn commit(&mut self, id: JobId, path: &Path, sync: bool) -> Result<(u64, Header)> {
+    fn commit(
+        &mut self,
+        id: JobId,
+        path: &Path,
+        sync: bool,
+    ) -> std::result::Result<(u64, Header), PublishError> {
         let mut writing = self.take_writing(id)?;
         let outcome = self.finish(&mut writing, path, sync);
         if outcome.is_err() {
@@ -800,7 +1208,12 @@ impl Worker {
         outcome.map(|bytes| (bytes, writing.header))
     }
 
-    fn finish(&mut self, writing: &mut Writing, path: &Path, sync: bool) -> Result<u64> {
+    fn finish(
+        &mut self,
+        writing: &mut Writing,
+        path: &Path,
+        sync: bool,
+    ) -> std::result::Result<u64, PublishError> {
         let missing = writing.written.iter().filter(|written| !**written).count();
         let missing_row = writing.row_required && !writing.row_written;
         if missing > 0 || missing_row {
@@ -809,7 +1222,8 @@ impl Worker {
                 writing.temporary.display(),
                 writing.written.len(),
                 if missing_row { "its" } else { "no" }
-            )));
+            ))
+            .into());
         }
         let checksum_bytes = writing.header.checksum_bytes() as usize;
         let encoded = writing.header.encode()?;
@@ -820,39 +1234,56 @@ impl Worker {
             slot.copy_from_slice(&sum.to_le_bytes());
         }
         segment[writing.checksums.len() * 8..].fill(0);
-        let mut spans = vec![Span {
-            address: self.scratch.address(),
-            offset: 0,
-            length: HEADER_BYTES,
-        }];
-        if checksum_bytes > 0 {
-            spans.push(Span {
-                address: self.scratch.address() + HEADER_BYTES,
-                offset: HEADER_BYTES as u64,
-                length: checksum_bytes,
-            });
-        }
-        writing.bytes += self.ring.transfer(&writing.file, &spans, true)?;
+        let prefix = self.scratch_prefix_span(checksum_bytes);
+        writing.bytes += self.ring.transfer(&writing.file, &[prefix], true)?;
         writing
             .file
             .set_len(writing.header.length(writing.row_required))
             .map_err(|e| io_failure("size record", e))?;
         self.publish(&writing.file, &writing.temporary, path, sync)?;
+        #[cfg(unix)]
+        crate::shared::catalog::append_published(path, &writing.file, &encoded);
         Ok(writing.bytes)
     }
 
-    fn publish(&self, file: &File, temporary: &Path, path: &Path, sync: bool) -> Result<()> {
+    fn publish(
+        &self,
+        file: &File,
+        temporary: &Path,
+        path: &Path,
+        sync: bool,
+    ) -> std::result::Result<(), PublishError> {
         if sync {
-            file.sync_data().map_err(|e| io_failure("sync record", e))?;
+            file.sync_data()
+                .map_err(|e| PublishError::pre_rename(io_failure("sync record", e)))?;
         }
         #[cfg(any(test, feature = "test-support"))]
         self.faults.checkpoint("before_rename");
-        fs::rename(temporary, path)
-            .map_err(|e| io_failure(format!("rename record {}", path.display()), e))?;
+        fs::rename(temporary, path).map_err(|e| {
+            PublishError::pre_rename(io_failure(format!("rename record {}", path.display()), e))
+        })?;
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .faults
+            .fail_dir_sync
+            .as_ref()
+            .is_some_and(|flag| flag.exists())
+        {
+            let _ = fs::remove_file(path);
+            return Err(PublishError::post_rename(io_failure(
+                "sync record directory",
+                io::Error::other("injected directory sync failure"),
+            )));
+        }
+        #[cfg(not(windows))]
         if sync {
-            File::open(path.parent().unwrap())
-                .and_then(|f| f.sync_all())
-                .map_err(|e| io_failure("sync record directory", e))?;
+            if let Err(error) = File::open(path.parent().unwrap()).and_then(|f| f.sync_all()) {
+                let _ = fs::remove_file(path);
+                return Err(PublishError::post_rename(io_failure(
+                    "sync record directory",
+                    error,
+                )));
+            }
         }
         #[cfg(any(test, feature = "test-support"))]
         self.faults.checkpoint("after_rename");
@@ -875,9 +1306,248 @@ impl Worker {
         }
     }
 
+    fn trace_direct_write(&self, file: &File) {
+        #[cfg(all(unix, any(test, feature = "test-support")))]
+        // SAFETY: `file` is an open file descriptor owned by the caller.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) } & libc::O_DIRECT != 0 {
+            self.faults.trace(b'w');
+        }
+        #[cfg(not(all(unix, any(test, feature = "test-support"))))]
+        let _ = file;
+    }
+
+    #[cfg(unix)]
+    fn write_record_direct(&mut self, file: &File, span: Span) -> Result<u64> {
+        if span.aligned() {
+            return self.ring.transfer(file, &[span], true);
+        }
+        // SAFETY: The caller retains immutable input until this job completes.
+        let src = unsafe { raw_slice(span.address, span.length) };
+        if aligned(span.address as u64) && !src.is_empty() {
+            let block = BLOCK_BYTES as usize;
+            let aligned_prefix = src.len() - (src.len() % block);
+            let tail = src.len() - aligned_prefix;
+            debug_assert!(tail > 0 && tail < block);
+            // Copy only the unaligned tail into owned aligned scratch with
+            // zero-initialized padding so the direct write never reads past `src`.
+            self.scratch.as_mut_slice()[..tail].copy_from_slice(&src[aligned_prefix..]);
+            self.scratch.as_mut_slice()[tail..block].fill(0);
+            let tail_span = Span {
+                address: self.scratch.address(),
+                offset: aligned_prefix as u64,
+                length: block,
+            };
+            if aligned_prefix > 0 {
+                let spans = [
+                    Span {
+                        address: span.address,
+                        offset: 0,
+                        length: aligned_prefix,
+                    },
+                    tail_span,
+                ];
+                self.ring.transfer(file, &spans, true)?;
+            } else {
+                self.ring.transfer(file, &[tail_span], true)?;
+            }
+        } else {
+            self.write_direct_slices(file, &[src])?;
+        }
+        Ok(span.length as u64)
+    }
+
+    #[cfg(unix)]
+    fn write_record_buffered(&self, temporary: &Path, span: Span) -> Result<(File, u64)> {
+        use std::os::unix::fs::FileExt;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(temporary)
+            .map_err(|e| io_failure("open packed record writer", e))?;
+        // SAFETY: The caller retains immutable input until this job completes.
+        let bytes = unsafe { raw_slice(span.address, span.length) };
+        file.write_all_at(bytes, span.offset)
+            .map_err(|e| io_failure("write packed record", e))?;
+        Ok((file, span.length as u64))
+    }
+
+    /// Stage arbitrary byte slices through owned `BLOCK_BYTES`-aligned scratch with
+    /// zero-initialized tail padding and submit them as direct writes starting at
+    /// offset 0. Returns the exact logical byte count; the caller truncates `file`
+    /// to that length before publishing.
+    fn write_direct_slices(&mut self, file: &File, slices: &[&[u8]]) -> Result<u64> {
+        let block = BLOCK_BYTES as usize;
+        let cap = self.scratch.length;
+        debug_assert!(cap > 0 && cap.is_multiple_of(block));
+        let mut file_offset = 0u64;
+        let mut staged = 0usize;
+        let mut total = 0u64;
+        for &slice in slices {
+            let mut remaining = slice;
+            while !remaining.is_empty() {
+                let space = cap - staged;
+                let take = remaining.len().min(space);
+                self.scratch.as_mut_slice()[staged..staged + take]
+                    .copy_from_slice(&remaining[..take]);
+                staged += take;
+                total = total
+                    .checked_add(take as u64)
+                    .ok_or_else(|| invalid("packed direct write length overflow"))?;
+                remaining = &remaining[take..];
+                if staged == cap {
+                    let span = Span {
+                        address: self.scratch.address(),
+                        offset: file_offset,
+                        length: cap,
+                    };
+                    self.ring.transfer(file, &[span], true)?;
+                    file_offset += cap as u64;
+                    staged = 0;
+                }
+            }
+        }
+        if staged > 0 {
+            let padded = staged
+                .checked_next_multiple_of(block)
+                .ok_or_else(|| invalid("packed direct write length overflow"))?;
+            debug_assert!(padded <= cap);
+            self.scratch.as_mut_slice()[staged..padded].fill(0);
+            let span = Span {
+                address: self.scratch.address(),
+                offset: file_offset,
+                length: padded,
+            };
+            self.ring.transfer(file, &[span], true)?;
+        }
+        Ok(total)
+    }
+
+    fn write_packed(
+        &mut self,
+        temporary: PathBuf,
+        path: &Path,
+        header: Header,
+        metadata: &[u8],
+        payloads: &PackedPayload,
+        sync: bool,
+    ) -> std::result::Result<(u64, Header), PublishError> {
+        use std::io::Write as _;
+        #[cfg(any(test, feature = "test-support"))]
+        self.faults.before_io().map_err(Error::carrying)?;
+        let outcome: std::result::Result<u64, PublishError> = (|| {
+            let mut slices: Vec<&[u8]> = Vec::new();
+            slices.push(metadata);
+            match payloads {
+                PackedPayload::Owned(chunks) => {
+                    slices.reserve(chunks.len());
+                    for chunk in chunks {
+                        slices.push(chunk.as_slice());
+                    }
+                }
+                PackedPayload::Pinned(spans) => {
+                    slices.reserve(spans.len());
+                    for &(addr, len) in spans {
+                        // SAFETY: Caller pins the source slabs until `Operation::WritePacked` replies.
+                        slices.push(unsafe { raw_slice(addr, len) });
+                    }
+                }
+            }
+            let (file, total) = match flare_eos::direct_file(&temporary, true) {
+                Ok(file) => {
+                    #[cfg(windows)]
+                    self.ring
+                        .queue
+                        .attach(&file)
+                        .map_err(|e| io_failure("attach packed record writer", e))?;
+                    let total = self.write_direct_slices(&file, &slices)?;
+                    self.trace_direct_write(&file);
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.faults.checkpoint("before_truncate");
+                    file.set_len(total)
+                        .map_err(|e| io_failure("size packed record", e))?;
+                    (file, total)
+                }
+                Err(e) if is_direct_unsupported(&e) => {
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(&temporary)
+                        .map_err(|e| io_failure("create packed record file", e))?;
+                    let mut total = 0u64;
+                    for slice in &slices {
+                        file.write_all(slice)
+                            .map_err(|e| io_failure("write packed record payload", e))?;
+                        total += slice.len() as u64;
+                    }
+                    (file, total)
+                }
+                Err(e) => return Err(io_failure("create packed record file", e).into()),
+            };
+            self.publish(&file, &temporary, path, sync)?;
+            #[cfg(unix)]
+            if let Some(meta) = crate::record::Header::metadata_slice(metadata) {
+                crate::shared::catalog::append_published(path, &file, meta);
+            }
+            Ok(total)
+        })();
+        if outcome.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        outcome.map(|bytes| (bytes, header))
+    }
+
+    fn read_packed(&mut self, id: JobId, offset: u64, length: usize) -> Result<Arc<Vec<u8>>> {
+        use flare_eos::FileReadAt as _;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(gate) = &self.faults.read_gate {
+            gate.wait().map_err(Error::carrying)?;
+        }
+        let reading = reading(&mut self.records, id)?;
+        if reading.header.packed.is_none() {
+            return Err(invalid(format!(
+                "record file {} is not a v4 packed record",
+                reading.path.display()
+            )));
+        }
+        let mut buf = vec![0u8; length];
+        if length > 0 {
+            reading.file.read_exact_at(&mut buf, offset).map_err(|e| {
+                io_failure(format!("read packed record {}", reading.path.display()), e)
+            })?;
+        }
+        Ok(Arc::new(buf))
+    }
+
     fn open(&mut self, id: JobId, path: PathBuf, mut expected: Header) -> Result<(u64, Header)> {
         if self.records.contains_key(&id) {
             return Err(invalid(format!("disk job {} is already open", id.0)));
+        }
+        if expected.packed.is_some() {
+            let mut file = File::open(&path)
+                .map_err(|e| io_failure(format!("open packed record file {}", path.display()), e))?;
+            let meta = Header::read_metadata(&mut file).map_err(|e| {
+                io_failure(format!("read packed record header of {}", path.display()), e)
+            })?;
+            let header = Header::decode(&meta)
+                .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
+            if header != expected {
+                return Err(invalid(format!(
+                    "record file {} has a different header than the indexed record",
+                    path.display()
+                )));
+            }
+            self.records.insert(
+                id,
+                Record::Reading(Reading {
+                    file,
+                    path,
+                    header: header.clone(),
+                    checksums: Vec::new(),
+                }),
+            );
+            return Ok((meta.len() as u64, header));
         }
         let file = flare_eos::direct_file(&path, false)
             .map_err(|error| direct_open_failure("open record file", &path, error))?;
@@ -886,12 +1556,25 @@ impl Worker {
             .queue
             .attach(&file)
             .map_err(|e| io_failure("attach record reader", e))?;
-        let header_span = Span {
-            address: self.scratch.address(),
-            offset: 0,
-            length: HEADER_BYTES,
+        // Prefer reading the 4 KiB header and expected page-checksum segment in one
+        // direct-I/O transfer when the checksums fit in `scratch`; fall back to a
+        // header-only read when `expected` exceeds `MAX_TAIL_PAGES` or the combined
+        // read fails (for example on a truncated file), preserving header diagnostics
+        // and retry I/O errors.
+        let expected_checksum_bytes = (expected.tail_pages <= MAX_TAIL_PAGES)
+            .then(|| usize::try_from(expected.checksum_bytes()).ok())
+            .flatten()
+            .filter(|&bytes| bytes <= CHECKSUM_SCRATCH_BYTES)
+            .unwrap_or(0);
+        let combined = self.scratch_prefix_span(expected_checksum_bytes);
+        let mut bytes = match self.ring.transfer(&file, &[combined], false) {
+            Ok(bytes) => bytes,
+            Err(_) if expected_checksum_bytes > 0 => {
+                let header_only = self.scratch_prefix_span(0);
+                self.ring.transfer(&file, &[header_only], false)?
+            }
+            Err(error) => return Err(error),
         };
-        let mut bytes = self.ring.transfer(&file, &[header_span], false)?;
         let header = Header::decode(&self.scratch.as_slice()[..HEADER_BYTES])
             .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
         check_tail_pages(&header)?;
@@ -904,12 +1587,8 @@ impl Worker {
             )));
         }
         let checksum_bytes = header.checksum_bytes() as usize;
-        if checksum_bytes > 0 {
-            let span = Span {
-                address: self.scratch.address() + HEADER_BYTES,
-                offset: HEADER_BYTES as u64,
-                length: checksum_bytes,
-            };
+        if checksum_bytes > 0 && bytes == HEADER_BYTES as u64 {
+            let span = self.scratch_checksum_span(checksum_bytes);
             bytes += self.ring.transfer(&file, &[span], false)?;
         }
         let segment = &self.scratch.as_slice()[HEADER_BYTES..HEADER_BYTES + checksum_bytes];
@@ -944,12 +1623,22 @@ impl Worker {
             })
             .collect();
         let moved = self.ring.transfer(&reading.file, &spans, false)?;
-        for (page, address) in pages.zip(buffers) {
-            // SAFETY: The caller keeps the slot at `address` valid for
-            // `page_bytes` until this job's reply, and the read into it completed.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(*address as *const u8, page_bytes as usize) };
-            if checksum(bytes) != reading.checksums[page] {
+        self.page_sums.resize(buffers.len(), 0);
+        // SAFETY: The caller keeps every slot in `buffers` valid for
+        // `page_bytes` until this job's reply, and the read into it completed.
+        unsafe {
+            hash_pages_parallel(
+                &self.name,
+                self.parallel_cpus,
+                buffers,
+                page_bytes as usize,
+                &mut self.page_sums,
+                #[cfg(any(test, feature = "test-support"))]
+                &self.faults,
+            );
+        }
+        for ((page, address), &sum) in pages.zip(buffers).zip(&self.page_sums) {
+            if sum != reading.checksums[page] {
                 return Err(invalid(format!(
                     "page record {page} of {} failed checksum verification",
                     reading.path.display()
@@ -1017,6 +1706,34 @@ fn row_spans(header: &Header, buffers: &[usize], packed: bool) -> Result<(Layout
     Ok((layout, spans))
 }
 
+#[derive(Debug)]
+struct PublishError {
+    error: Error,
+    invalidated: bool,
+}
+
+impl PublishError {
+    fn pre_rename(error: Error) -> Self {
+        Self {
+            error,
+            invalidated: false,
+        }
+    }
+
+    fn post_rename(error: Error) -> Self {
+        Self {
+            error,
+            invalidated: true,
+        }
+    }
+}
+
+impl From<Error> for PublishError {
+    fn from(error: Error) -> Self {
+        Self::pre_rename(error)
+    }
+}
+
 fn reply(id: JobId, operation: Operation, window: u32, outcome: Result<u64>) -> Reply {
     let (result, bytes) = match outcome {
         Ok(bytes) => (Ok(()), bytes),
@@ -1027,9 +1744,27 @@ fn reply(id: JobId, operation: Operation, window: u32, outcome: Result<u64>) -> 
         operation,
         window,
         result,
+        invalidated: false,
         bytes,
         elapsed: std::time::Duration::ZERO,
         header: None,
+        payload: None,
+    }
+}
+
+fn reply_publish(
+    id: JobId,
+    operation: Operation,
+    window: u32,
+    outcome: std::result::Result<u64, PublishError>,
+) -> Reply {
+    match outcome {
+        Ok(bytes) => reply(id, operation, window, Ok(bytes)),
+        Err(PublishError { error, invalidated }) => {
+            let mut done = reply(id, operation, window, Err(error));
+            done.invalidated = invalidated;
+            done
+        }
     }
 }
 
@@ -1079,8 +1814,31 @@ fn page_range(header: &Header, first: u32, count: usize) -> Result<std::ops::Ran
     Ok(first as usize..end)
 }
 
+unsafe fn raw_slice<'a>(addr: usize, len: usize) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `addr..addr + len` is readable for `'a`.
+        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
+    }
+}
+
+fn is_direct_unsupported(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EINVAL)
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            error.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        )
+    }
+}
+
 fn direct_open_failure(action: &str, path: &Path, error: io::Error) -> Error {
-    if error.raw_os_error() == Some(libc::EINVAL) {
+    if is_direct_unsupported(&error) {
         return invalid(format!(
             "{action} {}: the filesystem refuses direct I/O (O_DIRECT)",
             path.display()
@@ -1093,14 +1851,17 @@ fn direct_open_failure(action: &str, path: &Path, error: io::Error) -> Error {
 #[cfg(target_os = "linux")]
 fn preallocate(file: &File, length: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // SAFETY: The descriptor is open for the call.
-    if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length as libc::off_t) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(()),
-        _ => Err(error),
+    loop {
+        // SAFETY: The descriptor is open for the call.
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length as libc::off_t) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(()),
+            _ => return Err(error),
+        }
     }
 }
 
@@ -1110,17 +1871,28 @@ fn preallocate(_file: &File, _length: u64) -> io::Result<()> {
 }
 
 fn truncate(path: &Path, length: u64) -> Result<u64> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .open(path)
-        .and_then(|file| file.set_len(length))
-        .map(|()| 0)
         .map_err(|error| {
             io_failure(
                 format!("truncate record file {} to {length} bytes", path.display()),
                 error,
             )
-        })
+        })?;
+    #[cfg(unix)]
+    let old_meta = file.metadata().ok();
+    file.set_len(length).map_err(|error| {
+        io_failure(
+            format!("truncate record file {} to {length} bytes", path.display()),
+            error,
+        )
+    })?;
+    #[cfg(unix)]
+    if let (Some(old), Ok(new)) = (old_meta, file.metadata()) {
+        crate::shared::catalog::append_stat_update(path, &old, &new);
+    }
+    Ok(0)
 }
 
 fn unlink(path: &Path) -> Result<u64> {
@@ -1140,6 +1912,11 @@ pub struct Span {
     pub address: usize,
     pub offset: u64,
     pub length: usize,
+}
+impl Span {
+    fn aligned(&self) -> bool {
+        aligned(self.address as u64) && aligned(self.offset) && aligned(self.length as u64)
+    }
 }
 
 /// A span piece of at most [`CHUNK_BYTES`], the unit the ring carries.
@@ -1189,6 +1966,8 @@ struct Ring {
     /// entries it never consumed stay in the submission queue and their slots
     /// stay reserved until the ring is dropped.
     broken: Option<String>,
+    #[cfg(test)]
+    submitted_chunks: usize,
 }
 
 #[cfg(unix)]
@@ -1201,6 +1980,8 @@ impl Ring {
             slots: vec![Chunk::default(); RING_DEPTH],
             free: (0..RING_DEPTH).collect(),
             broken: None,
+            #[cfg(test)]
+            submitted_chunks: 0,
         })
     }
 
@@ -1209,6 +1990,16 @@ impl Ring {
     /// completed, so the caller's buffers are quiescent whatever the outcome.
     /// An undrainable ring retains the call and its buffers through shutdown.
     fn transfer(&mut self, file: &File, spans: &[Span], write: bool) -> Result<u64> {
+        self.transfer_until(file, spans, write, None)
+    }
+
+    fn transfer_until(
+        &mut self,
+        file: &File,
+        spans: &[Span],
+        write: bool,
+        required_end: Option<u64>,
+    ) -> Result<u64> {
         if let Some(reason) = &self.broken {
             return Err(invalid(format!(
                 "disk thread ring failed earlier: {reason}"
@@ -1233,13 +2024,22 @@ impl Ring {
             index: 0,
             done: 0,
         };
+        let mut retries = std::collections::VecDeque::new();
         let mut pending = chunks.next();
         let mut moved = 0u64;
         let mut failure: Option<Error> = None;
         loop {
             while failure.is_none() {
-                let Some(chunk) = pending else { break };
-                let Some(slot) = self.free.pop() else { break };
+                let Some(chunk) = retries.pop_front().or_else(|| pending.take()) else {
+                    break;
+                };
+                if pending.is_none() {
+                    pending = chunks.next();
+                }
+                let Some(slot) = self.free.pop() else {
+                    retries.push_front(chunk);
+                    break;
+                };
                 let entry = if write {
                     opcode::Write::new(fd, chunk.address as *const u8, chunk.length)
                         .offset(chunk.offset)
@@ -1266,9 +2066,14 @@ impl Ring {
                     break;
                 }
                 self.slots[slot] = chunk;
-                pending = chunks.next();
+                #[cfg(test)]
+                {
+                    self.submitted_chunks += 1;
+                }
             }
-            if self.free.len() == RING_DEPTH && (pending.is_none() || failure.is_some()) {
+            if self.free.len() == RING_DEPTH
+                && ((retries.is_empty() && pending.is_none()) || failure.is_some())
+            {
                 break;
             }
             match self.ring.submit_and_wait(1) {
@@ -1281,7 +2086,11 @@ impl Ring {
                 let chunk = self.slots[slot];
                 self.free.push(slot);
                 let result = completion.result();
-                if result < 0 {
+                if result == -libc::EINTR {
+                    if failure.is_none() {
+                        retries.push_back(chunk);
+                    }
+                } else if result < 0 {
                     failure.get_or_insert_with(|| {
                         io_failure(
                             format!(
@@ -1291,15 +2100,30 @@ impl Ring {
                             io::Error::from_raw_os_error(-result),
                         )
                     });
-                } else if result as u32 != chunk.length {
-                    failure.get_or_insert_with(|| {
-                        invalid(format!(
-                            "short direct {verb} of {result} bytes at file offset {}; {} were requested",
-                            chunk.offset, chunk.length
-                        ))
-                    });
                 } else {
-                    moved += chunk.length as u64;
+                    let done = result as u64;
+                    let needed = required_end.map_or(u64::from(chunk.length), |end| {
+                        end.saturating_sub(chunk.offset).min(chunk.length.into())
+                    });
+                    if done >= needed {
+                        moved += done;
+                    } else if done > 0 && done.is_multiple_of(BLOCK_BYTES) {
+                        moved += done;
+                        if failure.is_none() {
+                            retries.push_back(Chunk {
+                                offset: chunk.offset + done,
+                                address: chunk.address + done as usize,
+                                length: chunk.length - result as u32,
+                            });
+                        }
+                    } else {
+                        failure.get_or_insert_with(|| {
+                            invalid(format!(
+                                "short direct {verb} of {result} bytes at file offset {}; {} were requested",
+                                chunk.offset, chunk.length
+                            ))
+                        });
+                    }
                 }
             }
         }
@@ -1345,6 +2169,8 @@ struct Ring {
     queue: flare_eos::completion::Queue,
     slots: Vec<Chunk>,
     free: Vec<usize>,
+    #[cfg(test)]
+    submitted_chunks: usize,
 }
 
 #[cfg(windows)]
@@ -1355,6 +2181,8 @@ impl Ring {
                 .map_err(|e| io_failure("create disk completion port", e))?,
             slots: vec![Chunk::default(); RING_DEPTH],
             free: (0..RING_DEPTH).collect(),
+            #[cfg(test)]
+            submitted_chunks: 0,
         })
     }
 
@@ -1385,6 +2213,10 @@ impl Ring {
                 } {
                     Ok(()) => {
                         self.slots[slot] = chunk;
+                        #[cfg(test)]
+                        {
+                            self.submitted_chunks += 1;
+                        }
                         pending = chunks.next();
                     }
                     Err(error) => {
@@ -1562,6 +2394,10 @@ impl ReadAhead {
             return Err(invalid("read-ahead range is not block aligned"));
         }
         let ring = Ring::new()?;
+        #[cfg(windows)]
+        ring.queue
+            .attach(&file)
+            .map_err(|e| io_failure("attach read-ahead file", e))?;
         let (free, recycled) = mpsc::channel::<AlignedBuffer>();
         let (sender, blocks) = mpsc::channel::<Result<AheadBlock>>();
         let count = AHEAD_BLOCKS.min(((end - start) as usize).div_ceil(AHEAD_BLOCK_BYTES).max(1));
@@ -1700,6 +2536,37 @@ mod tests {
         io::{Seek, SeekFrom, Write as _},
         time::{Duration, Instant, SystemTime},
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn packed_final_read_accepts_only_a_complete_logical_window() {
+        let Some(directory) = test_directory("packed-final-window") else {
+            return;
+        };
+        let path = directory.join("row");
+        let file_bytes: Vec<_> = (0..7180).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &file_bytes).unwrap();
+        let file = Arc::new(flare_eos::direct_file(&path, false).unwrap());
+        let thread = DiskThread::start("packed-final-window").unwrap();
+        let output = AlignedBuffer::new(4096).unwrap();
+        let required = file_bytes.len() - 4096;
+        for length in [required, required + 1] {
+            thread
+                .submit(Job::ReadRecord {
+                    id: JobId(1),
+                    file: file.clone(),
+                    span: Span {
+                        address: output.address(),
+                        offset: 4096,
+                        length,
+                    },
+                })
+                .unwrap();
+            let result = wait(&thread, 1).pop().unwrap().result;
+            assert_eq!(result.is_ok(), length == required, "{result:?}");
+        }
+        assert_eq!(&output.as_slice()[..required], &file_bytes[4096..]);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2839,6 +3706,7 @@ mod tests {
         drain_completions(0, |_| panic!("an empty drain must not wait"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn direct_open_failure_names_a_filesystem_refusing_direct_io() {
         let path = Path::new("/records/example.ckpt");
@@ -3121,5 +3989,1002 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn open_reads_header_and_checksums_in_one_transfer() {
+        let Some(directory) = test_directory("single-open") else {
+            return;
+        };
+        let multi_key = PrefixKey {
+            consumed_tokens: 64 * 8,
+            digest: [11; 16],
+        };
+        let multi_header = header(multi_key, 8);
+        let page_bytes = multi_header.page_record_bytes() as usize;
+        let row_bytes = multi_header.row_record_bytes() as usize;
+        let pages: Vec<AlignedBuffer> = (0..8u8)
+            .map(|index| buffer(page_bytes, index.wrapping_mul(13) + 5))
+            .collect();
+        let row = buffer(row_bytes, 42);
+        let multi_path = directory.join(file_name(&multi_key));
+        let zero_key = PrefixKey {
+            consumed_tokens: 32,
+            digest: [12; 16],
+        };
+        let zero_header = header(zero_key, 0);
+        let zero_path = directory.join(file_name(&zero_key));
+
+        let mut writer = Worker::new(
+            "open-test",
+            Ring::new().unwrap(),
+            AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES).unwrap(),
+            Faults::default(),
+        );
+        writer
+            .create(
+                JobId(1),
+                directory.join(temporary_name(&multi_key)),
+                multi_header.clone(),
+                true,
+                None,
+                Some(Default::default()),
+            )
+            .unwrap();
+        let page_addrs: Vec<_> = pages.iter().map(AlignedBuffer::address).collect();
+        writer.write_pages(JobId(1), 0, &page_addrs).unwrap();
+        let row_addrs: Vec<_> = (0..multi_header.layout().unwrap().row_slots())
+            .map(|i| row.address() + i * page_bytes)
+            .collect();
+        writer.write_row(JobId(1), &row_addrs).unwrap();
+        let (_, committed_multi) = writer.commit(JobId(1), &multi_path, false).unwrap();
+
+        writer
+            .create(
+                JobId(2),
+                directory.join(temporary_name(&zero_key)),
+                zero_header.clone(),
+                true,
+                None,
+                Some(Default::default()),
+            )
+            .unwrap();
+        writer.write_row(JobId(2), &row_addrs).unwrap();
+        let (_, committed_zero) = writer.commit(JobId(2), &zero_path, false).unwrap();
+
+        // Multi-page open submits one contiguous direct-I/O chunk for header + checksums.
+        writer.ring.submitted_chunks = 0;
+        let (bytes, opened) = writer
+            .open(JobId(10), multi_path, multi_header.clone())
+            .unwrap();
+        assert_eq!(writer.ring.submitted_chunks, 1);
+        assert_eq!(bytes, 2 * HEADER_BYTES as u64);
+        assert_eq!(opened, committed_multi);
+        writer.close(JobId(10)).unwrap();
+
+        // Zero-page open submits one direct-I/O chunk for the header block alone.
+        writer.ring.submitted_chunks = 0;
+        let (bytes, opened) = writer
+            .open(JobId(11), zero_path, zero_header)
+            .unwrap();
+        assert_eq!(writer.ring.submitted_chunks, 1);
+        assert_eq!(bytes, HEADER_BYTES as u64);
+        assert_eq!(opened, committed_zero);
+        writer.close(JobId(11)).unwrap();
+
+        // File truncated after a valid header retries the block-aligned remainder to confirm
+        // EOF, then falls back to reading the header block and fails reading checksums (4 chunks).
+        let truncated = directory.join("truncated.ckpt");
+        fs::write(&truncated, committed_multi.encode().unwrap()).unwrap();
+        writer.ring.submitted_chunks = 0;
+        let err = writer
+            .open(JobId(12), truncated, multi_header)
+            .unwrap_err();
+        assert!(err.to_string().contains("short direct read"), "{err}");
+        assert_eq!(writer.ring.submitted_chunks, 4);
+
+        drop(writer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn parallel_page_checksums_match_serial_and_fall_back_on_helper_failure() {
+        let page_bytes = 8192;
+        let max_pages = 65usize;
+        let pages: Vec<AlignedBuffer> = (0..max_pages)
+            .map(|i| buffer(page_bytes, (i as u8).wrapping_mul(19).wrapping_add(3)))
+            .collect();
+        let addrs: Vec<usize> = pages.iter().map(AlignedBuffer::address).collect();
+        let expected: Vec<u64> = pages.iter().map(|p| checksum(p.as_slice())).collect();
+        let default_faults = Faults::default();
+
+        for count in 0..=max_pages {
+            let mut parallel = vec![0xdead_beef_cafe_f00du64; count];
+            // SAFETY: `pages` stay alive and unchanged for the duration of `hash_pages_parallel`.
+            unsafe {
+                hash_pages_parallel(
+                    "xxh3-test",
+                    MAX_HASH_THREADS,
+                    &addrs[..count],
+                    page_bytes,
+                    &mut parallel,
+                    &default_faults,
+                );
+            }
+            assert_eq!(parallel, expected[..count], "mismatch at batch size {count}");
+        }
+
+        // Helper-spawn failure and mid-batch helper panic must recompute uncompleted
+        // partitions inline rather than failing or leaving stale output values.
+        for (fail_spawn, panic_helper) in [(true, 0usize), (false, 2usize)] {
+            let faults = Faults::default();
+            faults.fail_hash_spawn.store(fail_spawn, Ordering::Release);
+            faults
+                .panic_hash_helper
+                .store(panic_helper, Ordering::Release);
+            let mut out = vec![0xdead_beef_cafe_f00du64; 12];
+            // SAFETY: `pages` stay alive and unchanged for the duration of `hash_pages_scoped`.
+            unsafe {
+                hash_pages_scoped(
+                    "fault-xxh3",
+                    &addrs[..12],
+                    page_bytes,
+                    &mut out,
+                    MAX_HASH_THREADS,
+                    &faults,
+                );
+            }
+            assert_eq!(out, expected[..12]);
+        }
+
+        // Exercise `Faults` injection end-to-end through `DiskThread::start_with_faults`.
+        if let Some(directory) = test_directory("xxh3-fault-thread") {
+            let key = PrefixKey {
+                consumed_tokens: 64 * 12,
+                digest: [29; 16],
+            };
+            let hdr = header(key, 12);
+            let rec_page_bytes = hdr.page_record_bytes() as usize;
+            let rec_pages: Vec<AlignedBuffer> = (0..12u8)
+                .map(|i| buffer(rec_page_bytes, i.wrapping_mul(23).wrapping_add(7)))
+                .collect();
+            let rec_addrs: Vec<usize> = rec_pages.iter().map(AlignedBuffer::address).collect();
+            let dst_pages: Vec<AlignedBuffer> = (0..12)
+                .map(|_| buffer(rec_page_bytes, 0))
+                .collect();
+            let dst_addrs: Vec<usize> = dst_pages.iter().map(AlignedBuffer::address).collect();
+            let path = directory.join(file_name(&key));
+
+            let faults = Faults::default();
+            faults.fail_hash_spawn.store(true, Ordering::Release);
+            let mut disk = DiskThread::start_with_faults("xxh3-fault", faults.clone()).unwrap();
+            disk.submit(Job::Create {
+                id: JobId(1),
+                temporary: directory.join(temporary_name(&key)),
+                header: hdr,
+                row: false,
+                sums: None,
+                replication: Some(Default::default()),
+            })
+            .unwrap();
+            disk.submit(Job::WritePages {
+                id: JobId(1),
+                window: 0,
+                first: 0,
+                buffers: rec_addrs,
+            })
+            .unwrap();
+            disk.submit(Job::Commit {
+                id: JobId(1),
+                path: path.clone(),
+                sync: false,
+            })
+            .unwrap();
+            let replies = wait(&disk, 3);
+            for r in &replies {
+                succeeded(r);
+            }
+            let committed = replies[2].header.clone().unwrap();
+
+            faults.fail_hash_spawn.store(false, Ordering::Release);
+            faults.panic_hash_helper.store(2, Ordering::Release);
+            disk.submit(Job::Open {
+                id: JobId(2),
+                path,
+                expected: committed,
+            })
+            .unwrap();
+            disk.submit(Job::ReadPages {
+                id: JobId(2),
+                window: 0,
+                first: 0,
+                buffers: dst_addrs,
+            })
+            .unwrap();
+            disk.submit(Job::Close { id: JobId(2) }).unwrap();
+            for r in wait(&disk, 3) {
+                succeeded(&r);
+            }
+            for (src, dst) in rec_pages.iter().zip(&dst_pages) {
+                assert_eq!(src.as_slice(), dst.as_slice());
+            }
+            disk.close().unwrap();
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    fn packed_fixture(
+        key: PrefixKey,
+        page_lengths: &[usize],
+        row_length: Option<usize>,
+    ) -> (Header, Vec<u8>, Vec<Vec<u8>>) {
+        packed_fixture_with_parent(key, None, page_lengths, row_length)
+    }
+
+    fn packed_fixture_with_parent(
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        page_lengths: &[usize],
+        row_length: Option<usize>,
+    ) -> (Header, Vec<u8>, Vec<Vec<u8>>) {
+        use crate::shared::wire::{
+            PackedOffer, PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+        let geometry = [geometry(
+            64,
+            &[("k", 8192), ("v", 8192), ("sel", 100)],
+            10_000,
+        )];
+        let base = Header::new(
+            &geometry,
+            [1; 32],
+            [2; 16],
+            key,
+            parent,
+            [3; 16],
+            page_lengths.len() as u32,
+            SystemTime::now(),
+        )
+        .unwrap();
+        let first_page = parent.map_or(0, |p| p.consumed_tokens / base.page_tokens);
+        let rank = &base.ranks[0];
+        let cap = page_lengths.len() + usize::from(row_length.is_some());
+        let mut units = Vec::with_capacity(cap);
+        let mut chunks = Vec::with_capacity(cap);
+        let mut push_unit = |kind: Kind,
+                             logical_index: u64,
+                             original_length: u64,
+                             crc_mask: u32,
+                             payload: Vec<u8>| {
+            let crc = crc32fast::hash(&payload);
+            units.push(PackedUnit {
+                kind: kind as i32,
+                logical_index,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x42; 32],
+                original_length,
+                stored_length: payload.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc,
+                original_crc: crc ^ crc_mask,
+                raw_xxh3: 0,
+            });
+            chunks.push(payload);
+        };
+        for (index, &len) in page_lengths.iter().enumerate() {
+            let payload = (0..len)
+                .map(|i| ((i.wrapping_mul(37) ^ index.wrapping_mul(13)) & 0xff) as u8)
+                .collect();
+            push_unit(
+                Kind::Page,
+                first_page + index as u64,
+                rank.page_record_bytes(),
+                0x55aa_55aa,
+                payload,
+            );
+        }
+        if let Some(len) = row_length {
+            let payload = (0..len)
+                .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) & 0xff) as u8)
+                .collect();
+            push_unit(
+                Kind::Row,
+                0,
+                rank.row_record_bytes(),
+                0xaa55_aa55,
+                payload,
+            );
+        }
+        let packed = base
+            .with_packed(PackedOffer { first_page, units })
+            .unwrap();
+        let metadata = packed.packed_metadata().unwrap();
+        (packed, metadata, chunks)
+    }
+
+    fn flatten_packed(meta: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+        meta.iter()
+            .copied()
+            .chain(chunks.iter().flatten().copied())
+            .collect()
+    }
+
+    fn scan_dir(guard: &crate::record::DirectoryLock, header: &Header) -> Vec<crate::record::Scanned> {
+        crate::record::scan(
+            guard,
+            &header.identity,
+            &header.fingerprint,
+            header.page_tokens,
+            &header.ranks,
+        )
+        .unwrap()
+    }
+
+    fn submit_packed(
+        disk: &mut DiskThread,
+        id: u64,
+        dir: &Path,
+        header: Header,
+        metadata: Vec<u8>,
+        payloads: PackedPayload,
+    ) -> Reply {
+        let key = header.key;
+        disk.submit(Job::WritePacked {
+            id: JobId(id),
+            temporary: dir.join(temporary_name(&key)),
+            path: dir.join(file_name(&key)),
+            header,
+            metadata,
+            payloads,
+            sync: true,
+        })
+        .unwrap();
+        wait(disk, 1).pop().unwrap()
+    }
+
+    fn assert_file_bytes(path: &Path, expected: &[u8]) {
+        assert_eq!(fs::metadata(path).unwrap().len(), expected.len() as u64);
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn write_packed_uses_direct_io_and_truncates_unaligned_v4_records() {
+        let Some(directory) = test_directory("write-packed-direct") else {
+            return;
+        };
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let disk_full = directory.join("disk-full");
+        let mut disk = DiskThread::start_with_faults(
+            "write-packed-direct",
+            Faults {
+                trace: Some(trace.clone()),
+                disk_full: Some(disk_full.clone()),
+                ..Faults::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Owned multi-scratch payload (> 1 MiB) ending between 4 KiB boundaries.
+        let large_key = PrefixKey {
+            consumed_tokens: 64 * 60,
+            digest: [41; 16],
+        };
+        let large_lengths = vec![20_001usize; 60];
+        let (large_header, large_meta, large_chunks) =
+            packed_fixture(large_key, &large_lengths, Some(3_333));
+        let large_expected = flatten_packed(&large_meta, &large_chunks);
+        assert!(
+            !aligned(large_expected.len() as u64),
+            "expected unaligned v4 record length"
+        );
+        assert!(
+            large_expected.len() > HEADER_BYTES + CHECKSUM_SCRATCH_BYTES,
+            "expected multi-scratch payload"
+        );
+        let large_path = directory.join(file_name(&large_key));
+        let written = succeeded(&submit_packed(
+            &mut disk,
+            1,
+            &directory,
+            large_header.clone(),
+            large_meta,
+            PackedPayload::Owned(large_chunks),
+        ));
+        assert_eq!(written, large_expected.len() as u64);
+        assert_file_bytes(&large_path, &large_expected);
+        #[cfg(unix)]
+        assert!(
+            trace.lock().unwrap().contains(&b'w'),
+            "expected direct O_DIRECT write in WritePacked(Owned): {:?}",
+            trace.lock().unwrap()
+        );
+
+        // 2. Pinned payload with unaligned addresses and lengths, plus ReadPacked + row-less truncation + scan recovery.
+        trace.lock().unwrap().clear();
+        let pinned_key = PrefixKey {
+            consumed_tokens: 64 * 2,
+            digest: [42; 16],
+        };
+        let (pinned_header, pinned_meta, pinned_chunks) =
+            packed_fixture(pinned_key, &[731, 5_133], Some(1_919));
+        let mut pinned_backing = vec![0xeeu8; 3];
+        let mut pinned_spans = Vec::new();
+        for chunk in &pinned_chunks {
+            let start = pinned_backing.len();
+            pinned_backing.extend_from_slice(chunk);
+            pinned_spans.push((start, chunk.len()));
+        }
+        let base_ptr = pinned_backing.as_ptr() as usize;
+        let spans: Vec<(usize, usize)> = pinned_spans
+            .iter()
+            .map(|&(off, len)| (base_ptr + off, len))
+            .collect();
+        let pinned_expected = flatten_packed(&pinned_meta, &pinned_chunks);
+        assert!(!aligned(pinned_expected.len() as u64));
+        let pinned_path = directory.join(file_name(&pinned_key));
+        let written = succeeded(&submit_packed(
+            &mut disk,
+            2,
+            &directory,
+            pinned_header.clone(),
+            pinned_meta,
+            PackedPayload::Pinned(spans),
+        ));
+        drop(pinned_backing);
+        assert_eq!(written, pinned_expected.len() as u64);
+        assert_file_bytes(&pinned_path, &pinned_expected);
+        #[cfg(unix)]
+        assert!(
+            trace.lock().unwrap().contains(&b'w'),
+            "expected direct O_DIRECT write in WritePacked(Pinned): {:?}",
+            trace.lock().unwrap()
+        );
+
+        // Open and read back packed payloads, verifying exact bytes and CRCs.
+        disk.submit(Job::Open {
+            id: JobId(3),
+            path: pinned_path.clone(),
+            expected: pinned_header.clone(),
+        })
+        .unwrap();
+        let payload_len = pinned_expected.len() - pinned_header.page_segment as usize;
+        disk.submit(Job::ReadPacked {
+            id: JobId(3),
+            window: 0,
+            offset: pinned_header.page_segment,
+            length: payload_len,
+        })
+        .unwrap();
+        disk.submit(Job::Close { id: JobId(3) }).unwrap();
+        let replies = wait(&disk, 3);
+        for r in &replies {
+            succeeded(r);
+        }
+        let read_back = replies[1].payload.as_ref().unwrap();
+        assert_eq!(
+            read_back.as_slice(),
+            &pinned_expected[pinned_header.page_segment as usize..]
+        );
+
+        // Write a child whose parent is `pinned_key` so truncating `pinned_key` exercises
+        // recovery of a page-only ancestor with a surviving child.
+        let child_key = PrefixKey {
+            consumed_tokens: 64 * 3,
+            digest: [44; 16],
+        };
+        let (child_header, child_meta, child_chunks) =
+            packed_fixture_with_parent(child_key, Some(pinned_key), &[913], Some(617));
+        succeeded(&submit_packed(
+            &mut disk,
+            4,
+            &directory,
+            child_header,
+            child_meta,
+            PackedPayload::Owned(child_chunks),
+        ));
+
+        // Scan recovers all three records at exact logical lengths.
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let scanned = scan_dir(&guard, &pinned_header);
+        assert_eq!(scanned.len(), 3);
+        assert!(scanned.iter().all(|s| s.row));
+
+        // Row-less truncation on an ancestor with a retained child recovers cleanly as page-only.
+        disk.submit(Job::Truncate {
+            id: JobId(5),
+            path: pinned_path.clone(),
+            length: pinned_header.row_segment,
+        })
+        .unwrap();
+        succeeded(&wait(&disk, 1)[0]);
+        assert_eq!(
+            fs::metadata(&pinned_path).unwrap().len(),
+            pinned_header.row_segment
+        );
+        let scanned_after = scan_dir(&guard, &pinned_header);
+        assert_eq!(scanned_after.len(), 3);
+        let truncated = scanned_after
+            .iter()
+            .find(|s| s.header.key == pinned_key)
+            .expect("row-less packed ancestor recovered alongside its child");
+        assert!(!truncated.row);
+        assert_eq!(truncated.bytes, pinned_header.row_segment);
+        assert!(
+            scanned_after
+                .iter()
+                .any(|s| s.header.key == child_key && s.row)
+        );
+
+        // Truncating a standalone childless leaf drops its row; `record::scan` prunes the orphan.
+        disk.submit(Job::Truncate {
+            id: JobId(6),
+            path: large_path.clone(),
+            length: large_header.row_segment,
+        })
+        .unwrap();
+        succeeded(&wait(&disk, 1)[0]);
+        assert_eq!(
+            fs::metadata(&large_path).unwrap().len(),
+            large_header.row_segment
+        );
+        let scanned_after_orphan = scan_dir(&guard, &pinned_header);
+        assert_eq!(scanned_after_orphan.len(), 2);
+        assert!(
+            !scanned_after_orphan
+                .iter()
+                .any(|s| s.header.key == large_key)
+        );
+        assert!(
+            !large_path.exists(),
+            "orphan page-only leaf should be removed by record::scan"
+        );
+
+        // Fault before I/O removes temporary file and publishes nothing.
+        fs::write(&disk_full, b"full").unwrap();
+        let failed_key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [43; 16],
+        };
+        let (failed_header, failed_meta, failed_chunks) =
+            packed_fixture(failed_key, &[517], Some(311));
+        let failed_tmp = directory.join(temporary_name(&failed_key));
+        let failed_path = directory.join(file_name(&failed_key));
+        let failed_reply = submit_packed(
+            &mut disk,
+            7,
+            &directory,
+            failed_header,
+            failed_meta,
+            PackedPayload::Owned(failed_chunks),
+        );
+        let _ = failed(&failed_reply);
+        assert!(!failed_reply.invalidated);
+        assert!(!failed_tmp.exists());
+        assert!(!failed_path.exists());
+
+        drop(guard);
+        disk.close().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn post_rename_dir_sync_failure_marks_reply_invalidated() {
+        let Some(directory) = test_directory("dir-sync-invalidated") else {
+            return;
+        };
+        let fail_dir_sync = directory.join("fail-dir-sync");
+        let disk_full = directory.join("disk-full");
+        let mut disk = DiskThread::start_with_faults(
+            "dir-sync-invalidated",
+            Faults {
+                disk_full: Some(disk_full.clone()),
+                fail_dir_sync: Some(fail_dir_sync.clone()),
+                ..Faults::default()
+            },
+        )
+        .unwrap();
+
+        let key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [49; 16],
+        };
+        let (initial_header, initial_meta, initial_chunks) =
+            packed_fixture(key, &[613], Some(419));
+        let path = directory.join(file_name(&key));
+        let temporary = directory.join(temporary_name(&key));
+        let initial_reply = submit_packed(
+            &mut disk,
+            1,
+            &directory,
+            initial_header.clone(),
+            initial_meta.clone(),
+            PackedPayload::Owned(initial_chunks.clone()),
+        );
+        succeeded(&initial_reply);
+        assert!(!initial_reply.invalidated);
+        let original_bytes = fs::read(&path).unwrap();
+
+        // Pre-rename failure leaves the prior file intact and `invalidated == false`.
+        fs::write(&disk_full, b"full").unwrap();
+        let pre_reply = submit_packed(
+            &mut disk,
+            2,
+            &directory,
+            initial_header.clone(),
+            initial_meta.clone(),
+            PackedPayload::Owned(initial_chunks.clone()),
+        );
+        let _ = failed(&pre_reply);
+        assert!(!pre_reply.invalidated);
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        fs::remove_file(&disk_full).unwrap();
+
+        // Post-rename dir-sync failure on replacement removes the destination and sets `invalidated`.
+        fs::write(&fail_dir_sync, b"fail").unwrap();
+        let post_reply = submit_packed(
+            &mut disk,
+            3,
+            &directory,
+            initial_header,
+            initial_meta,
+            PackedPayload::Owned(initial_chunks),
+        );
+        let _ = failed(&post_reply);
+        assert!(post_reply.invalidated);
+        assert!(!path.exists());
+        assert!(!temporary.exists());
+
+        #[cfg(unix)]
+        {
+            // Also verify `Job::WriteRecord` propagates post-rename invalidation.
+            fs::remove_file(&fail_dir_sync).unwrap();
+            let wr_key = PrefixKey {
+                consumed_tokens: 64,
+                digest: [50; 16],
+            };
+            let (_wr_header, wr_meta, wr_chunks) = packed_fixture(wr_key, &[521], Some(337));
+            let wr_bytes = flatten_packed(&wr_meta, &wr_chunks);
+            let wr_path = directory.join(file_name(&wr_key));
+            let wr_tmp = directory.join(temporary_name(&wr_key));
+            disk.submit(Job::write_record(
+                JobId(4),
+                wr_tmp.clone(),
+                0,
+                &wr_bytes,
+                Some((wr_path.clone(), wr_bytes.len() as u64)),
+            ))
+            .unwrap();
+            succeeded(&wait(&disk, 1)[0]);
+            assert!(wr_path.exists());
+
+            fs::write(&fail_dir_sync, b"fail").unwrap();
+            disk.submit(Job::write_record(
+                JobId(5),
+                wr_tmp.clone(),
+                0,
+                &wr_bytes,
+                Some((wr_path.clone(), wr_bytes.len() as u64)),
+            ))
+            .unwrap();
+            let wr_reply = wait(&disk, 1).pop().unwrap();
+            let _ = failed(&wr_reply);
+            assert!(wr_reply.invalidated);
+            assert!(!wr_path.exists());
+        }
+
+        disk.close().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_record_whole_unaligned_uses_direct_io_and_partial_preserves_neighbors() {
+        let Some(directory) = test_directory("write-record-unaligned") else {
+            return;
+        };
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut disk = DiskThread::start_with_faults(
+            "write-record-unaligned",
+            Faults {
+                trace: Some(trace.clone()),
+                ..Faults::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Aligned buffer address with unaligned v4 length (exercises aligned prefix + zero-padded owned tail).
+        let aligned_key = PrefixKey {
+            consumed_tokens: 64 * 2,
+            digest: [51; 16],
+        };
+        let (aligned_header, aligned_meta, aligned_chunks) =
+            packed_fixture(aligned_key, &[4_096, 1_234], Some(987));
+        let aligned_bytes = flatten_packed(&aligned_meta, &aligned_chunks);
+        assert!(!aligned(aligned_bytes.len() as u64));
+        let mut arena_buf = AlignedBuffer::new(
+            aligned_bytes
+                .len()
+                .checked_next_multiple_of(BLOCK_BYTES as usize)
+                .unwrap(),
+        )
+        .unwrap();
+        // Poison the trailing bytes in the caller's buffer so any out-of-slice read would be caught.
+        arena_buf.as_mut_slice().fill(0xa5);
+        arena_buf.as_mut_slice()[..aligned_bytes.len()].copy_from_slice(&aligned_bytes);
+        let aligned_path = directory.join(file_name(&aligned_key));
+        disk.submit(Job::write_record(
+            JobId(1),
+            directory.join(temporary_name(&aligned_key)),
+            0,
+            &arena_buf.as_slice()[..aligned_bytes.len()],
+            Some((aligned_path.clone(), aligned_bytes.len() as u64)),
+        ))
+        .unwrap();
+        let written = succeeded(&wait(&disk, 1)[0]);
+        assert_eq!(written, aligned_bytes.len() as u64);
+        assert_file_bytes(&aligned_path, &aligned_bytes);
+        assert!(
+            trace.lock().unwrap().contains(&b'w'),
+            "expected direct O_DIRECT write for aligned-base whole v4 record: {:?}",
+            trace.lock().unwrap()
+        );
+
+        // 2. Unaligned caller address with unaligned v4 length (exercises staged direct slices).
+        trace.lock().unwrap().clear();
+        let unaligned_key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [52; 16],
+        };
+        let (_unaligned_header, unaligned_meta, unaligned_chunks) =
+            packed_fixture(unaligned_key, &[777], Some(555));
+        let unaligned_bytes = flatten_packed(&unaligned_meta, &unaligned_chunks);
+        let mut shifted = vec![0x33u8; 5];
+        shifted.extend_from_slice(&unaligned_bytes);
+        let unaligned_slice = &shifted[5..];
+        let unaligned_path = directory.join(file_name(&unaligned_key));
+        disk.submit(Job::write_record(
+            JobId(2),
+            directory.join(temporary_name(&unaligned_key)),
+            0,
+            unaligned_slice,
+            Some((unaligned_path.clone(), unaligned_bytes.len() as u64)),
+        ))
+        .unwrap();
+        let written = succeeded(&wait(&disk, 1)[0]);
+        assert_eq!(written, unaligned_bytes.len() as u64);
+        assert_file_bytes(&unaligned_path, &unaligned_bytes);
+        assert!(
+            trace.lock().unwrap().contains(&b'w'),
+            "expected direct O_DIRECT write for unaligned-base whole v4 record: {:?}",
+            trace.lock().unwrap()
+        );
+
+        // Scan recovers both records at exact v4 lengths.
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        assert_eq!(scan_dir(&guard, &aligned_header).len(), 2);
+        drop(guard);
+
+        // 3. Partial unaligned streaming writes must NOT round up and overwrite adjacent windows.
+        let partial_tmp = directory.join("partial.tmp");
+        let second_win = vec![0xbbu8; 600];
+        let first_win = vec![0xaau8; 300];
+        disk.submit(Job::write_record(
+            JobId(3),
+            partial_tmp.clone(),
+            4096 + 300,
+            &second_win,
+            None,
+        ))
+        .unwrap();
+        succeeded(&wait(&disk, 1)[0]);
+        disk.submit(Job::write_record(
+            JobId(4),
+            partial_tmp.clone(),
+            4096,
+            &first_win,
+            None,
+        ))
+        .unwrap();
+        succeeded(&wait(&disk, 1)[0]);
+        let partial_bytes = fs::read(&partial_tmp).unwrap();
+        assert_eq!(&partial_bytes[4096..4096 + 300], first_win.as_slice());
+        assert_eq!(
+            &partial_bytes[4096 + 300..4096 + 900],
+            second_win.as_slice()
+        );
+        disk.close().unwrap();
+
+        // 4. Crash/restart visibility between direct write, truncate, and rename.
+        for point in ["before_truncate", "before_rename"] {
+            let signal = directory.join(format!("signal-{point}"));
+            let mut gated = DiskThread::start_with_faults(
+                "crash-point",
+                Faults {
+                    pause_at: Some(point.into()),
+                    signal: Some(signal.clone()),
+                    ..Faults::default()
+                },
+            )
+            .unwrap();
+            let crash_key = PrefixKey {
+                consumed_tokens: 64,
+                digest: if point == "before_truncate" {
+                    [53; 16]
+                } else {
+                    [54; 16]
+                },
+            };
+            let (crash_header, crash_meta, crash_chunks) =
+                packed_fixture(crash_key, &[911], Some(417));
+            let crash_bytes = flatten_packed(&crash_meta, &crash_chunks);
+            let crash_tmp = directory.join(temporary_name(&crash_key));
+            let crash_path = directory.join(file_name(&crash_key));
+            gated
+                .submit(Job::write_record(
+                    JobId(1),
+                    crash_tmp.clone(),
+                    0,
+                    &crash_bytes,
+                    Some((crash_path.clone(), crash_bytes.len() as u64)),
+                ))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !signal.exists() {
+                assert!(Instant::now() < deadline, "did not reach {point}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Before rename, a crash/restart scanning the directory discards the temporary file
+            // (even if still block-padded before truncate) and recovers no partial record.
+            assert!(!crash_path.exists());
+            if point == "before_truncate" {
+                assert!(
+                    fs::metadata(&crash_tmp).unwrap().len() >= crash_bytes.len() as u64
+                );
+            } else {
+                assert_eq!(
+                    fs::metadata(&crash_tmp).unwrap().len(),
+                    crash_bytes.len() as u64
+                );
+            }
+            let snapshot_dir = directory.join(format!("crash-snapshot-{point}"));
+            fs::create_dir_all(&snapshot_dir).unwrap();
+            let snapshot_tmp = snapshot_dir.join(temporary_name(&crash_key));
+            fs::copy(&crash_tmp, &snapshot_tmp).unwrap();
+            let guard = crate::testing::directory_lock(&snapshot_dir).unwrap();
+            let during = scan_dir(&guard, &crash_header);
+            assert!(
+                during.is_empty(),
+                "uncommitted file must not be recovered at {point}"
+            );
+            assert!(
+                !snapshot_tmp.exists(),
+                "recovery scan must clean up uncommitted temporary file at {point}"
+            );
+            drop(guard);
+            fs::remove_dir_all(&snapshot_dir).unwrap();
+            fs::remove_file(&signal).unwrap();
+            succeeded(&wait(&gated, 1)[0]);
+            assert_file_bytes(&crash_path, &crash_bytes);
+            gated.close().unwrap();
+        }
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn start_with_wakeup_signals_on_reply() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let mut disk = DiskThread::start_with_wakeup(
+            "disk-wakeup",
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+        .unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "flare-disk-wakeup-missing-{}",
+            std::process::id()
+        ));
+        disk.submit(Job::Unlink {
+            id: JobId(1),
+            path: missing,
+        })
+        .unwrap();
+        succeeded(&wait(&disk, 1)[0]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "wakeup callback did not fire");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        disk.close().unwrap();
+    }
+
+    #[test]
+    fn wait_reply_wakes_promptly_and_handles_idle_or_timeout() {
+        let (gate, ready, release) = IoGate::new();
+        let mut disk = DiskThread::start_with_faults(
+            "disk-wait-reply",
+            Faults {
+                io_gate: Some(gate),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        // Idle worker returns Unavailable immediately without sleeping for the timeout.
+        let idle_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Unavailable
+        );
+        assert!(idle_start.elapsed() < Duration::from_millis(200));
+        assert!(replies.is_empty());
+
+        let missing = std::env::temp_dir().join(format!(
+            "flare-disk-wait-reply-missing-{}",
+            std::process::id()
+        ));
+        disk.submit(Job::Unlink {
+            id: JobId(1),
+            path: missing.clone(),
+        })
+        .unwrap();
+        // Unlink does not trigger io_gate; wait_reply wakes far before the 5s timeout.
+        let wake_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert!(wake_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(replies.len(), 1);
+        succeeded(&replies[0]);
+        assert!(disk.is_idle());
+
+        // Zero timeout on an idle worker returns Unavailable immediately.
+        replies.clear();
+        assert_eq!(
+            disk.wait_reply(Duration::ZERO, &mut replies),
+            WaitStatus::Unavailable
+        );
+
+        // Blocked on IoGate: wait_reply returns TimedOut on short timeout, then Replied once released.
+        let dir = std::env::temp_dir().join(format!(
+            "flare-disk-wait-reply-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("record.ckpt");
+        fs::write(&target, b"0123456789").unwrap();
+        disk.submit(Job::Truncate {
+            id: JobId(2),
+            path: target.clone(),
+            length: 4,
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let timeout_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_millis(15), &mut replies),
+            WaitStatus::TimedOut
+        );
+        assert!(timeout_start.elapsed() >= Duration::from_millis(10));
+        assert!(timeout_start.elapsed() < Duration::from_millis(500));
+        release.send(()).unwrap();
+        let resume_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert!(resume_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, JobId(2));
+        succeeded(&replies[0]);
+        assert_eq!(fs::metadata(&target).unwrap().len(), 4);
+        disk.close().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -14,27 +14,32 @@ from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 
+from ignition.declaration import Checkpoint, Recipe
 from ignition.errors import CapacityError, UsageError
-from ignition.preparation.tuning_replicas import TuningReplica
+from ignition.parameters import ParameterContext, RecipeParameters, SpeculationParameters
+from ignition.preparation.host_memory import is_small_integrated_memory
 from ignition.preparation.selection import BenchmarkSelection
-from ignition.recipes.declaration import Checkpoint, Recipe, Speculation
+from ignition.preparation.tuning_replicas import TuningReplica
 
 # Free memory kept after the final KV allocation during preparation. Headroom
 # covers the transient working memory of compiled warm-up and graph capture,
 # measured at 0.83 GiB for one Qwen rank with 4096-token prefill chunks. Part of
 # it holds chunk activations, so chunk tokens past 4096 add HEADROOM_CHUNK_TOKEN_BYTES
-# each (8192-token chunks need about 1.3 GiB on GB300). Helios sizes its caches
-# after graph upload with a separate driver margin. Graphs, scratch, and the CUDA
-# context are planned separately.
+# each (8192-token chunks need about 1.3 GiB on GB300). Linux integrated SoCs with
+# <= 16 GiB DRAM use SMALL_INTEGRATED_HEADROOM_BYTES (128 MiB; Gemma 4 E4B measured
+# 68 MiB capture delta across 21 graphs on 8 GiB Jetson Orin Nano). Helios sizes its
+# caches after graph upload with a separate driver margin. Graphs, scratch, and the
+# CUDA context are planned separately.
 HEADROOM_BYTES = 1 << 30
+SMALL_INTEGRATED_HEADROOM_BYTES = 128 << 20
 HEADROOM_CHUNK_TOKENS = 4096
 HEADROOM_CHUNK_TOKEN_BYTES = 128 << 10
 MINIMUM_REQUEST_TOKENS = 8192
 # Each exchange can retain prompt and terminal checkpoints; snapshot slots have
 # virtual capacity for about four recent exchanges per concurrent request.
 CACHE_STATES_PER_REQUEST = 8
-SUPPORTED_CAPABILITIES = ((10, 3), (12, 0), (12, 1))
-SUPPORTED_ARCHITECTURES = "SM103, SM120, or SM121"
+SUPPORTED_CAPABILITIES = ((8, 7), (10, 3), (11, 0), (12, 0), (12, 1))
+SUPPORTED_ARCHITECTURES = "SM87, SM103, SM110, SM120, or SM121"
 _GIB = 1 << 30
 
 
@@ -46,10 +51,18 @@ class Gpu:
     total_bytes: int
     free_bytes: int
     capability: tuple[int, int]
+    integrated: bool = False
 
     @property
     def supported(self) -> bool:
         return self.capability in SUPPORTED_CAPABILITIES
+
+
+def base_headroom_bytes(gpus: tuple[Gpu, ...]) -> int:
+    """Base preparation headroom before chunk-size and recipe adjustments."""
+    if gpus and all(gpu.integrated and is_small_integrated_memory(gpu.total_bytes) for gpu in gpus):
+        return SMALL_INTEGRATED_HEADROOM_BYTES
+    return HEADROOM_BYTES
 
 
 def discover_gpus() -> tuple[Gpu, ...]:
@@ -69,6 +82,7 @@ def discover_gpus() -> tuple[Gpu, ...]:
             except nvml.NotSupportedError:
                 # NVML also enumerates non-CUDA devices, including Windows NPUs.
                 continue
+            integrated = False
             try:
                 memory = nvml.device_get_memory_info_v2(handle)
                 total, free = memory.total, memory.free
@@ -76,17 +90,23 @@ def discover_gpus() -> tuple[Gpu, ...]:
                     shared = _integrated_memory(nvml.device_get_pci_info_v3(handle).bus_id, required=False)
                     if shared is not None:
                         total, free = shared
+                        integrated = True
             except nvml.NotSupportedError:
-                # GB10 has no framebuffer for NVML to report; it allocates from system memory.
-                total, free = _integrated_memory(nvml.device_get_pci_info_v3(handle).bus_id)
+                # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
+                try:
+                    bus_id = nvml.device_get_pci_info_v3(handle).bus_id
+                except nvml.NotSupportedError:
+                    bus_id = None
+                total, free = _integrated_memory(bus_id, index=index)
+                integrated = True
             gpus.append(Gpu(index, nvml.device_get_name(handle), nvml.device_get_uuid(handle), total,
-                            free, capability))
+                            free, capability, integrated=integrated))
         return tuple(gpus)
     finally:
         nvml.shutdown()
 
 
-def _integrated_memory(bus_id: str, *, required=True) -> tuple[int, int] | None:
+def _integrated_memory(bus_id: str | None, *, required=True, index: int | None = None) -> tuple[int, int] | None:
     """Query shared DRAM on Linux or the dedicated-plus-shared CUDA budget on Windows."""
     from cuda.bindings import driver
 
@@ -97,11 +117,17 @@ def _integrated_memory(bus_id: str, *, required=True) -> tuple[int, int] | None:
         return values[0] if len(values) == 1 else tuple(values) if values else None
 
     checked(driver.cuInit, 0)
-    device = checked(driver.cuDeviceGetByPCIBusId, bus_id.encode())
+    if bus_id is not None:
+        device = checked(driver.cuDeviceGetByPCIBusId, bus_id.encode())
+    elif index is not None:
+        device = checked(driver.cuDeviceGet, index)
+    else:
+        raise CapacityError("cannot identify integrated GPU without PCI bus ID or device index")
     if not checked(driver.cuDeviceGetAttribute, driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_INTEGRATED, device):
         if not required:
             return None
-        raise CapacityError(f"GPU {bus_id} does not report device memory and is not an integrated GPU")
+        label = bus_id if bus_id is not None else f"index {index}"
+        raise CapacityError(f"GPU {label} does not report device memory and is not an integrated GPU")
     if os.name == "nt":
         context = checked(driver.cuDevicePrimaryCtxRetain, device)
         try:
@@ -164,87 +190,43 @@ class Plan:
     recipe: Recipe
     checkpoint: Checkpoint
     gpus: tuple[Gpu, ...]
-    concurrency: int
-    prefill_chunk: int
-    speculation: Speculation | None
+    parameters: RecipeParameters
     cache_target: int
     cache_states: int
     pages: int
-    reserve_bytes: int
     weights_bytes: int
     graph_bytes: int
-    # Ranks shard each page's context when the recipe declares context-parallel page costs.
-    context_parallel: bool = True
-    dcp_size: int | None = None
-    # Captured graphs run independent branches on an auxiliary stream when the recipe declares
-    # stream overlap; otherwise every branch runs serially on the main stream.
-    stream_overlap: bool = True
-    mixed_prefill: bool = False
-    prompt_logprobs: bool = False
-    expert_scale_compression: str | None = None
-    mla_compute_mode: str = "auto"
-    prefill_record_exchange: str = "auto"
-    roce_pipe_chunk_bytes: int | None = None
-    roce_ring: bool = False
-    roce_chain: bool = False
-    compile_workers: int | None = None
-    autotune_effort: str = "default"
-    collective_ladder: dict | None = None
-    collective_tuning: str | None = None
-    joint_tuning: bool = False
-    shard_hyperconnections: bool = False
-    lock_gpu_clocks: bool = False
-    native_dense_activations: bool = False
-    force_moe_decode_a16: bool = False
     hub_cache: Path | None = None
     tuning_gpus: tuple[Gpu, ...] = ()
     tuning_replica: TuningReplica | None = None
-    image_concurrency: int = 0
-    # The recipe's eligible BF16 projections load as MXFP8 when the plan asks for it.
-    online_mxfp8: bool = False
-    online_mxfp8_scope: str | None = None
-    # The plan prepares no vision encoder and serves text requests only.
-    language_model_only: bool = False
     benchmark_selection: BenchmarkSelection | None = None
+    lcm_shards: int | None = None
 
     def __post_init__(self):
-        if self.dcp_size is not None:
-            if (type(self.dcp_size) is not int or self.dcp_size not in (8, 16)
-                    or self.world_size != 16 or self.world_size % self.dcp_size
-                    or self.recipe.name != "kimi31" or not self.context_parallel
-                    or self.roce_ring or self.roce_chain):
-                raise UsageError("--dcp-size requires Kimi K3.1 TP16 context-parallel mesh and size 8 or 16")
-        if self.roce_pipe_chunk_bytes is not None:
-            if type(self.roce_pipe_chunk_bytes) is not int or self.roce_pipe_chunk_bytes <= 0 or self.roce_pipe_chunk_bytes % 16:
-                raise UsageError("RoCE pipe chunk bytes must be a positive multiple of 16")
-            if self.recipe.name != "kimi31" or self.world_size != 16 or not self.context_parallel or self.roce_ring or self.roce_chain:
-                raise UsageError("explicit RoCE pipe chunk requires Kimi K3.1 TP16 DCP mesh")
-        if self.prefill_record_exchange not in ("auto", "selected", "windowed"):
-            raise UsageError("prefill record exchange must be auto, selected or windowed")
-        if self.prefill_record_exchange == "windowed" and self.prefill_chunk < 4096:
-            raise UsageError("windowed prefill record exchange requires configured prefill chunk >= 4096")
-        if self.prefill_record_exchange != "auto" and (
-                self.recipe.name != "kimi31" or self.world_size != 16
-                or not self.context_parallel or self.roce_ring or self.roce_chain):
-            raise UsageError("explicit prefill record exchange requires Kimi K3.1 TP16 DCP mesh")
-        if self.online_mxfp8_scope is None:
-            object.__setattr__(self, "online_mxfp8_scope",
-                               self.recipe.online_mxfp8_scope if self.online_mxfp8 else "all")
-        if self.online_mxfp8_scope not in self.recipe.online_mxfp8_scopes:
-            raise UsageError("online MXFP8 scope is not supported by the recipe")
-        if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
-            raise UsageError("online MXFP8 scope requires --online-mxfp8")
+        if not isinstance(self.parameters, RecipeParameters):
+            raise TypeError("Plan.parameters must be a RecipeParameters instance")
+        _validate_checkpoint_context(self.recipe, self.checkpoint)
+        if self.parameters.tensor_parallel != self.world_size:
+            object.__setattr__(self, "parameters", replace(self.parameters, tensor_parallel=self.world_size))
+        context = self.parameter_context
+        self.parameters.validate(context)
+        _validate_declared_context(self.recipe, self.checkpoint, self.declared_context)
         if self.benchmark_selection is not None:
             selection = self.benchmark_selection
             if not isinstance(selection, BenchmarkSelection):
                 raise UsageError("benchmark selection requires explicit complete-round geometry")
-            if (self.recipe.name, self.world_size) not in (("qwen38_dense", 1), ("kimi31", 16)):
-                raise UsageError("benchmark graph preparation requires Qwen3.8-27B on one GPU or Kimi K3.1 Pro on sixteen GPUs")
-            if selection.speculation_study and self.recipe.name != "qwen38_dense":
-                raise UsageError("speculation studies require Qwen3.8-27B DFlash2")
+            if self.world_size not in self.recipe.benchmark_world_sizes:
+                raise UsageError(
+                    f"benchmark graph preparation is not supported for {self.checkpoint.alias} on {self.world_size} GPUs"
+                )
+            if selection.speculation_study and not self.recipe.speculation_study:
+                raise UsageError(
+                    f"speculation studies require a recipe that declares speculation_study ({self.checkpoint.alias} does not)"
+                )
             required_widths = (8,) if selection.speculation_study else selection.selected_verification_widths
-            if not selection.prefill_chunk and (self.speculation is None
-                    or not set(required_widths) <= set(self.speculation.widths)):
+            if not selection.prefill_chunk and (
+                self.speculation is None or not set(required_widths) <= set(self.speculation.widths)
+            ):
                 raise UsageError("benchmark rounds require the selected speculative width")
             if selection.max_batch > self.concurrency:
                 raise UsageError("benchmark batches exceed --max-concurrency")
@@ -256,42 +238,84 @@ class Plan:
                 raise UsageError("benchmark chunk must match --prefill-chunk-size")
             if self.prompt_logprobs or self.mixed_prefill:
                 raise UsageError("benchmark graph preparation does not implement scored or mixed prefill")
-        if self.collective_tuning is None:
-            object.__setattr__(self, "collective_tuning", self.recipe.collective_tuning)
-        if self.collective_tuning not in ("static", "runtime"):
-            raise UsageError("--collective-tuning must be static or runtime")
-        if self.collective_ladder is not None:
-            from ignition.preparation.collective_ladder import validate
-
-            ladder = validate(self.collective_ladder)
-            if self.collective_tuning != "runtime":
-                raise UsageError("--collective-ladder requires --collective-tuning runtime")
-            if self.world_size != ladder["world_size"] or any(
-                    tuple(gpu.capability) != tuple(ladder["compute_capability"]) for gpu in self.gpus):
-                raise UsageError("collective ladder does not match selected TP size or GPU compute capability")
-        if self.force_moe_decode_a16:
-            if self.recipe.name != "qwen38":
-                raise UsageError("--force-moe-decode-a16 requires Qwen3.8 Flash NVFP4")
-            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in self.gpus):
-                raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
-            if (640 // self.world_size) % 64:
-                raise UsageError("--force-moe-decode-a16 requires rank-local expert intermediate width divisible by 64")
-            if self.mixed_prefill:
-                raise UsageError("--force-moe-decode-a16 cannot accompany --mixed-prefill: combined rows share one expert precision")
-        if self.shard_hyperconnections:
-            if self.recipe.name != "qwen38":
-                raise UsageError("--shard-hyperconnections requires Qwen3.8 Flash")
-            if self.world_size < 2:
-                raise UsageError("--shard-hyperconnections requires tensor parallelism")
-        if self.joint_tuning:
-            if self.recipe.name != "deepseek41":
-                raise UsageError("--joint-tuning requires DeepSeek V4.1")
-            if self.autotune_effort == "off":
-                raise UsageError("--joint-tuning requires --autotune-effort default or audit")
 
     @property
     def world_size(self) -> int:
         return len(self.gpus)
+
+    @property
+    def parameter_context(self) -> ParameterContext:
+        from ignition.preparation.core_snapshot import current_lcm_shards
+
+        return ParameterContext(
+            recipe=self.recipe,
+            checkpoint=self.checkpoint,
+            root=self.parameters,
+            defaults=self.recipe.parameters,
+            gpus=self.gpus,
+            world_size=self.world_size,
+            lcm_shards=self.lcm_shards if self.lcm_shards is not None else current_lcm_shards(),
+        )
+
+    @property
+    def concurrency(self) -> int:
+        return self.parameters.max_concurrency
+
+    @property
+    def prefill_chunk(self) -> int:
+        return self.parameters.prefill_chunk
+
+    @property
+    def speculation(self) -> SpeculationParameters | None:
+        return self.parameters.speculation
+
+    @property
+    def reserve_bytes(self) -> int:
+        return self.parameters.reserve_bytes
+
+    @property
+    def compile_workers(self) -> int | None:
+        return self.parameters.compile_workers
+
+    @property
+    def autotune_effort(self) -> str:
+        return self.parameters.autotune_effort
+
+    @property
+    def lock_gpu_clocks(self) -> bool:
+        return self.parameters.lock_gpu_clocks
+
+    @property
+    def roce_ring(self) -> bool:
+        return self.parameters.roce_ring
+
+    @property
+    def roce_chain(self) -> bool:
+        return self.parameters.roce_chain
+
+    @property
+    def prompt_logprobs(self) -> bool:
+        return bool(self.parameters.prompt_logprobs and self.parameters.prompt_logprobs.enabled)
+
+    @property
+    def mixed_prefill(self) -> bool:
+        return bool(self.parameters.mixed_prefill and self.parameters.mixed_prefill.enabled)
+
+    @property
+    def mixed_shapes(self):
+        if self.parameters.mixed_prefill is None:
+            return ()
+        return self.parameters.mixed_prefill.shapes(self.concurrency, self.prefill_chunk, self.speculation)
+
+    @property
+    def language_model_only(self) -> bool:
+        return bool(self.parameters.vision and self.parameters.vision.language_model_only)
+
+    @property
+    def image_concurrency(self) -> int:
+        if self.parameters.vision is None:
+            return 0
+        return self.parameters.vision.effective_image_concurrency(self.concurrency)
 
     @property
     def max_images(self) -> int:
@@ -299,14 +323,12 @@ class Plan:
 
     @property
     def speculative_token_capacity(self) -> int:
-        from ignition.components.capacity import speculative_token_capacity
-
-        return (0 if self.speculation is None else speculative_token_capacity(
-            self.concurrency, self.speculation.draft_tokens + 1, self.speculation.token_capacity))
+        return 0 if self.speculation is None else self.speculation.effective_token_capacity(self.concurrency)
 
     @property
     def costs(self):
-        return self.recipe.costs(self.world_size, self.speculation, self.checkpoint)
+        base = self.recipe.costs(self.world_size, self.speculation, self.checkpoint)
+        return self.parameters.adjust_rank_costs(base, self.parameter_context)
 
     @property
     def live_rows(self) -> int:
@@ -322,13 +344,11 @@ class Plan:
 
     @property
     def demand_pages(self) -> int:
-        return self.concurrency * (self.recipe.context // self.page_tokens)
+        return self.concurrency * (self.declared_context // self.page_tokens)
 
     @property
     def page_tokens(self) -> int:
-        if self.dcp_size is not None:
-            return self.recipe.page_tokens * self.dcp_size
-        return (self.costs.page_tokens if self.context_parallel else None) or self.recipe.page_tokens
+        return self.parameters.adjust_page_tokens(self.recipe.page_tokens, self.parameter_context)
 
     @property
     def minimum_pages(self) -> int:
@@ -340,14 +360,8 @@ class Plan:
 
     @property
     def headroom_bytes(self) -> int:
-        tokens = max(self.prefill_chunk,
-            max((p + (b - 1) * w for _, b, w, p in self.mixed_shapes), default=0))
-        return HEADROOM_BYTES + max(0, tokens - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
-
-    @property
-    def mixed_shapes(self):
-        return (self.recipe.mixed_shapes(self.concurrency, self.prefill_chunk, self.speculation)
-                if self.mixed_prefill else ())
+        base = base_headroom_bytes(self.gpus) + max(0, self.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
+        return self.parameters.adjust_headroom_bytes(base, self.parameter_context)
 
     @property
     def supply_bytes(self) -> int:
@@ -362,14 +376,19 @@ class Plan:
         return self.pages * self.page_tokens
 
     @property
+    def declared_context(self) -> int:
+        """The longest sequence the checkpoint and resolved parameters serve, before page limits."""
+        return self.parameters.adjust_context(self.recipe.base_context(self.checkpoint), self.parameter_context)
+
+    @property
     def context(self) -> int:
         """The longest sequence one request may reach."""
-        return min(self.recipe.context, self.tokens)
+        return min(self.declared_context, self.tokens)
 
     @property
     def guaranteed_tokens(self) -> int:
         """Tokens every request can hold while all admitted requests are active."""
-        return min(self.recipe.context, self.pages // self.concurrency * self.page_tokens)
+        return min(self.declared_context, self.pages // self.concurrency * self.page_tokens)
 
     @property
     def snapshots(self) -> int:
@@ -381,154 +400,131 @@ class Plan:
                 and self.fixed_bytes + self.page_bytes <= self.supply_bytes)
 
     def to_dict(self) -> dict:
+        param_dict = self.parameters.to_dict(self.parameter_context)
         return {
-            "alias": self.checkpoint.alias, "repository": self.checkpoint.repository,
-            "revision": self.checkpoint.revision, "architecture": self.checkpoint.architecture,
-            "gpus": [{"index": gpu.index, "name": gpu.name, "uuid": gpu.uuid, "free_bytes": gpu.free_bytes,
-                      "total_bytes": gpu.total_bytes} for gpu in self.gpus],
-            "tensor_parallel": self.world_size, "max_concurrency": self.concurrency,
-            "image_concurrency": self.image_concurrency,
-            "prefill_chunk": self.prefill_chunk, "prefill_record_exchange": self.prefill_record_exchange,
-            "roce_pipe_chunk_bytes": self.roce_pipe_chunk_bytes,
-            "roce_ring": self.roce_ring, "roce_chain": self.roce_chain, "context_parallel": self.context_parallel,
-            "dcp_size": self.dcp_size,
-            "stream_overlap": self.stream_overlap,
-            "mixed_prefill": self.mixed_prefill,
-            "prompt_logprobs": self.prompt_logprobs,
-            "expert_scale_compression": self.expert_scale_compression,
-            "mla_compute_mode": self.mla_compute_mode,
-            "compile_workers": self.compile_workers,
-            "autotune_effort": self.autotune_effort,
-            "collective_tuning": self.collective_tuning,
-            "collective_ladder": self.collective_ladder,
-            "joint_tuning": self.joint_tuning,
-            "shard_hyperconnections": self.shard_hyperconnections,
-            "lock_gpu_clocks": self.lock_gpu_clocks,
-            "native_dense_activations": self.native_dense_activations,
-            "force_moe_decode_a16": self.force_moe_decode_a16,
+            "alias": self.checkpoint.alias,
+            "repository": self.checkpoint.repository,
+            "revision": self.checkpoint.revision,
+            "architecture": self.checkpoint.architecture,
+            "gpus": [
+                {"index": gpu.index, "name": gpu.name, "uuid": gpu.uuid,
+                 "free_bytes": gpu.free_bytes, "total_bytes": gpu.total_bytes}
+                for gpu in self.gpus
+            ],
+            "tensor_parallel": self.world_size,
+            **param_dict,
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
-            "speculative_token_capacity": self.speculative_token_capacity,
-            "online_mxfp8": self.online_mxfp8, "online_mxfp8_scope": self.online_mxfp8_scope, "language_model_only": self.language_model_only,
-            "speculation": None if self.speculation is None else {
-                "draft_tokens": self.speculation.draft_tokens, "adaptive": self.speculation.adaptive,
-                "mtp_only": self.speculation.mtp_only,
-                **({} if self.speculation.method is None else {"method": self.speculation.method}),
-                "packed_verification": self.speculation.packed_verification,
-                "draft_prefix_selection": self.speculation.draft_prefix_selection,
-                "draft_head_quantization": self.speculation.draft_head_quantization,
-                **({} if self.speculation.draft_body_quantization is None else {
-                    "draft_body_quantization": self.speculation.draft_body_quantization}),
-                "markov_head_quantization": self.speculation.markov_head_quantization,
-                "vocabulary_parallel_sampling": self.speculation.vocabulary_parallel_sampling,
-                **({"graph_budget": self.speculation.graph_budget}
-                   if self.speculation.graph_budget is not None else {})},
             "benchmark_selection": None if self.benchmark_selection is None else self.benchmark_selection.to_dict(),
-            "context": self.context, "checkpoint_context": self.recipe.context,
-            "weights_bytes": self.weights_bytes, "mapped_host_bytes": self.checkpoint.mapped_host_bytes,
+            "context": self.context,
+            "checkpoint_context": self.declared_context,
+            "weights_bytes": self.weights_bytes,
+            "mapped_host_bytes": self.checkpoint.mapped_host_bytes,
             "graph_bytes": self.graph_bytes,
             "mixed_shapes": self.mixed_shapes,
-            "live_bytes": self.live_bytes, "prefix_cache_states": self.cache_states,
+            "live_bytes": self.live_bytes,
+            "prefix_cache_states": self.cache_states,
             "prefix_cache_target": self.cache_target,
             "snapshot_virtual_bytes": self.snapshots * self.costs.state_row_bytes,
             "snapshots": self.snapshots,
-            "pages": self.pages, "demand_pages": self.demand_pages, "page_tokens": self.page_tokens,
-            "page_bytes": self.page_bytes, "tokens": self.tokens, "guaranteed_tokens": self.guaranteed_tokens,
-            "free_bytes": self.free_bytes, "headroom_bytes": self.headroom_bytes, "reserve_bytes": self.reserve_bytes,
+            "pages": self.pages,
+            "demand_pages": self.demand_pages,
+            "page_tokens": self.page_tokens,
+            "page_bytes": self.page_bytes,
+            "tokens": self.tokens,
+            "guaranteed_tokens": self.guaranteed_tokens,
+            "free_bytes": self.free_bytes,
+            "headroom_bytes": self.headroom_bytes,
+            "reserve_bytes": self.reserve_bytes,
             "supply_bytes": self.supply_bytes,
         }
 
 
-def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concurrency: int, reserve_bytes: int,
-        speculation: Speculation | None, prefill_chunk: int | None = None,
-        context_parallel: bool = True, dcp_size: int | None = None, stream_overlap: bool = True, cache_states: int | None = None,
-        mixed_prefill: bool = False, prompt_logprobs: bool = False,
-        expert_scale_compression: str | None = None, roce_ring: bool = False,
-        roce_chain: bool = False,
-        image_concurrency: int | None = None, online_mxfp8: bool = False, online_mxfp8_scope: str | None = None,
-        language_model_only: bool = False, mla_compute_mode: str | None = None) -> Plan:
+def _validate_declared_context(recipe: Recipe, checkpoint: Checkpoint, declared: int) -> None:
+    if type(declared) is not int or not 64 <= declared < 2**31 or declared % 64:
+        raise UsageError(
+            f"{checkpoint.alias} declared context ({declared!r}) must be a 64-aligned positive int32"
+        )
+    if declared % recipe.page_tokens:
+        raise UsageError(
+            f"{checkpoint.alias} context ({declared:,}) must be a multiple of"
+            f" the recipe page size ({recipe.page_tokens})"
+        )
+
+
+def _validate_checkpoint_context(recipe: Recipe, checkpoint: Checkpoint) -> None:
+    if checkpoint.context is not None:
+        _validate_declared_context(recipe, checkpoint, checkpoint.context)
+
+
+def _normalize_parameters(recipe: Recipe, parameters: RecipeParameters | None,
+                          reserve_bytes: int | None) -> RecipeParameters:
+    params = recipe.parameters if parameters is None else parameters
+    if reserve_bytes is not None:
+        params = replace(params, reserve_bytes=reserve_bytes)
+    if (params.speculation is not None and params.speculation.packed_verification
+            and params.speculation.draft_tokens > 0
+            and params.speculation.graph_budget is None
+            and recipe.parameters.speculation is not None):
+        params = replace(
+            params,
+            speculation=replace(params.speculation, graph_budget=recipe.parameters.speculation.graph_budget),
+        )
+    return params
+
+
+def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
+        parameters: RecipeParameters | None = None,
+        reserve_bytes: int | None = None,
+        cache_states: int | None = None,
+        explicit_flags: frozenset[str] = frozenset(),
+        lcm_shards: int | None = None) -> Plan:
     """Size pages and the prefix cache to the supply; the result may not fit.
 
     Weights come from the checkpoint's stored tensors and graphs and scratch from
-    the recipe's estimate.
+    the recipe's estimate, adjusted through `parameters` hooks.
     """
-    if mla_compute_mode is None:
-        mla_compute_mode = recipe.mla_compute_mode
-    if expert_scale_compression is None:
-        expert_scale_compression = recipe.expert_scale_compression
-    if expert_scale_compression == "native":
-        expert_scale_compression = None
-    if mla_compute_mode not in recipe.mla_compute_modes:
-        raise UsageError(f"--mla-compute-mode {mla_compute_mode}: supported values for this recipe are "
-                         + ", ".join(recipe.mla_compute_modes))
-    if speculation is not None:
-        default_method = None if recipe.speculation is None else recipe.speculation.method
-        if (speculation.method is not None and speculation.method != default_method
-                and speculation.method not in recipe.speculative_methods):
-            raise UsageError(f"--speculative-method {speculation.method}: {checkpoint.alias} does not prepare this proposal method")
-        if speculation.vocabulary_parallel_sampling and recipe.name != "deepseek41":
-            raise UsageError("--vocabulary-parallel-sampling requires DeepSeek V4.1")
-        sampling = recipe.sampling_defaults
-        # Vocabulary-parallel distributions invalidate rows whose requests filter tokens.
-        if speculation.vocabulary_parallel_sampling and (
-                sampling.top_p != 1 or sampling.top_k > 0 or sampling.min_p != 0
-                or {"top_p", "top_k", "min_p"} & sampling.ranges.keys()):
-            raise UsageError("--vocabulary-parallel-sampling requires a sampling policy without"
-                             " top-k, top-p, or min-p filtering")
-        if speculation.vocabulary_parallel_sampling and len(gpus) == 3:
-            raise UsageError("--vocabulary-parallel-sampling has no TP3 gather; select four GPUs")
-        for head in ("draft", "markov"):
-            value = getattr(speculation, f"{head}_head_quantization")
-            if value is not None and value not in getattr(recipe, f"{head}_head_quantizations"):
-                raise UsageError(f"--{head}-head-quantization {value}: {checkpoint.alias}"
-                                 " does not prepare this proposal head format")
-        body = speculation.draft_body_quantization
-        if body is not None and body not in recipe.draft_body_quantizations:
-            raise UsageError(f"--draft-body-quantization {body}: {checkpoint.alias}"
-                             " does not prepare this draft body format")
-        selective_gqa = recipe.name == "kimi31" and speculation.method in (None, "mtp")
-        if body is not None and speculation.method != "dflash2" and not selective_gqa:
-            raise UsageError("--draft-body-quantization requires DFlash2 or Kimi K3.1 GQA DSpark")
-        if recipe.name == "kimi31":
-            if selective_gqa and speculation.draft_head_quantization is not None:
-                raise UsageError("Kimi GQA DSpark retains the verifier's BF16 vocabulary head")
-            if not selective_gqa and speculation.markov_head_quantization is not None:
-                raise UsageError("Kimi Markov FP8 requires the GQA DSpark draft")
-            if selective_gqa and online_mxfp8 and online_mxfp8_scope == "all":
-                raise UsageError("Kimi GQA selective conversion requires target-only kda-input scope")
-    if expert_scale_compression is not None and expert_scale_compression not in checkpoint.scale_compressed_device_bytes:
-        raise UsageError(f"--expert-scale-compression {expert_scale_compression}: {checkpoint.alias}"
-                         " does not prepare this scale encoding")
-    if (speculation is not None and speculation.packed_verification
-            and speculation.draft_tokens > 0
-            and speculation.graph_budget is None and recipe.speculation is not None):
-        speculation = replace(speculation, graph_budget=recipe.speculation.graph_budget)
-    if speculation is not None and speculation.graph_budget is not None:
-        from ignition.components.capacity import packed_speculative_shapes
+    from ignition.preparation.core_snapshot import current_lcm_shards
 
-        try:
-            packed_speculative_shapes(concurrency, speculation.draft_tokens + 1,
-                                      speculation.token_capacity, speculation.graph_budget)
-        except ValueError as error:
-            raise UsageError(f"--speculative-graph-budget: {error}") from error
-    costs = recipe.costs(len(gpus), speculation, checkpoint)
-    plan = Plan(recipe, checkpoint, gpus, concurrency, recipe.prefill_chunk if prefill_chunk is None else prefill_chunk,
-                speculation, 0, 0, 0, reserve_bytes,
-                recipe.weights_bytes(checkpoint, len(gpus), speculation, expert_scale_compression), costs.graph_bytes,
-                context_parallel=context_parallel and costs.page_tokens is not None, dcp_size=dcp_size,
-                stream_overlap=stream_overlap and recipe.stream_overlap, mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs,
-                expert_scale_compression=expert_scale_compression, roce_ring=roce_ring, roce_chain=roce_chain,
-                mla_compute_mode=mla_compute_mode,
-                # Language-only plans prepare no vision encoder, so no image feature slots.
-                image_concurrency=0 if language_model_only else (min(4, concurrency) if recipe.max_images else 0)
-                    if image_concurrency is None else image_concurrency, online_mxfp8=online_mxfp8, online_mxfp8_scope=online_mxfp8_scope,
-                language_model_only=language_model_only)
+    params = _normalize_parameters(recipe, parameters, reserve_bytes)
+    _validate_checkpoint_context(recipe, checkpoint)
+    params = replace(params, tensor_parallel=len(gpus))
+    effective_lcm_shards = current_lcm_shards() if lcm_shards is None else lcm_shards
+    context = ParameterContext(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        root=params,
+        defaults=recipe.parameters,
+        gpus=gpus,
+        world_size=len(gpus),
+        lcm_shards=effective_lcm_shards,
+        explicit_flags=explicit_flags,
+    )
+    params.validate(context)
+    base_costs = recipe.costs(len(gpus), params.speculation, checkpoint)
+    costs = params.adjust_rank_costs(base_costs, context)
+    weights = recipe.weights_bytes(checkpoint, len(gpus), params)
+    plan = Plan(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        gpus=gpus,
+        parameters=params,
+        cache_target=0,
+        cache_states=0,
+        pages=0,
+        weights_bytes=weights,
+        graph_bytes=costs.graph_bytes,
+        lcm_shards=effective_lcm_shards,
+    )
     available = plan.supply_bytes - plan.fixed_bytes
-    target = min(CACHE_STATES_PER_REQUEST * concurrency, max(1, available // costs.state_row_bytes))
+    target = min(CACHE_STATES_PER_REQUEST * plan.concurrency, max(1, available // costs.state_row_bytes))
     if cache_states is not None:
         target = cache_states
-
-    return replace(plan, cache_target=target, cache_states=target,
-                   pages=max(available // costs.page_bytes, plan.minimum_pages))
+    return replace(
+        plan,
+        cache_target=target,
+        cache_states=target,
+        pages=max(available // costs.page_bytes, plan.minimum_pages),
+    )
 
 
 def _gib(value: int) -> str:
@@ -554,7 +550,6 @@ def _shortfall(plan: Plan, options: list[str], scope: str) -> CapacityError:
     return CapacityError("\n".join(lines))
 
 
-
 def host_shape_error(roce_ring: bool, roce_chain: bool, hosts: int | None) -> str | None:
     """Why a ring or chain cannot be formed over ``hosts`` ranks on separate hosts, or None when it can.
 
@@ -569,141 +564,117 @@ def host_shape_error(roce_ring: bool, roce_chain: bool, hosts: int | None) -> st
         return f"{flag} requires at least two hosts in rank order, at most 16, each rank on its own host"
     return None
 
-def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selected: tuple[int, ...] | None,
-         concurrency: int, reserve_bytes: int, speculation: Speculation | None,
-         prefill_chunk: int | None = None, context_parallel: bool = True, stream_overlap: bool = True,
-         cache_states: int | None = None, mixed_prefill: bool = False, prompt_logprobs: bool = False,
-         expert_scale_compression: str | None = None, roce_ring: bool = False, roce_chain: bool = False,
-         image_concurrency: int | None = None, online_mxfp8: bool = False, online_mxfp8_scope: str | None = None,
-         language_model_only: bool = False, mla_compute_mode: str | None = None,
-         prefill_record_exchange: str = "auto", roce_pipe_chunk_bytes: int | None = None,
-         dcp_size: int | None = None) -> Plan:
+
+def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
+         selected: tuple[int, ...] | None = None,
+         parameters: RecipeParameters | None = None,
+         reserve_bytes: int | None = None,
+         cache_states: int | None = None,
+         explicit_flags: frozenset[str] = frozenset(),
+         lcm_shards: int | None = None) -> Plan:
     """Select GPUs and size the plan, or raise a capacity error that lists working settings.
 
     Without `selected`, the plan uses the smallest supported tensor-parallel size
-    for which enough GPUs fit, taking the first such GPUs in index order. Without
-    `prefill_chunk`, the recipe's chunk applies. `speculation` is the drafting the
-    plan prepares, or None for none. `context_parallel` shards each page's context
-    across the ranks of recipes that declare context-parallel page costs. Without
-    `stream_overlap`, recipes that declare stream overlap run every branch serially.
+    for which enough GPUs fit, taking the first such GPUs in index order.
     """
-    if mixed_prefill and speculation is not None and speculation.method == "dflash2":
-        raise UsageError("--speculative-method dflash2 requires separate prefill and verification graphs")
-    if mixed_prefill and not recipe.mixed_prefill:
-        raise UsageError(f"--mixed-prefill: {checkpoint.alias} does not capture mixed prefill/decode graphs")
-    if online_mxfp8_scope not in (None, "all") and not online_mxfp8:
-        raise UsageError("online MXFP8 scope requires --online-mxfp8")
-    if online_mxfp8_scope is not None and online_mxfp8_scope not in recipe.online_mxfp8_scopes:
-        raise UsageError(f"online MXFP8 scope: {checkpoint.alias} supports " + ", ".join(recipe.online_mxfp8_scopes))
-    if online_mxfp8 and not recipe.online_mxfp8:
-        raise UsageError(f"--online-mxfp8: {checkpoint.alias} names no projections to store as MXFP8")
-    if language_model_only and not recipe.language_model_only:
-        raise UsageError(f"--language-model-only: {checkpoint.alias} prepares no separable vision encoder")
-    if not 1 <= concurrency <= recipe.max_concurrency:
-        raise UsageError(f"--max-concurrency for {checkpoint.alias} must be 1 through {recipe.max_concurrency}")
-    if image_concurrency is not None and (not recipe.max_images or type(image_concurrency) is not int
-                                         or not 1 <= image_concurrency <= concurrency):
-        raise UsageError("--image-concurrency requires a vision model and must be 1 through max concurrency")
-    if language_model_only and image_concurrency is not None:
-        raise UsageError("--image-concurrency requires the vision encoder that --language-model-only leaves unloaded")
-    chunk = recipe.prefill_chunk if prefill_chunk is None else prefill_chunk
-    if chunk % 64 or not 64 <= chunk <= recipe.context:
-        raise UsageError(f"--prefill-chunk-size for {checkpoint.alias} must be a multiple of 64"
-                         f" from 64 through {recipe.context:,}")
-    world_sizes = recipe.tensor_parallel
-    if dcp_size is not None:
-        if (type(dcp_size) is not int or dcp_size not in (8, 16) or recipe.name != "kimi31"
-                or not context_parallel or roce_ring or roce_chain):
-            raise UsageError("--dcp-size requires Kimi K3.1 TP16 context-parallel mesh and size 8 or 16")
-        world_sizes = (16,)
-    if roce_pipe_chunk_bytes is not None:
-        if type(roce_pipe_chunk_bytes) is not int or roce_pipe_chunk_bytes <= 0 or roce_pipe_chunk_bytes % 16:
-            raise UsageError("RoCE pipe chunk bytes must be a positive multiple of 16")
-        if recipe.name != "kimi31" or not context_parallel or roce_ring or roce_chain:
-            raise UsageError("explicit RoCE pipe chunk requires Kimi K3.1 TP16 DCP mesh")
-        world_sizes = (16,)
-    if prefill_record_exchange not in ("auto", "selected", "windowed"):
-        raise UsageError("prefill record exchange must be auto, selected or windowed")
-    if prefill_record_exchange != "auto":
-        if recipe.name != "kimi31" or not context_parallel or roce_ring or roce_chain:
-            raise UsageError("explicit prefill record exchange requires Kimi K3.1 TP16 DCP mesh")
-        world_sizes = (16,)
-    if speculation is not None and speculation.vocabulary_parallel_sampling:
-        if recipe.name != "deepseek41":
-            raise UsageError("--vocabulary-parallel-sampling requires DeepSeek V4.1")
-        world_sizes = tuple(size for size in world_sizes if size != 3)
-    sizes = " or ".join(map(str, world_sizes))
-    supported = [gpu for gpu in gpus if gpu.supported]
+    from ignition.preparation.core_snapshot import current_lcm_shards
+
+    params = _normalize_parameters(recipe, parameters, reserve_bytes)
+    _validate_checkpoint_context(recipe, checkpoint)
+    effective_lcm_shards = current_lcm_shards() if lcm_shards is None else lcm_shards
+    pre_context = ParameterContext(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        root=params,
+        defaults=recipe.parameters,
+        lcm_shards=effective_lcm_shards,
+        explicit_flags=explicit_flags,
+    )
+    params.validate(pre_context)
+
+    world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
+    supported = tuple(gpu for gpu in gpus if gpu.supported)
     chosen = None
     if selected is not None:
         if any(index >= len(gpus) for index in selected):
             raise UsageError(f"--gpus {format_gpus(selected)} names a GPU this host does not have;"
                              f" it has {len(gpus)}")
         chosen = tuple(gpus[index] for index in selected)
-        if speculation is not None and speculation.vocabulary_parallel_sampling and len(chosen) == 3:
-            raise UsageError("--vocabulary-parallel-sampling has no TP3 gather; select four GPUs")
-        if len(chosen) not in world_sizes:
-            size = min(world_sizes, key=lambda size: (size < len(chosen), size))
-            first = max(0, min(selected[0], len(gpus) - size))
-            example = format_gpus(range(first, first + size))
-            raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
         for gpu in chosen:
             if not gpu.supported:
                 raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {SUPPORTED_ARCHITECTURES} device")
-    elif len(supported) < world_sizes[0]:
+    filter_gpus = chosen if chosen is not None else supported
+    plan_sizes = params.filter_world_sizes(world_sizes, replace(pre_context, gpus=filter_gpus))
+    if not plan_sizes:
+        raise UsageError(f"no supported tensor-parallel size remains for {checkpoint.alias} with the selected parameters")
+    sizes = " or ".join(map(str, plan_sizes))
+    if chosen is not None:
+        if len(chosen) not in plan_sizes:
+            # Let parameter validation surface explicit UsageErrors (such as TP restrictions)
+            # before falling back to a generic capacity/GPU-count error.
+            params.validate(replace(pre_context, gpus=chosen, world_size=len(chosen)))
+            size = min(plan_sizes, key=lambda size: (size < len(chosen), size))
+            first = max(0, min(selected[0], len(gpus) - size))
+            example = format_gpus(range(first, first + size))
+            raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
+    elif len(supported) < plan_sizes[0]:
         raise CapacityError(f"{checkpoint.alias} needs {sizes} {SUPPORTED_ARCHITECTURES} GPUs; this host has {len(supported)}")
 
-    def fitted(group, *, concurrency=concurrency, reserve_bytes=reserve_bytes, speculation=speculation):
-        candidate = fit(recipe, checkpoint, group, concurrency=concurrency, reserve_bytes=reserve_bytes,
-                    speculation=speculation, prefill_chunk=chunk, context_parallel=context_parallel, dcp_size=dcp_size,
-                   stream_overlap=stream_overlap, cache_states=cache_states,
-                   mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs,
-                   expert_scale_compression=expert_scale_compression, roce_ring=roce_ring, roce_chain=roce_chain,
-                   image_concurrency=None if image_concurrency is None else min(image_concurrency, concurrency),
-                   online_mxfp8=online_mxfp8, online_mxfp8_scope=online_mxfp8_scope, language_model_only=language_model_only,
-                    mla_compute_mode=mla_compute_mode)
-        return replace(candidate, prefill_record_exchange=prefill_record_exchange,
-                       roce_pipe_chunk_bytes=roce_pipe_chunk_bytes)
+    def fitted(group: tuple[Gpu, ...], candidate_params: RecipeParameters = params, *,
+               flags: frozenset[str] = explicit_flags) -> Plan:
+        return fit(
+            recipe, checkpoint, group, parameters=candidate_params, cache_states=cache_states,
+            explicit_flags=flags, lcm_shards=effective_lcm_shards,
+        )
 
-    def automatic(world_size, **settings):
+    def automatic(world_size: int, candidate_params: RecipeParameters = params, *,
+                  flags: frozenset[str] = explicit_flags) -> Plan:
         """Plan the first GPUs that each fit, else the GPUs with the most free memory."""
-        fitting = [gpu for gpu in supported if fitted((gpu,) * world_size, **settings).fits]
+        fitting = [gpu for gpu in supported if fitted((gpu,) * world_size, candidate_params, flags=flags).fits]
         if len(fitting) < world_size:
             fitting = sorted(sorted(supported, key=lambda gpu: -gpu.free_bytes)[:world_size],
                              key=lambda gpu: gpu.index)
-        return fitted(tuple(fitting[:world_size]), **settings)
+        return fitted(tuple(fitting[:world_size]), candidate_params, flags=flags)
 
-    def candidates(**settings):
+    def candidates(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = explicit_flags) -> list[Plan]:
         if chosen is not None:
-            return [fitted(chosen, **settings)]
-        return [automatic(size, **settings) for size in world_sizes if size <= len(supported)]
+            return [fitted(chosen, candidate_params, flags=flags)]
+        candidate_sizes = candidate_params.filter_world_sizes(
+            world_sizes, replace(pre_context, root=candidate_params, gpus=filter_gpus)
+        )
+        return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if size <= len(supported)]
 
-    def attempt(**settings):
-        return next((candidate for candidate in candidates(**settings) if candidate.fits), None)
+    def attempt(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = frozenset()) -> Plan | None:
+        return next((candidate for candidate in candidates(candidate_params, flags=flags) if candidate.fits), None)
 
-    result = attempt()
+    result = attempt(params, flags=explicit_flags)
     if result is not None:
-        if chunk > result.context:
-            raise UsageError(f"--prefill-chunk-size {chunk:,} exceeds the {result.context:,}-token context"
+        if params.prefill_chunk > result.context:
+            raise UsageError(f"--prefill-chunk-size {params.prefill_chunk:,} exceeds the {result.context:,}-token context"
                              " this plan allows")
         return result
 
-    closest = min(candidates(), key=lambda candidate: (
+    closest = min(candidates(params, flags=explicit_flags), key=lambda candidate: (
         candidate.fixed_bytes + candidate.page_bytes - candidate.supply_bytes))
-    options = []
-    if reserve_bytes > 0:
-        for reserve in range((reserve_bytes - 1) // _GIB, -1, -1):
-            if attempt(reserve_bytes=reserve * _GIB) is not None:
+    options: list[str] = []
+    if params.reserve_bytes > 0:
+        for reserve in range((params.reserve_bytes - 1) // _GIB, -1, -1):
+            if attempt(replace(params, reserve_bytes=reserve * _GIB)) is not None:
                 options.append(f'[memory] reserve = "{reserve}G"' if reserve else '[memory] reserve = "0"')
                 break
-    for limit in range(concurrency - 1, 0, -1):
-        if attempt(concurrency=limit) is not None:
-            options.append(f"--max-concurrency {limit}")
-            break
-    if speculation is not None and attempt(speculation=None) is not None:
-        options.append("--no-mtp")
+    relief_context = ParameterContext(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        root=params,
+        defaults=recipe.parameters,
+        gpus=closest.gpus,
+        world_size=closest.world_size,
+        lcm_shards=effective_lcm_shards,
+        explicit_flags=explicit_flags,
+    )
+    options.extend(params.capacity_relief_options(attempt, relief_context))
     if chosen is not None:
-        for size in world_sizes:
+        for size in plan_sizes:
             if len(chosen) < size <= len(supported) and (larger := automatic(size)).fits:
                 options.append(f"--gpus {format_gpus(gpu.index for gpu in larger.gpus)}")
                 break

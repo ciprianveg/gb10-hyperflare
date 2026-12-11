@@ -9,7 +9,11 @@ use super::{
     ExportResult as Result,
     io::{self, Identity, Source},
 };
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+pub(crate) use helios_core::runtime_core::is_snapshot_blob_name as blob_name;
+pub(crate) use helios_core::runtime_core::{
+    LegacyLayout as Layout, MAX_LEGACY_HEADER as MAX_HEADER,
+};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -20,140 +24,11 @@ use std::{
     },
 };
 
-pub(crate) const MAX_INDEX: u64 = 128 << 20;
-const MAX_HEADER: u64 = 64 << 10;
-const MAX_PAYLOAD: u64 = (64u64 << 30) - 4096;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Layout {
-    pub(crate) version: u32,
-    #[serde(deserialize_with = "unique_files")]
-    pub(crate) files: BTreeMap<String, Vec<(u64, String)>>,
-}
-fn unique_files<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<String, Vec<(u64, String)>>, D::Error> {
-    struct Unique;
-    impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = BTreeMap<String, Vec<(u64, String)>>;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("unique logical core files")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut result = BTreeMap::new();
-            while let Some((name, parts)) = map.next_entry::<String, Vec<(u64, String)>>()? {
-                if result.insert(name, parts).is_some() {
-                    return Err(serde::de::Error::custom("duplicate logical core file"));
-                }
-            }
-            Ok(result)
-        }
-    }
-    deserializer.deserialize_map(Unique)
-}
-impl Layout {
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.version != 1 || !self.files.contains_key("") || self.files.len() > 100 {
-            return Err("invalid snapshot layout".into());
-        }
-        let mut count = 0;
-        let mut lengths = BTreeMap::new();
-        for (name, parts) in &self.files {
-            if !name.is_empty() {
-                validate_filename(name)?;
-            }
-            let mut total = 0u64;
-            for (size, blob) in parts {
-                count += 1;
-                if *size == 0
-                    || *size > MAX_PAYLOAD
-                    || count > 65536
-                    || (!blob.is_empty() && !blob_name(blob))
-                {
-                    return Err("invalid snapshot payload segment".into());
-                }
-                total = total
-                    .checked_add(*size)
-                    .ok_or("logical core length overflow")?;
-                if !blob.is_empty()
-                    && lengths
-                        .insert(blob, *size)
-                        .is_some_and(|previous| previous != *size)
-                {
-                    return Err("conflicting snapshot blob lengths".into());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-pub(crate) fn blob_name(name: &str) -> bool {
-    name.len() == 76
-        && name.ends_with(".safetensors")
-        && name.as_bytes()[..64]
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-}
 pub(crate) fn validate_filename(name: &str) -> Result<()> {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if name.len() > 255
-        || !name.ends_with(".safetensors")
-        || name.contains("..")
-        || !name
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-    {
-        return Err("invalid core companion filename".into());
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Format {
-    format: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tensor {
-    dtype: String,
-    shape: [u64; 1],
-    data_offsets: [u64; 2],
-}
-impl Tensor {
-    fn length(&self) -> Result<u64> {
-        if self.dtype != "U8"
-            || self.data_offsets[1].checked_sub(self.data_offsets[0]) != Some(self.shape[0])
-        {
-            return Err("invalid core byte tensor".into());
-        }
-        Ok(self.shape[0])
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Header {
-    #[serde(rename = "__metadata__")]
-    metadata: Format,
-    #[serde(rename = "flare.payload")]
-    payload: Tensor,
-    #[serde(rename = "flare.metadata", default)]
-    index: Option<Tensor>,
-    #[serde(rename = "flare.layout", default)]
-    layout: Option<Tensor>,
+    helios_core::runtime_core::validate_companion_filename(name)
+        .map_err(|e| e.to_string().into())
 }
 
 pub(crate) struct Container {
@@ -171,75 +46,27 @@ impl Container {
     }
     pub(crate) fn from_file(file: Arc<File>) -> Result<Self> {
         let before = Identity::of(&file)?;
-        let mut prefix = [0; 8];
-        io::read_exact_at(&file, &mut prefix, 0)?;
-        let size = u64::from_le_bytes(prefix);
-        if size == 0 || size > MAX_HEADER || (size + 8) % 4096 != 0 {
-            return Err("invalid core header size".into());
-        }
-        let base = size + 8;
-        let mut bytes = vec![0; size as usize];
-        io::read_exact_at(&file, &mut bytes, 8)?;
-        let header: Header = serde_json::from_slice(&bytes)?;
-        let header_json = serde_json::from_slice(&bytes)?;
-        let payload_length = header.payload.length()?;
-        if header.payload.data_offsets[0] != 0 {
-            return Err("invalid core payload range".into());
-        }
-        let mut end = payload_length;
+        let header = helios_core::runtime_core::read_legacy_header(&file)
+            .map_err(|e| e.to_string())?;
+        let header_json = serde_json::from_slice(&header.raw_header)?;
         let mut envelope = Vec::new();
-        let mut layout = None;
-        match header.metadata.format.as_str() {
-            "flare-data" => {
-                if header.index.is_some() || header.layout.is_some() {
-                    return Err("unexpected companion metadata".into());
-                }
-            }
-            "flare" | "flare-staging" | "flare-snapshot" => {
-                let index = header.index.ok_or("missing model metadata")?;
-                let length = index.length()?;
-                if length == 0 || length > MAX_INDEX || index.data_offsets[0] != payload_length {
-                    return Err("invalid model index size or range".into());
-                }
-                end = index.data_offsets[1];
-                envelope.resize(length as usize, 0);
-                io::read_exact_at(&file, &mut envelope, base + payload_length)?;
-                if header.metadata.format == "flare-snapshot" {
-                    let tensor = header.layout.ok_or("missing snapshot layout")?;
-                    let count = tensor.length()?;
-                    if payload_length != 0
-                        || tensor.data_offsets[0] != end
-                        || count == 0
-                        || count > MAX_INDEX
-                    {
-                        return Err("invalid snapshot layout tensor".into());
-                    }
-                    let mut encoded = vec![0; count as usize];
-                    io::read_exact_at(&file, &mut encoded, base + end)?;
-                    let decoded: Layout = serde_json::from_slice(&encoded)?;
-                    decoded.validate()?;
-                    layout = Some(decoded);
-                    end = tensor.data_offsets[1];
-                } else if header.layout.is_some() {
-                    return Err("unexpected snapshot layout".into());
-                }
-            }
-            _ => return Err("not a Flare core".into()),
+        if let Some(length) = header.index_length {
+            envelope.resize(length as usize, 0);
+            io::read_exact_at(&file, &mut envelope, header.data_start + header.payload_length)?;
         }
-        if file.metadata()?.len() != base.checked_add(end).ok_or("container length overflow")? {
-            return Err("safetensors data length differs from model core".into());
-        }
+        let layout = Layout::read_from_header(&file, &header)
+            .map_err(|e| e.to_string())?;
         if before != Identity::of(&file)? {
             return Err("core metadata changed while reading".into());
         }
         Ok(Self {
             header_json,
             file,
-            base,
-            payload_length,
+            base: header.data_start,
+            payload_length: header.payload_length,
             envelope,
             layout,
-            format: header.metadata.format,
+            format: header.format,
         })
     }
 }
@@ -429,24 +256,133 @@ pub(crate) fn temporary(directory: &Path, prefix: &str) -> Result<(File, PathBuf
     }
     Err("cannot create unique export temporary file".into())
 }
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct InstallBlobError {
+    message: String,
+    source: std::io::Error,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for InstallBlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.message, self.source)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for InstallBlobError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_error(
+    message: String,
+    source: std::io::Error,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(InstallBlobError { message, source })
+}
+
+#[cfg(target_os = "linux")]
+fn renameat2_noreplace(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let source =
+        std::ffi::CString::new(temporary.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    let target = std::ffi::CString::new(destination.as_os_str().as_bytes())
+        .map_err(std::io::Error::other)?;
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace_unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn install_blob_linux(
+    temporary: &Path,
+    destination: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match rename(temporary, destination) {
+        Ok(()) => Ok(()),
+        // Mounts such as mergerfs and some FUSE or network filesystems reject
+        // `renameat2(..., RENAME_NOREPLACE)` with `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`.
+        // Fall back to `hard_link` + `remove_file`, which preserves atomic no-replace
+        // `EEXIST` semantics on filesystems that support hard links. `temporary` is an
+        // exclusively created file in the same cache directory; unlinking it before
+        // returning normally settles inode `ctime` and `nlink` before the caller caches
+        // `Identity` (unless cached FUSE attributes lag briefly). Once `hard_link`
+        // succeeds, the immutable blob is published and never unlinked on cleanup error;
+        // a later install recovers via `AlreadyExists`.
+        Err(error) if rename_noreplace_unsupported(&error) => {
+            std::fs::hard_link(temporary, destination).map_err(|link_error| {
+                // Keep AlreadyExists unwrapped so BlobStore::commit can downcast it
+                // and enter its concurrent-install reuse branch.
+                if link_error.kind() == std::io::ErrorKind::AlreadyExists {
+                    link_error.into()
+                } else {
+                    install_error(
+                        format!(
+                            "install blob {} to {} (hard-link fallback after renameat2 RENAME_NOREPLACE: {error})",
+                            temporary.display(),
+                            destination.display(),
+                        ),
+                        link_error,
+                    )
+                }
+            })?;
+            match remove(temporary) {
+                Ok(()) => Ok(()),
+                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(remove_error) => Err(install_error(
+                    format!(
+                        "remove temporary blob {} after installing {}",
+                        temporary.display(),
+                        destination.display(),
+                    ),
+                    remove_error,
+                )),
+            }
+        }
+        // Keep AlreadyExists unwrapped so BlobStore::commit can downcast it
+        // and enter its concurrent-install reuse branch.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error.into()),
+        Err(error) => Err(install_error(
+            format!(
+                "install blob {} to {}",
+                temporary.display(),
+                destination.display(),
+            ),
+            error,
+        )),
+    }
+}
+
 pub(crate) fn install_blob(temporary: &Path, destination: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let source = std::ffi::CString::new(temporary.as_os_str().as_bytes())?;
-        let target = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
-        if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        install_blob_linux(temporary, destination, renameat2_noreplace, |path| {
+            std::fs::remove_file(path)
+        })?;
     }
     #[cfg(windows)]
     {
@@ -585,6 +521,25 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assert_install_error(
+    err: &(dyn std::error::Error + 'static),
+    expected_kind: std::io::ErrorKind,
+    expected_errno: i32,
+    expected_substrings: &[&str],
+) {
+    let source = err
+        .source()
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .unwrap();
+    assert_eq!(source.kind(), expected_kind);
+    assert_eq!(source.raw_os_error(), Some(expected_errno));
+    let message = err.to_string();
+    for expected in expected_substrings {
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +631,216 @@ mod tests {
         assert_eq!(sources.container.format, "flare-staging");
         drop(sources);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_blob_fast_path_publishes_and_preserves_existing_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut first, first_temp) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut first, b"first").unwrap();
+        drop(first);
+        let destination = directory.path().join("fast.safetensors");
+        install_blob(&first_temp, &destination).unwrap();
+        assert!(!first_temp.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+
+        let (mut second, second_temp) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut second, b"second").unwrap();
+        drop(second);
+        let err = install_blob(&second_temp, &destination).unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(io_err.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+        assert!(second_temp.exists());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_blob_falls_back_to_hard_link_on_unsupported_rename_noreplace() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            let (mut file, temp_path) = temporary(directory.path(), "blob").unwrap();
+            std::io::Write::write_all(&mut file, b"blob-payload").unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+            let before = file.metadata().unwrap();
+            drop(file);
+
+            let destination = directory.path().join(format!("blob-{errno}.safetensors"));
+            install_blob_linux(
+                &temp_path,
+                &destination,
+                |_, _| Err(std::io::Error::from_raw_os_error(errno)),
+                |path| std::fs::remove_file(path),
+            )
+            .unwrap();
+
+            assert!(!temp_path.exists());
+            let after = std::fs::metadata(&destination).unwrap();
+            assert_eq!(after.dev(), before.dev());
+            assert_eq!(after.ino(), before.ino());
+            assert_eq!(after.len(), before.len());
+            assert_eq!(
+                (after.mtime(), after.mtime_nsec()),
+                (before.mtime(), before.mtime_nsec())
+            );
+            assert_eq!(after.mode() & 0o777, 0o444);
+            assert_eq!(after.nlink(), 1);
+            assert_eq!(std::fs::read(&destination).unwrap(), b"blob-payload");
+        }
+
+        // Cleanup returning NotFound after temporary is already unlinked succeeds.
+        let (mut file, temp_path) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut file, b"already-unlinked").unwrap();
+        drop(file);
+        let destination = directory.path().join("notfound-cleanup.safetensors");
+        install_blob_linux(
+            &temp_path,
+            &destination,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            |path| {
+                std::fs::remove_file(path)?;
+                std::fs::remove_file(path)
+            },
+        )
+        .unwrap();
+        assert!(!temp_path.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"already-unlinked");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_blob_fallback_preserves_existing_file_and_dangling_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut temp_file, temp_path) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut temp_file, b"new-payload").unwrap();
+        drop(temp_file);
+
+        let existing = directory.path().join("existing.safetensors");
+        std::fs::write(&existing, b"keep-existing").unwrap();
+        let err = install_blob_linux(
+            &temp_path,
+            &existing,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(io_err.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+        assert!(temp_path.exists());
+
+        let dangling = directory.path().join("dangling.safetensors");
+        std::os::unix::fs::symlink(directory.path().join("missing-target"), &dangling).unwrap();
+        let err = install_blob_linux(
+            &temp_path,
+            &dangling,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(io_err.raw_os_error(), Some(libc::EEXIST));
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(temp_path.exists());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_blob_propagates_non_fallback_and_hard_link_errors_with_source_and_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut temp_file, temp_path) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut temp_file, b"payload").unwrap();
+        drop(temp_file);
+
+        let temp_display = temp_path.display().to_string();
+        let untouched = directory.path().join("untouched.safetensors");
+        let err = install_blob_linux(
+            &temp_path,
+            &untouched,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EXDEV)),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        assert_install_error(
+            err.as_ref(),
+            std::io::ErrorKind::CrossesDevices,
+            libc::EXDEV,
+            &[&temp_display, &untouched.display().to_string()],
+        );
+        assert!(!untouched.exists());
+        assert!(temp_path.exists());
+
+        let missing_parent = directory
+            .path()
+            .join("no-such-dir")
+            .join("blob.safetensors");
+        let err = install_blob_linux(
+            &temp_path,
+            &missing_parent,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        assert_install_error(
+            err.as_ref(),
+            std::io::ErrorKind::NotFound,
+            libc::ENOENT,
+            &[
+                &temp_display,
+                &missing_parent.display().to_string(),
+                "hard-link fallback",
+            ],
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_blob_fallback_retains_published_destination_when_cleanup_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut temp_file, temp_path) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut temp_file, b"published").unwrap();
+        drop(temp_file);
+
+        let destination = directory.path().join("published.safetensors");
+        let err = install_blob_linux(
+            &temp_path,
+            &destination,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            |_| Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+        )
+        .unwrap_err();
+        assert_install_error(
+            err.as_ref(),
+            std::io::ErrorKind::PermissionDenied,
+            libc::EACCES,
+            &[
+                &temp_path.display().to_string(),
+                &destination.display().to_string(),
+            ],
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"published");
+        assert!(temp_path.exists());
+
+        // A later install observes AlreadyExists and preserves the published blob.
+        let (mut retry_file, retry_temp) = temporary(directory.path(), "blob").unwrap();
+        std::io::Write::write_all(&mut retry_file, b"published").unwrap();
+        drop(retry_file);
+        let retry_err = install_blob_linux(
+            &retry_temp,
+            &destination,
+            |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            |path| std::fs::remove_file(path),
+        )
+        .unwrap_err();
+        let retry_io = retry_err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(retry_io.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"published");
     }
 }

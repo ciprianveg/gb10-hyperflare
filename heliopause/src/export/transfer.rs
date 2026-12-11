@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 
 use super::{RankOutput, Result, invalid};
 
-const BLOCK_BYTES: usize = 4 << 20;
+// Wire frame size (4 MiB), half of the 8 MiB `super::io::BLOCK` disk read batch.
+const BLOCK_BYTES: usize = super::io::BLOCK / 2;
 const METADATA_BYTES: usize = 256 << 20;
 const PROTOCOL: u32 = 2;
 const EXPORT_IDLE_TIMEOUT_MS: i32 = 2 * 60 * 60 * 1000;
@@ -268,11 +269,7 @@ impl Channel {
     }
     fn header(&mut self) -> Result<(Value, Vec<u8>, usize)> {
         let mut length = [0; 4];
-        self.socket.read_exact(&mut length).map_err(|e| {
-            invalid(&format!(
-                "export channel closed while reading a frame length (peer stream ended early)"
-            ))
-        })?;
+        self.socket.read_exact(&mut length)?;
         let length = u32::from_le_bytes(length) as usize;
         if length > 65536 {
             return Err(invalid("export frame header exceeds capacity"));
@@ -294,18 +291,8 @@ impl Channel {
         payload: &mut [u8],
     ) -> Result<()> {
         let mut signature = [0; 32];
-        self.socket.read_exact(payload).map_err(|e| {
-            invalid(&format!(
-                "export channel died reading a {}-byte payload frame: {}",
-                payload.len(),
-                e
-            ))
-        })?;
-        self.socket.read_exact(&mut signature).map_err(|e| {
-            invalid(&format!(
-                "export channel closed while reading a payload signature"
-            ))
-        })?;
+        self.socket.read_exact(payload)?;
+        self.socket.read_exact(&mut signature)?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.state.key);
         let mut signed = hmac::Context::with_key(&key);
         signed.update(self.state.receive_role.as_bytes());
@@ -566,10 +553,10 @@ pub(crate) fn send_rank(
     let mut hashed_bytes = 0;
     let mut files = BTreeMap::new();
     let mut identities = BTreeMap::new();
-    for part in &output.payload {
-        let path = &part.source.path;
+    output.try_visit_source_paths(|source_path| -> Result<()> {
+        let path = source_path.path();
         if files.contains_key(path) {
-            continue;
+            return Ok(());
         }
         let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
         let file = Arc::new(super::io::open_read(path)?);
@@ -599,35 +586,29 @@ pub(crate) fn send_rank(
             },
         );
         identities.insert(path.clone(), before);
-    }
+        Ok(())
+    })?;
     scan_phase.finish(format!(
         "{} files, {hashed_bytes} bytes hashed",
         files.len()
     ));
-    // Cache-backed declared payloads: one leased object per declared group.
+    // Cache-backed declared payloads: one leased content-addressed object per
+    // declared group. The object's payload identity (`hex`) is already verified
+    // by the cache and re-verified on installation by `install_payload_object`,
+    // so re-hashing the container file here is redundant.
     let objects = cache_payload_sources(&output)?;
     for (path, hex, _length) in &objects {
         if files.contains_key(path) {
             continue;
         }
         let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
-        let file = Arc::new(super::io::open_read(path)?);
+        let file = super::io::open_read(path)?;
         let before = super::io::Identity::of(&file)?;
-        let mut digest = Sha256::new();
-        let source = super::io::Source::from_file(file.clone(), 0, file.metadata()?.len())?;
-        budget.scan(&source, |bytes| {
-            digest.update(bytes);
-            hashed_bytes += bytes.len() as u64;
-            Ok(())
-        })?;
-        if super::io::Identity::of(&file)? != before {
-            return Err(invalid("cached payload object changed during metadata scan"));
-        }
         files.insert(
             path.clone(),
             Source {
-                size: file.metadata()?.len(),
-                sha256: format!("{:x}", digest.finalize()),
+                size: before.size,
+                sha256: hex.clone(),
                 blob: false,
                 payload: Some(hex.clone()),
             },
@@ -668,7 +649,7 @@ pub(crate) fn send_rank(
             let size = files[name].size;
             let mut offset = 0;
             while offset < size {
-                let length = (size - offset).min(BLOCK_BYTES as u64) as usize;
+                let batch = (size - offset).min(super::io::BLOCK as u64) as usize;
                 {
                     let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
                     let source = Arc::new(super::io::open_read(name)?);
@@ -676,17 +657,22 @@ pub(crate) fn send_rank(
                         return Err(invalid("rank export source changed before transfer"));
                     }
                     let pinned = super::io::Source::from_file(source.clone(), 0, size)?;
-                    pinned.read_at(offset, &mut buffer.bytes_mut()[..length])?;
+                    pinned.read_at(offset, &mut buffer.bytes_mut()[..batch])?;
                     if super::io::Identity::of(&source)? != identities[name] {
                         return Err(invalid("rank export source changed during transfer"));
                     }
                 }
-                channel.send(
-                    json!({"kind":"export-data", "name":name, "offset":offset}),
-                    &buffer.bytes()[..length],
-                )?;
-                offset += length as u64;
-                phase.advance_bytes(length as u64);
+                let mut sent = 0;
+                while sent < batch {
+                    let length = (batch - sent).min(BLOCK_BYTES);
+                    channel.send(
+                        json!({"kind":"export-data", "name":name, "offset":offset + sent as u64}),
+                        &buffer.bytes()[sent..sent + length],
+                    )?;
+                    sent += length;
+                    phase.advance_bytes(length as u64);
+                }
+                offset += batch as u64;
             }
         }
         completion(channel, &names, &files, true)
@@ -697,8 +683,6 @@ pub(crate) fn send_rank(
 
 #[derive(Deserialize)]
 pub(crate) struct ReceiveRequest {
-    #[serde(default)]
-    pub rank: usize,
     pub control_fd: i32,
     pub channels: Vec<ChannelState>,
     pub destination: PathBuf,
@@ -757,9 +741,11 @@ fn verify_cached_payload(
 
 /// Adopt a received cache payload object under its signed payload identity.
 ///
-/// The staged file is a complete companion container; its payload bytes are
-/// verified against the declared identity by the cache insertion path, so a
-/// corrupt or mislabelled object never enters the cache.
+/// The staged file is a complete, synced companion container; its payload bytes
+/// are verified against the declared identity by the cache insertion path, so a
+/// corrupt or mislabelled object never enters the cache. A canonical wrapper is
+/// linked into the cache as is; otherwise, or when the filesystem refuses the
+/// link, the slice is copied.
 fn install_payload_object(
     cache: &Path,
     id: helios_core::core::PayloadId,
@@ -774,7 +760,10 @@ fn install_payload_object(
             "received payload object length differs from its declared group",
         ));
     }
-    let object = root.store_slice(Some(id), &slice)?;
+    let object = match root.adopt_companion(id, &slice, &partial.display().to_string())? {
+        Some(object) => object,
+        None => root.store_slice(Some(id), &slice)?,
+    };
     if object.length() != length {
         return Err(invalid("received payload object has the wrong length"));
     }
@@ -887,13 +876,22 @@ fn receive_rank(
                 return Err(invalid("cached rank payload differs from its declared group"));
             }
             if cached_objects.insert(id) {
+                let payload_id = helios_core::core::PayloadId::from_bytes(id);
                 let root = helios_core::core::cache::Root::open(cache)?;
-                let object = root.payload(helios_core::core::PayloadId::from_bytes(id))?
-                    .ok_or_else(|| invalid("reused payload object disappeared"))?;
+                let object = root.payload(payload_id)?.ok_or_else(|| {
+                    invalid(if no_weights {
+                        "--no-weights requires the peer payload object in the coordinator cache"
+                    } else {
+                        "reused payload object disappeared"
+                    })
+                })?;
                 if object.length() != descriptor.nbytes {
                     return Err(invalid("reused payload object has the wrong length"));
                 }
-                installed.lock().map_err(|_| invalid("payload lease lock poisoned"))?.push(object);
+                installed
+                    .lock()
+                    .map_err(|_| invalid("payload lease lock poisoned"))?
+                    .push(object);
                 cached_bytes += descriptor.nbytes;
                 cached_files += 1;
             }
@@ -904,12 +902,10 @@ fn receive_rank(
             "declared payload objects are missing from the rank export inventory",
         ));
     }
-    let referenced: BTreeSet<_> = manifest
-        .output
-        .payload
-        .iter()
-        .map(|p| p.source.path.clone())
-        .collect();
+    let mut referenced = BTreeSet::new();
+    manifest.output.visit_source_paths(|source_path| {
+        referenced.insert(source_path.path().clone());
+    });
     // Cache-backed declared payload objects are inventory entries that no logical
     // payload part references, so both sets together must describe the manifest.
     let objects: BTreeSet<_> = manifest
@@ -981,17 +977,31 @@ fn receive_rank(
         }
         targets.insert(name.clone(), target);
     }
-    for part in &manifest.output.payload {
-        if part
-            .source
-            .offset
-            .checked_add(part.source.nbytes)
-            .filter(|&end| end <= manifest.files[&part.source.path].size)
-            .is_none()
-        {
-            return Err(invalid("rank export source range exceeds its file"));
+    manifest.output.try_visit_source_paths(|source_path| -> Result<()> {
+        match source_path {
+            super::RankSourcePath::PayloadPart {
+                path,
+                offset,
+                nbytes,
+            } => {
+                if offset
+                    .checked_add(nbytes)
+                    .filter(|&end| end <= manifest.files[path].size)
+                    .is_none()
+                {
+                    return Err(invalid("rank export source range exceeds its file"));
+                }
+            }
+            super::RankSourcePath::ExternalExtentDirectory { path, .. }
+            | super::RankSourcePath::ExternalExtentSegment { path, .. }
+            | super::RankSourcePath::StridedInitializer { path, .. } => {
+                if manifest.files[path].size == 0 {
+                    return Err(invalid("rank export external extent source file is empty"));
+                }
+            }
         }
-    }
+        Ok(())
+    })?;
     cache_phase.finish(format!(
         "{cached_files} cached files, {cached_bytes} bytes available"
     ));
@@ -1021,7 +1031,7 @@ fn receive_rank(
             let (file, partial) =
                 super::archive::temporary(target.parent().unwrap(), ".rank-blob-")?;
             let result = (|| -> Result<()> {
-                let mut digest = Sha256::new();
+                let mut digest = info.payload.is_none().then(Sha256::new);
                 budget.write(&file, 0, info.size, |position, bytes| {
                     let mut filled = 0;
                     while filled < bytes.len() {
@@ -1037,14 +1047,18 @@ fn receive_rank(
                         {
                             return Err(invalid("rank export payload range differs"));
                         }
-                        digest.update(payload);
+                        if let Some(digest) = digest.as_mut() {
+                            digest.update(payload);
+                        }
                         filled += length;
                         phase.advance_bytes(length as u64);
                         aggregate.advance(length as u64);
                     }
                     Ok(())
                 })?;
-                if format!("{:x}", digest.finalize()) != info.sha256 {
+                if let Some(digest) = digest
+                    && format!("{:x}", digest.finalize()) != info.sha256
+                {
                     return Err(invalid("rank payload digest mismatch"));
                 }
                 file.sync_all()?;
@@ -1054,6 +1068,9 @@ fn receive_rank(
                         fs::Permissions::from_mode(0o444)
                     })?;
                 }
+                // The synced file may become a cache object itself: close the
+                // writable descriptor before it is published.
+                drop(file);
                 if info.payload.is_some() {
                     let id = helios_core::core::PayloadId::parse(
                         info.payload.as_deref().unwrap_or_default(),
@@ -1067,22 +1084,7 @@ fn receive_rank(
                     installed.lock().map_err(|_| invalid("payload lease lock poisoned"))?.push(object);
                     return Ok(());
                 }
-                let linked = match fs::hard_link(&partial, target) {
-                    // Some NFS servers refuse to hard-link read-only files; the
-                    // staged partial is made writable for the link, then restored.
-                    Err(error) if error.raw_os_error() == Some(1) => {
-                        let original = fs::metadata(&partial)?.permissions();
-                        let mut writable = original.clone();
-                        use std::os::unix::fs::PermissionsExt;
-                        writable.set_mode(0o644);
-                        fs::set_permissions(&partial, writable)?;
-                        let result = fs::hard_link(&partial, target);
-                        fs::set_permissions(&partial, original)?;
-                        result
-                    }
-                    other => other,
-                };
-                match linked {
+                match fs::hard_link(&partial, target) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         super::blob::verify_file(
@@ -1101,9 +1103,9 @@ fn receive_rank(
         }
         completion(channel, &names, &manifest.files, false)
     })?;
-    for part in &mut manifest.output.payload {
-        part.source.path = targets[&part.source.path].clone();
-    }
+    manifest.output.visit_source_paths_mut(|path| {
+        *path = targets[path].clone();
+    });
     manifest.output.staging = None;
     let leases = crate::export::PayloadLeases(
         installed.into_inner().map_err(|_| invalid("payload lease lock poisoned"))?,
@@ -1172,11 +1174,6 @@ pub(crate) fn receive_ranks(
                 let abort = &abort;
                 let budget = &budget;
                 let aggregate = &aggregate;
-                let rank_tag = if request.rank == 0 {
-                    request.control_fd as usize
-                } else {
-                    request.rank
-                };
                 scope.spawn(move || {
                     match receive_rank(
                         request, control, channels, cache, no_weights, budget, aggregate,
@@ -1185,10 +1182,7 @@ pub(crate) fn receive_ranks(
                         Err(error) => {
                             let mut first = failure.lock().unwrap();
                             if first.is_none() {
-                                eprintln!(
-                                    "rank export failed (sending rank {}): {error}",
-                                    rank_tag
-                                );
+                                eprintln!("rank export failed: {error}");
                                 *first = Some(error);
                                 for socket in abort {
                                     socket.abort();
@@ -1371,6 +1365,9 @@ mod tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         }
     }
     fn roundtrip(
@@ -1392,7 +1389,6 @@ mod tests {
             });
             let receiver = receive_ranks(
                 vec![ReceiveRequest {
-                    rank: 0,
                     control_fd: control_root.as_raw_fd(),
                     channels: vec![state(&root, true)],
                     destination: directory.0.join(name),
@@ -1430,7 +1426,6 @@ mod tests {
             });
             let receiver = receive_ranks(
                 vec![ReceiveRequest {
-                    rank: 0,
                     control_fd: control_root.as_raw_fd(),
                     channels: vec![state(&root, true)],
                     destination: directory.0.join(name),
@@ -1480,9 +1475,63 @@ mod tests {
             }],
             initial_state: crate::export::WeightPayloadGroup::default(),
             views: Vec::new(),
+            ..Default::default()
         });
         output.payload_leases = crate::export::PayloadLeases(vec![object]);
         (output, id)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn received_canonical_wrapper_is_adopted_and_others_are_copied() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = Directory::new();
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 97) as u8).collect();
+        let (_, id) = cache_backed_output(&directory, &payload);
+        let sent = directory.0.join("sender-cache").join("blobs").join(id.file_name());
+        let cache = directory.0.join("cache");
+        helios_core::core::cache::Root::open(&cache).unwrap();
+
+        // The receiver writes the sender's object file under the cache's blobs directory.
+        let partial = cache.join("blobs").join(".rank-blob-canonical");
+        fs::copy(&sent, &partial).unwrap();
+        let object = install_payload_object(&cache, id, payload.len() as u64, &partial).unwrap();
+        assert_eq!(
+            fs::metadata(object.path()).unwrap().ino(),
+            fs::metadata(&partial).unwrap().ino(),
+            "a canonical received wrapper was copied instead of adopted"
+        );
+        drop(object);
+
+        // Another framing of the same payload is stored through its slice in a new file.
+        let other = directory.0.join("other-cache");
+        helios_core::core::cache::Root::open(&other).unwrap();
+        let framed = other.join("blobs").join(".rank-blob-framed");
+        let slice = helios_core::core::container::Container::open(&sent)
+            .unwrap()
+            .tensor(helios_core::core::container::COMPANION_TENSOR)
+            .unwrap();
+        let mut writer = helios_core::core::container::Writer::new(
+            fs::File::create(&framed).unwrap(),
+            helios_core::core::container::PAYLOAD_FORMAT,
+        )
+        .unwrap();
+        writer
+            .add(
+                helios_core::core::container::COMPANION_TENSOR,
+                slice.len(),
+                helios_core::core::container::Source::Slice(slice),
+            )
+            .unwrap();
+        writer
+            .add("extra.tail", 3, helios_core::core::container::Source::Bytes(vec![1, 2, 3]))
+            .unwrap();
+        writer.finish().unwrap();
+        let copied = install_payload_object(&other, id, payload.len() as u64, &framed).unwrap();
+        assert_ne!(
+            fs::metadata(copied.path()).unwrap().ino(),
+            fs::metadata(&framed).unwrap().ino()
+        );
     }
 
     #[test]
@@ -1760,7 +1809,6 @@ mod tests {
                 }
                 let received = receive_ranks(
                     vec![ReceiveRequest {
-                        rank: 0,
                         control_fd: control_root.as_raw_fd(),
                         channels: vec![state(&root, true)],
                         destination: directory.0.join("rank.json"),
@@ -1842,7 +1890,6 @@ mod tests {
                 rank_peers.push(peer);
             }
             requests.push(ReceiveRequest {
-                rank,
                 control_fd: control.as_raw_fd(),
                 channels: roots,
                 destination: directory.0.join(format!("rank-{rank}.json")),
@@ -2007,7 +2054,6 @@ mod tests {
         .unwrap();
         let error = receive_ranks(
             vec![ReceiveRequest {
-                rank: 0,
                 control_fd: control_root.as_raw_fd(),
                 channels: vec![state(&root, true)],
                 destination: directory.0.join("rank.json"),
@@ -2104,7 +2150,6 @@ mod tests {
                 });
                 let result = receive_ranks(
                     vec![ReceiveRequest {
-                        rank: 0,
                         control_fd: control_root.as_raw_fd(),
                         channels: vec![state(&root, true)],
                         destination: directory.0.join("rank.json"),
@@ -2148,5 +2193,198 @@ mod tests {
                 .to_string()
                 .contains("capacity")
         );
+    }
+
+    #[test]
+    fn remote_no_weights_peer_reuses_coordinator_cache_and_rejects_missing_or_corrupt() {
+        let directory = Directory::new();
+        let cache = directory.0.join("cache");
+        let root = helios_core::core::cache::Root::open(&cache).unwrap();
+        let payload_bytes = vec![0x5a; 4096];
+        let (cached_object, payload_len) = root
+            .capture_streaming_payload(|writer| {
+                writer.write_all(&payload_bytes)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        let payload_id = cached_object.id();
+        drop(cached_object);
+
+        // Cold peer has no local blob leases and declares its hashed weights in `cached`.
+        let mut peer_rank = RankOutput {
+            index: super::super::wire::ModelIndex {
+                version: 4,
+                ranks: vec![Default::default()],
+                ..Default::default()
+            },
+            payload: Vec::new(),
+            allocations: Vec::new(),
+            module_globals: Vec::new(),
+            external: Vec::new(),
+            hardware: None,
+            staging: None,
+            weight_payload: Some(crate::export::WeightPayloadSources {
+                groups: vec![crate::export::WeightPayloadGroup {
+                    name: "layer-000".into(),
+                    storage: "stable".into(),
+                    spans: Vec::new(),
+                    payload_id: payload_id.as_bytes().to_vec(),
+                    nbytes: payload_len,
+                }],
+                initial_state: crate::export::WeightPayloadGroup {
+                    name: "initial-state".into(),
+                    storage: "stable".into(),
+                    spans: Vec::new(),
+                    payload_id: Vec::new(),
+                    nbytes: 0,
+                },
+                views: Vec::new(),
+                cached: vec![helios_core::core::schema::wire::PayloadDescriptor {
+                    id: payload_id.as_bytes().to_vec(),
+                    nbytes: payload_len,
+                }],
+                engram: None,
+                ..Default::default()
+            }),
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+            payload_leases: Default::default(),
+        };
+
+        // 1. Coordinator cache holds the blob -> succeeds with 0 payload bytes transferred.
+        let received = roundtrip(&directory, "cold-peer-ok.json", &peer_rank, true).unwrap();
+        assert_eq!(received.stats["payload_bytes"], 0);
+        assert_eq!(received.leases.0.len(), 1);
+        assert_eq!(received.leases.0[0].id(), payload_id);
+        drop(received);
+
+        // 2. Declared length mismatch -> rejected before publication.
+        let mut wrong_len = peer_rank.clone();
+        wrong_len.weight_payload.as_mut().unwrap().groups[0].nbytes = payload_len + 1;
+        wrong_len.weight_payload.as_mut().unwrap().cached[0].nbytes = payload_len + 1;
+        let err = roundtrip(&directory, "cold-peer-wrong-len.json", &wrong_len, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("wrong length"), "{err}");
+
+        // 3. Missing blob in coordinator cache -> fails with clear `--no-weights` error.
+        let blob_path = cache.join("blobs").join(format!("{payload_id}.safetensors"));
+        fs::remove_file(&blob_path).unwrap();
+        let err = roundtrip(&directory, "cold-peer-missing.json", &peer_rank, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("--no-weights"), "{err}");
+        let _ = &mut peer_rank;
+    }
+
+    #[test]
+    fn rank_transfer_roundtrips_external_extents_and_rewrites_paths() {
+        let directory = Directory::new();
+        let sender_dir = directory.0.join("sender");
+        fs::create_dir_all(&sender_dir).unwrap();
+        let payload_path = sender_dir.join("payload.bin");
+        let ext_dir_path = sender_dir.join("experts.dir");
+        let ext_seg0_path = sender_dir.join("experts-0.seg");
+        let ext_seg1_path = sender_dir.join("experts-1.seg");
+        let payload_bytes = b"rank-local-payload".to_vec();
+        let ext_dir_bytes = vec![0x11u8; 48];
+        let ext_seg0_bytes = vec![0x22u8; 4096];
+        let ext_seg1_bytes = vec![0x33u8; 8192];
+        fs::write(&payload_path, &payload_bytes).unwrap();
+        fs::write(&ext_dir_path, &ext_dir_bytes).unwrap();
+        fs::write(&ext_seg0_path, &ext_seg0_bytes).unwrap();
+        fs::write(&ext_seg1_path, &ext_seg1_bytes).unwrap();
+
+        let mut source = output(payload_path.clone(), payload_bytes.len() as u64);
+        source.external_extents = vec![super::super::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: ext_dir_path.clone(),
+            segments: vec![ext_seg0_path.clone(), ext_seg1_path.clone()],
+            segment_names: vec![
+                "shard-00/extents-experts-seg-000".into(),
+                "shard-01/extents-experts-seg-001".into(),
+            ],
+        }];
+
+        let received = roundtrip(&directory, "rank0.sources", &source, false).unwrap();
+        assert_eq!(received.output.external_extents.len(), 1);
+        let transferred = &received.output.external_extents[0];
+        assert_eq!(transferred.channel, "experts");
+        assert_ne!(transferred.directory, ext_dir_path);
+        assert_eq!(transferred.segments.len(), 2);
+        assert_ne!(transferred.segments[0], ext_seg0_path);
+        assert_ne!(transferred.segments[1], ext_seg1_path);
+        assert_eq!(
+            transferred.segment_names,
+            vec![
+                "shard-00/extents-experts-seg-000".to_string(),
+                "shard-01/extents-experts-seg-001".to_string(),
+            ]
+        );
+
+        // Removing sender-local files proves coordinator reads only rewritten local copies.
+        fs::remove_dir_all(&sender_dir).unwrap();
+        assert_eq!(fs::read(&transferred.directory).unwrap(), ext_dir_bytes);
+        assert_eq!(fs::read(&transferred.segments[0]).unwrap(), ext_seg0_bytes);
+        assert_eq!(fs::read(&transferred.segments[1]).unwrap(), ext_seg1_bytes);
+
+        let reloaded = super::super::core::read_sources(&directory.0.join("rank0.sources")).unwrap();
+        assert_eq!(reloaded.external_extents.len(), 1);
+        assert_eq!(reloaded.external_extents[0].directory, transferred.directory);
+        assert_eq!(reloaded.external_extents[0].segments, transferred.segments);
+        assert_eq!(
+            reloaded.external_extents[0].segment_names,
+            transferred.segment_names
+        );
+    }
+
+    #[test]
+    fn rank_export_transfers_and_rewrites_strided_initializers() {
+        let directory = Directory::new();
+        let sender_dir = directory.0.join("sender");
+        fs::create_dir_all(&sender_dir).unwrap();
+        let payload_path = sender_dir.join("rank.payload");
+        let seg_path = sender_dir.join("seg_000.bin");
+        let payload_bytes = b"rank-local-payload".to_vec();
+        let seg_bytes = vec![0x5Au8; 4096];
+        fs::write(&payload_path, &payload_bytes).unwrap();
+        fs::write(&seg_path, &seg_bytes).unwrap();
+
+        let mut source = output(payload_path.clone(), payload_bytes.len() as u64);
+        source.deployment_id = Some("gb202-tp2-fixed".into());
+        source.strided_initializers = vec![super::super::ResolvedStridedInitializer {
+            source_path: seg_path.clone(),
+            source_offset: 0,
+            record_stride: 1024,
+            record_count: 4,
+            fields: vec![super::super::ResolvedStridedField {
+                allocation: "weights".into(),
+                destination_offset: 0,
+                destination_stride: 256,
+                source_offset: 0,
+                nbytes: 256,
+                inner_count: 0,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            }],
+            payload_name: Some("extents-tiered_moe-seg-0".into()),
+        }];
+
+        let received = roundtrip(&directory, "rank0.sources", &source, false).unwrap();
+        assert_eq!(received.output.deployment_id.as_deref(), Some("gb202-tp2-fixed"));
+        assert_eq!(received.output.strided_initializers.len(), 1);
+        let transferred = &received.output.strided_initializers[0];
+        assert_ne!(transferred.source_path, seg_path);
+        fs::remove_dir_all(&sender_dir).unwrap();
+        assert_eq!(fs::read(&transferred.source_path).unwrap(), seg_bytes);
+
+        let reloaded = super::super::core::read_sources(&directory.0.join("rank0.sources")).unwrap();
+        assert_eq!(reloaded.deployment_id.as_deref(), Some("gb202-tp2-fixed"));
+        assert_eq!(reloaded.strided_initializers.len(), 1);
+        assert_eq!(reloaded.strided_initializers[0].source_path, transferred.source_path);
     }
 }

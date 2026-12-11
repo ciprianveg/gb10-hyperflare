@@ -35,8 +35,8 @@ const GIB: f64 = (1u64 << 30) as f64;
 /// What a core needs from the pool.
 #[derive(Clone, Debug)]
 pub struct Needs {
-    /// The hardware revision every GPU of the group must have: `gb10`, `gb202`, `gb300`, or
-    /// `sm{major}{minor}`.
+    /// The hardware revision every GPU of the group must have: a `PLATFORMS` name, or
+    /// `sm{major}{minor}` for a core that records no device identity.
     pub revision: String,
     /// True for a multi-host core: one node per rank, one GPU each. False for a single-host
     /// tensor-parallel core: one node with one GPU per rank, run as one process.
@@ -743,6 +743,7 @@ mod tests {
             revision: revision.into(),
             memory_total: 256 * GIBIBYTE,
             memory_free: free_gib * GIBIBYTE,
+            integrated: None,
             group: holder.map(Into::into),
         }
     }
@@ -776,6 +777,8 @@ mod tests {
             gpus_error: None,
             cores,
             address_toward: None,
+            host_memory_total: None,
+            host_memory_free: None,
         };
         (name.into(), status)
     }

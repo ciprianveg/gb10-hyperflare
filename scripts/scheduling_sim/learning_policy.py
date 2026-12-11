@@ -19,6 +19,8 @@ POLICIES = ("known", "ttl", "jitter", "ema", "greedy", "epsilon", "softmax",
 EXPLORATORY = frozenset(("epsilon", "softmax", "optimism", "thompson", "predictive", "targeted",
                          "retained-refresh"))
 HARM_CAP_MS = 1.0
+MAX_COLD_SEED_MISSES = 2
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -44,8 +46,11 @@ class PolicyConfig:
     initial_discovery: str = "productive"
     mean_estimator: str = "arithmetic"
     partial_blocks: bool = False
+    retain_idle_credit: bool = _UNSET
 
     def __post_init__(self):
+        if self.retain_idle_credit is _UNSET:
+            object.__setattr__(self, "retain_idle_credit", self.policy == "retained-refresh")
         if self.policy not in POLICIES or self.estimator not in ("cumulative", "regime", "log-regime"):
             raise ValueError("unknown learning policy or estimator")
         if not isfinite(self.epsilon) or not 0 <= self.epsilon <= 1:
@@ -73,12 +78,14 @@ class PolicyConfig:
             raise ValueError("peer service-delay fraction must be in [0, 1)")
         if self.harm_alpha is not None and self.probe_harm_ms is not None:
             raise ValueError("hard and funded peer service-delay controls are mutually exclusive")
-        if self.initial_discovery not in ("productive", "native"):
-            raise ValueError("initial discovery must be productive or native")
+        if self.initial_discovery not in ("productive", "native", "interpolated"):
+            raise ValueError("initial discovery must be productive, native, or interpolated")
         if self.mean_estimator not in ("arithmetic", "ema"):
             raise ValueError("operational mean must be arithmetic or ema")
         if type(self.partial_blocks) is not bool:
             raise ValueError("partial timing blocks must be a boolean")
+        if type(self.retain_idle_credit) is not bool:
+            raise ValueError("retain_idle_credit must be a boolean")
         if self.policy == "retained-refresh" and (not self.funded or self.estimator != "cumulative"):
             raise ValueError("retained-refresh requires funding and the cumulative timing estimator")
         if self.policy == "retained-refresh" and (self.probe_harm_ms is not None or self.harm_alpha is not None):
@@ -103,6 +110,11 @@ class LearningScheduler:
         self.value = value
         self.config = config
         self.catalog = tuple(sorted(catalog, key=lambda g: g.name))
+        self._graph_specs = {g.name: g for g in self.catalog}
+        self._cold_seed_backoff = False
+        self._cold_seed_misses = 0
+        self._planned_cold_seed = False
+        self._inflight_cold_seed = False
         self.utility = UtilityScheduler(value, utility_config)
         self.estimates: dict[str, TimingEstimate] = {}
         self._ema: dict[str, float] = {}
@@ -159,7 +171,8 @@ class LearningScheduler:
     def _graph(self, spec: GraphSpec, duration: float | None) -> Graph:
         # Unknown descriptors carry geometry only; their placeholder never enters a rate.
         return Graph(spec.name, duration if duration is not None else 1.0,
-                     spec.prefill_capacity, spec.decode_capacity, spec.width)
+                     spec.prefill_capacity, spec.decode_capacity, spec.width,
+                     spec.prefill_batch_capacity, spec.packed_token_capacity)
 
     def _unknown_lane_value(self, lane: Lane) -> float:
         value = self.utility.lane_value(lane)
@@ -179,10 +192,11 @@ class LearningScheduler:
         result = []
         for action in actions:
             graph = action.graph
-            if costs[graph.name] is None and graph.prefill_capacity:
+            if costs[graph.name] is None and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
                 prompt = next((lane for lane in action.lanes if lane.prefill), None)
                 remaining = next((v.remaining_prefill for v in views if prompt and v.name == prompt.name), 0)
-                if any(g.prefill_capacity and g.prefill_capacity < graph.prefill_capacity
+                if any(g.prefill_capacity and g.prefill_batch_capacity == 1
+                       and g.prefill_capacity < graph.prefill_capacity
                        and g.decode_capacity == graph.decode_capacity and g.width == graph.width
                        and (prompt is None or min(remaining, g.prefill_capacity) == prompt.prefill)
                        for g in self.catalog):
@@ -190,17 +204,98 @@ class LearningScheduler:
             result.append(action)
         return result
 
+    def _natural_fit_prefill_capacity(self, remaining: int) -> int | None:
+        best = None
+        for graph in self.catalog:
+            if graph.prefill_capacity and not graph.decode_capacity and graph.prefill_batch_capacity == 1:
+                work = min(remaining, graph.prefill_capacity)
+                if work and (best is None or work > best[0] or (work == best[0] and graph.prefill_capacity < best[1])):
+                    best = (work, graph.prefill_capacity)
+        return best[1] if best is not None else None
+
+    @staticmethod
+    def _is_pure_prefill(graph) -> bool:
+        return bool(graph.prefill_capacity and not graph.decode_capacity)
+
+    @staticmethod
+    def _prefill_token_capacity(graph) -> int:
+        return graph.packed_token_capacity if graph.prefill_batch_capacity >= 2 else graph.prefill_capacity
+
+    def _interpolated_prefill_duration(self, target: GraphSpec, means: dict[str, float | None]) -> float | None:
+        if not self._is_pure_prefill(target):
+            return None
+        target_cap = self._prefill_token_capacity(target)
+        target_packed = target.prefill_batch_capacity >= 2
+        exact = lo = lo_prev = hi = decode_floor = None
+
+        def better(same: bool, duration: float, cur_same: bool, cur_duration: float) -> bool:
+            return (same and not cur_same) or (same == cur_same and duration < cur_duration)
+
+        for graph in self.catalog:
+            duration = means[graph.name]
+            if duration is None or duration <= 0:
+                continue
+            if graph.decode_capacity and not graph.prefill_capacity:
+                decode_floor = duration if decode_floor is None else min(decode_floor, duration)
+                continue
+            if not self._is_pure_prefill(graph):
+                continue
+            cap = self._prefill_token_capacity(graph)
+            same_class = (graph.prefill_batch_capacity >= 2) == target_packed
+            if cap == target_cap:
+                if exact is None or better(same_class, duration, exact[0], exact[1]):
+                    exact = (same_class, duration)
+            elif cap > target_cap:
+                if (hi is None or cap < hi[0]
+                        or (cap == hi[0] and better(same_class, duration, hi[1], hi[2]))):
+                    hi = (cap, same_class, duration)
+            elif lo is None or cap > lo[0]:
+                if lo is not None:
+                    lo_prev = lo
+                lo = (cap, same_class, duration)
+            elif cap == lo[0]:
+                if better(same_class, duration, lo[1], lo[2]):
+                    lo = (cap, same_class, duration)
+            elif (lo_prev is None or cap > lo_prev[0]
+                    or (cap == lo_prev[0] and better(same_class, duration, lo_prev[1], lo_prev[2]))):
+                lo_prev = (cap, same_class, duration)
+        if exact is not None:
+            return exact[1]
+        if hi is not None:
+            c_hi, _, t_hi = hi
+            if lo is not None:
+                c_lo, _, t_lo = lo
+            elif decode_floor is not None:
+                c_lo, t_lo = 0, min(decode_floor, t_hi)
+            else:
+                return None
+            if t_hi <= t_lo:
+                return t_hi
+            return t_lo + (t_hi - t_lo) * (target_cap - c_lo) / (c_hi - c_lo)
+        if lo is None:
+            return None
+        c_lo, _, t_lo = lo
+        if lo_prev is not None and t_lo > lo_prev[2]:
+            c_0, t_0 = lo_prev[0], lo_prev[2]
+        elif decode_floor is not None and t_lo > decode_floor:
+            c_0, t_0 = 0, decode_floor
+        else:
+            return None
+        return t_lo + (t_lo - t_0) * (target_cap - c_lo) / (c_lo - c_0)
+
     def _rank_key(self, action: Action, clocks: dict[str, float]):
         return (-self.utility.score(action), action.graph.duration_ms,
-                min(clocks[l.name] for l in action.lanes),
-                action.graph.prefill_capacity + action.graph.decode_capacity * action.graph.width,
-                action.graph.name, tuple(l.name for l in action.lanes))
+                min(clocks[lane.name] for lane in action.lanes),
+                (action.graph.packed_token_capacity or action.graph.prefill_capacity)
+                + action.graph.decode_capacity * action.graph.width,
+                action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _bootstrap_key(self, action: Action, clocks: dict[str, float]):
         return (-sum(self._unknown_lane_value(lane) for lane in action.lanes),
-                min(clocks[l.name] for l in action.lanes),
-                action.graph.prefill_capacity + action.graph.decode_capacity * action.graph.width,
-                action.graph.name, tuple(l.name for l in action.lanes))
+                min(clocks[lane.name] for lane in action.lanes),
+                (action.graph.packed_token_capacity or action.graph.prefill_capacity)
+                + action.graph.decode_capacity * action.graph.width,
+                action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _ensure_estimates(self, names: set[str], means: dict[str, float | None],
                           incumbent: Action | None):
@@ -226,7 +321,8 @@ class LearningScheduler:
         if not isfinite(now_ms) or now_ms < self._now_ms:
             raise ValueError("learning scheduler clock must be finite and monotonic")
         means = self._means(now_ms)
-        native_discovery = (self.config.initial_discovery == "native"
+        interpolated_discovery = self.config.initial_discovery == "interpolated"
+        native_discovery = (self.config.initial_discovery in ("native", "interpolated")
                             or self.config.policy == "retained-refresh")
         graphs = tuple(self._graph(g, means[g.name]) for g in self.catalog)
         self.utility.prepare(views, graphs, now_ms,
@@ -246,9 +342,90 @@ class LearningScheduler:
         targeted = {}
         unknown = [a for a in actions if means[a.graph.name] is None]
         native_unknown = []
+        interpolated: dict[str, float] = {}
+        interpolated_actions: list[Action] = []
+        self._planned_cold_seed = False
+        cold_seed: int | None = None
+        cold_seed_family = False
+        yield_backed_off_cold_seed = False
+        active_age_price = (interpolated_discovery
+                            and self.utility.config.age_price > 0.0
+                            and bool(self.utility.ages))
         if native_discovery:
-            native_unknown = [a for a in self._actions(views, means)
-                              if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
+            raw_native = [a for a in self._actions(views, means)
+                          if means[a.graph.name] is None and not self.estimates[a.graph.name].count]
+            if active_age_price:
+                nat_fit = {v.name: self._natural_fit_prefill_capacity(v.remaining_prefill)
+                           for v in views if v.remaining_prefill}
+                has_measured_decode = any(
+                    means[g.name] is not None and means[g.name] > 0
+                    for g in self.catalog if g.decode_capacity and not g.prefill_capacity
+                )
+                has_measured_prefill = any(
+                    means[g.name] is not None and means[g.name] > 0
+                    for g in self.catalog if self._is_pure_prefill(g)
+                )
+                cold_seed_family = has_measured_decode and not has_measured_prefill
+                yield_backed_off_cold_seed = (
+                    cold_seed_family
+                    and self._cold_seed_backoff
+                    and incumbent is not None
+                    and incumbent.graph.decode_capacity > 0
+                )
+                eligible_pure_caps = [
+                    self._prefill_token_capacity(a.graph)
+                    for a in raw_native if self._is_pure_prefill(a.graph)
+                ]
+                cold_seed = (
+                    min(eligible_pure_caps)
+                    if cold_seed_family and self._cold_seed_misses < MAX_COLD_SEED_MISSES and eligible_pure_caps
+                    else None
+                )
+                has_solo_cold_seed = (
+                    cold_seed is not None
+                    and any(
+                        self._is_pure_prefill(a.graph)
+                        and a.graph.prefill_batch_capacity == 1
+                        and a.graph.prefill_capacity == cold_seed
+                        for a in raw_native
+                    )
+                )
+                raw_native_names = {a.graph.name for a in raw_native}
+                if not cold_seed_family:
+                    for graph in self.catalog:
+                        if graph.name in raw_native_names and self._is_pure_prefill(graph):
+                            estimate = self._interpolated_prefill_duration(graph, means)
+                            if estimate is not None:
+                                interpolated[graph.name] = estimate
+                for action in raw_native:
+                    graph = action.graph
+                    if self._is_pure_prefill(graph):
+                        if graph.name in interpolated:
+                            continue
+                        if yield_backed_off_cold_seed:
+                            continue
+                        if graph.prefill_batch_capacity == 1:
+                            target_cap = cold_seed if cold_seed is not None else nat_fit.get(action.lanes[0].name)
+                            if graph.prefill_capacity != target_cap:
+                                continue
+                        elif cold_seed is not None and (
+                            has_solo_cold_seed or graph.packed_token_capacity != cold_seed
+                        ):
+                            continue
+                    native_unknown.append(action)
+                if interpolated:
+                    interp_graphs = tuple(self._graph(g, interpolated[g.name])
+                                          for g in self.catalog if g.name in interpolated)
+                    interpolated_actions = [
+                        action for action in candidates(views, interp_graphs, self.value,
+                                                        lane_value=self.utility.action_lane_value)
+                        if (action.graph.prefill_batch_capacity >= 2
+                            or action.graph.prefill_capacity <= (nat_fit.get(action.lanes[0].name) or 0))
+                    ]
+            else:
+                native_unknown = raw_native
+        best_scored = (min(measured + interpolated_actions, key=lambda a: self._rank_key(a, clocks))
+                       if (measured or interpolated_actions) else None)
         soft_harm = self.config.policy == "targeted" and self.config.harm_alpha is not None
         phases = {"prefill" if lane.prefill else "decode" for lane in incumbent.lanes} if incumbent else set()
         unfunded_phases = sorted(phase for phase in phases if self.harm_credit_ms[phase] < HARM_CAP_MS)
@@ -256,15 +433,22 @@ class LearningScheduler:
             bootstrap = self._actions(views, means)
             selected = min(bootstrap, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "bootstrap", "no_measured_productive_choice"
-            if self.config.policy in ("ttl", "jitter") and any(
-                    self.estimates[a.graph.name].count for a in unknown):
+            if self.config.policy in ("ttl", "jitter") and self.estimates[selected.graph.name].count:
                 category, reason = "probe", "expired_or_unobserved"
-        elif self.config.policy in ("ttl", "jitter") and unknown:
-            selected = min(unknown, key=lambda a: self._bootstrap_key(a, clocks))
+        elif self.config.policy in ("ttl", "jitter") and (
+                ttl_unknown := ([
+                    a for a in unknown
+                    if self.estimates[a.graph.name].count
+                    and not (yield_backed_off_cold_seed and self._is_pure_prefill(a.graph))
+                ] if native_discovery else unknown)):
+            selected = min(ttl_unknown, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "probe", "expired_or_unobserved"
         elif native_unknown:
             selected = min(native_unknown, key=lambda a: self._bootstrap_key(a, clocks))
             category, reason = "bootstrap", "initial_unknown_graph"
+        elif best_scored is not None and best_scored.graph.name in interpolated:
+            selected = best_scored
+            category, reason = "bootstrap", "interpolated_prefill_discovery"
         elif self.config.policy == "retained-refresh":
             selected = incumbent
             stale = [action for action in measured if action.graph.name != incumbent.graph.name
@@ -278,30 +462,47 @@ class LearningScheduler:
                 category, reason = "probe", "stale_refresh"
         else:
             selected = incumbent
-            alternatives = {a.graph.name for a in actions} - {incumbent.graph.name}
+            explore_actions = actions
+            if active_age_price and (yield_backed_off_cold_seed or cold_seed_family):
+                explore_actions = [
+                    a for a in actions
+                    if not (
+                        means[a.graph.name] is None
+                        and self._is_pure_prefill(a.graph)
+                        and (
+                            yield_backed_off_cold_seed
+                            or (cold_seed is not None and self._prefill_token_capacity(a.graph) != cold_seed)
+                        )
+                    )
+                ]
+            alternatives = {a.graph.name for a in explore_actions} - {incumbent.graph.name}
             opportunity = bool(alternatives) and self.config.policy in EXPLORATORY and (
                 not self.config.funded or self.credit_ms >= self.config.credit_cap_ms) and (
                 not soft_harm or not unfunded_phases)
             if opportunity:
                 if self.config.policy == "targeted":
                     selected, reason, sampled, targeted = self._nominate_targeted(
-                        views, means, actions, incumbent, clocks)
+                        views, means, explore_actions, incumbent, clocks)
                 else:
-                    selected, reason, sampled = self._nominate(views, means, actions, incumbent, clocks)
+                    selected, reason, sampled = self._nominate(views, means, explore_actions, incumbent, clocks)
                 if selected.graph.name == incumbent.graph.name:
                     selected, reason = incumbent, "incumbent"
                 else:
                     category = "probe"
-        score = (sum(self._unknown_lane_value(lane) for lane in selected.lanes)
-                 if means[selected.graph.name] is None and not sampled
-                 else self.utility.score(selected))
+        priced = (means[selected.graph.name] is not None
+                  or selected.graph.name in sampled
+                  or selected.graph.name in interpolated)
+        score = (self.utility.score(selected) if priced
+                 else sum(self._unknown_lane_value(lane) for lane in selected.lanes))
         metadata = {"now_ms": now_ms, "opportunity": opportunity,
                     "opportunity_index": self.opportunities + int(opportunity),
                     "balance_before_ms": self.credit_ms, "mean_costs_ms": means,
                     "sampled_costs_ms": sampled, "log_scale": self.utility.log_scale,
                     "incumbent_graph": incumbent.graph.name if incumbent else None,
                     "incumbent_score": self.utility.score(incumbent) if incumbent else None,
-                    "score_kind": "unknown_value" if means[selected.graph.name] is None and not sampled else "value_rate"}
+                    "score_kind": "value_rate" if priced else "unknown_value"}
+        if interpolated:
+            metadata["interpolated_costs_ms"] = interpolated
         if self.config.policy == "targeted":
             metadata["targeted"] = {"occupied_ms": self._occupied_ms,
                                     "refresh_busy_ms": self.config.refresh_busy_ms, **targeted}
@@ -315,6 +516,15 @@ class LearningScheduler:
                                "lanes": [vars(lane) for lane in incumbent.lanes],
                                "live_requests": len(views)} if incumbent else None)}
             self._planned_reference = (incumbent, len(views)) if incumbent else None
+        self._planned_cold_seed = bool(
+            cold_seed is not None
+            and self._is_pure_prefill(selected.graph)
+            and self._prefill_token_capacity(selected.graph) == cold_seed
+            and (
+                category == "bootstrap"
+                or (self.config.policy in ("ttl", "jitter") and reason == "expired_or_unobserved")
+            )
+        )
         self._planned = Decision(selected, category, reason, means[selected.graph.name], score, metadata)
         self._plan_signature = signature
         return self._planned
@@ -573,17 +783,23 @@ class LearningScheduler:
                 decision.metadata["targeted"].get("arbitration", {}).get("contended", False))
         self._inflight = (operation_id, decision)
         self._inflight_reference = self._planned_reference
+        self._inflight_cold_seed = self._planned_cold_seed
         self._planned_reference = None
+        self._planned_cold_seed = False
         self._planned = None
         self._plan_signature = None
 
     def _observe(self, observation: TimingObservation):
+        spec = self._graph_specs.get(observation.graph_id)
         if not observation.valid:
             self.invalid_observations += 1
             return
         name, total = observation.graph_id, observation.total_ms
-        if name not in {g.name for g in self.catalog}:
+        if spec is None:
             raise ValueError("timing observation names an unknown physical graph")
+        if self._is_pure_prefill(spec):
+            self._cold_seed_backoff = False
+            self._cold_seed_misses = 0
         if name not in self.estimates:
             self._ensure_estimates({name}, self._means(observation.end_ms)
                                    if self.config.policy != "known" else {g.name: None for g in self.catalog}, None)
@@ -622,6 +838,23 @@ class LearningScheduler:
                 raise ValueError("completion progress exceeds its submitted lane")
         self.utility.observe(observation.elapsed_ms, committed)
         self._observe(observation)
+        executed_spec = self._graph_specs.get(observation.graph_id)
+        was_cold_seed = self._inflight_cold_seed
+        if executed_spec is not None:
+            if executed_spec.decode_capacity:
+                self._cold_seed_backoff = False
+            elif (
+                self._is_pure_prefill(executed_spec)
+                and not observation.valid
+                and was_cold_seed
+            ):
+                end_means = self._means(observation.end_ms)
+                if not any(
+                    end_means[g.name] is not None and end_means[g.name] > 0
+                    for g in self.catalog if self._is_pure_prefill(g)
+                ):
+                    self._cold_seed_backoff = True
+                    self._cold_seed_misses += 1
         duration = observation.elapsed_ms
         if self.config.policy == "targeted" and self.config.harm_alpha is not None:
             if decision.category == "probe":
@@ -664,11 +897,13 @@ class LearningScheduler:
         self._now_ms = observation.end_ms
         self._inflight = None
         self._inflight_reference = None
+        self._inflight_cold_seed = False
 
     def idle(self):
         if self._inflight is not None or self._planned is not None:
             raise ValueError("idle requires no planned or executing operation")
-        self.credit_ms = min(0.0, self.credit_ms)
+        if not self.config.retain_idle_credit:
+            self.credit_ms = min(0.0, self.credit_ms)
         if self.config.policy == "targeted" and self.config.harm_alpha is not None:
             self.harm_credit_ms = {phase: min(0.0, balance) for phase, balance in self.harm_credit_ms.items()}
 
@@ -693,7 +928,7 @@ class LearningScheduler:
                                          "balances_ms": dict(self.harm_credit_ms),
                                          "ordinary_lane_request_ms": dict(self.harm_ordinary_ms),
                                          "charged_request_ms": dict(self.harm_charged_ms)}
-        if self.config.initial_discovery == "native" or self.config.policy == "retained-refresh":
+        if self.config.initial_discovery in ("native", "interpolated") or self.config.policy == "retained-refresh":
             result["initial_discovery_count"] = self.bootstrap_count
             result["initial_discovery_ms"] = self.bootstrap_ms
         return result

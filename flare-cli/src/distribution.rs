@@ -45,6 +45,10 @@ struct Join {
     version: u32,
     rank: usize,
     endpoint: Endpoint,
+    /// Pre-context GPU and host-RAM capabilities probed on this rank's host; absent on older
+    /// version-4 peers.
+    #[serde(flatten)]
+    capability: runtime_core::RankCapability,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct FileSpec {
@@ -68,12 +72,17 @@ struct Plan {
     platform: String,
     #[serde(default)]
     tensor_parallel: u32,
+    /// Authenticated deployment ID selected by rank zero for payload cores.
+    #[serde(default)]
+    deployment_id: String,
     /// SHA-256 of rank zero's exact authenticated signed envelope.
     expected_envelope: [u8; 32],
     publisher: Publisher,
     topology: Topology,
     streams: usize,
     stage_only: bool,
+    #[serde(default)]
+    prestaged: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -128,64 +137,179 @@ pub struct Received {
     pub lease: Option<Entry>,
 }
 
-/// Rank zero already owns the trusted complete core. Peers receive only their required ranges.
-pub fn root(
-    core: &AuthorizedCore,
+fn probe_local_rank_capability() -> runtime_core::RankCapability {
+    match crate::hardware::probe_capabilities_isolated(&[0]) {
+        Ok(probed) => {
+            if let Some(err) = probed.probe_error.as_deref() {
+                eprintln!("warning: pre-context device capability probe failed: {err}");
+            }
+            runtime_core::RankCapability {
+                device: probed.devices.into_iter().next(),
+                host_ram: probed.host_ram.or_else(runtime_core::host_ram_bytes),
+            }
+        }
+        Err(err) => {
+            eprintln!("warning: pre-context device capability probe failed: {err}");
+            runtime_core::RankCapability {
+                device: None,
+                host_ram: runtime_core::host_ram_bytes(),
+            }
+        }
+    }
+}
+
+/// Negotiate one deployment across all participating ranks' reported capabilities for
+/// multi-deployment payload cores, reopening rank zero's authorized core when cluster-wide
+/// constraints select a different deployment than rank zero's local-only initial choice.
+fn negotiate_cluster_deployment(
+    core: AuthorizedCore,
     publisher: &Publisher,
     primary: &Path,
     args: &Run,
     progress: &StartupProgress,
-) -> Result<Membership, Failure> {
-    let (world, export) =
-        runtime_core::core_cluster(core).ok_or("distribution requires a multi-host core")?;
+    world: usize,
+    rank_capabilities: &[runtime_core::RankCapability],
+) -> Result<(AuthorizedCore, Option<runtime_core::SelectedDeployment>), Failure> {
+    if args.deployment.is_some()
+        || !matches!(
+            NativeResources::core_format(primary),
+            Ok(CoreFormat::Payload)
+        )
+    {
+        return Ok((core, None));
+    }
+    let candidates = runtime_core::VerifiedCore::deployment_capabilities(
+        primary,
+        std::slice::from_ref(publisher),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let signed_tp = core
+        .identity()
+        .ok()
+        .map(|id| id.tensor_parallel)
+        .filter(|&tp| tp > 0)
+        .or_else(|| args.hub.tensor_parallel.first().copied())
+        .unwrap_or(world as u32);
+    let matching_count = candidates
+        .iter()
+        .filter(|c| c.cluster_world == Some(world as u32))
+        .filter(|c| c.tensor_parallel == signed_tp)
+        .count();
+    if matching_count <= 1 {
+        return Ok((core, None));
+    }
+    let chosen = runtime_core::select_cluster_deployment(
+        &candidates,
+        Some(signed_tp),
+        rank_capabilities,
+        &args.load_options(),
+    )
+    .map_err(|e| e.to_string())?;
+    if core.deployment_id() == Some(chosen.deployment_id.as_str()) {
+        return Ok((core, Some(chosen)));
+    }
+    let expected_envelope = core.envelope_digest();
+    let verified = runtime_core::VerifiedCore::open_deployment_id(
+        primary,
+        std::slice::from_ref(publisher),
+        &chosen.deployment_id,
+        args.prestaged.then_some(0),
+    )
+    .map_err(|e| e.to_string())?;
+    if verified.envelope_digest() != expected_envelope {
+        return Err("core signed envelope changed during cluster deployment negotiation".into());
+    }
+    let reopened = verified
+        .authorize_with_progress(
+            &publisher.namespace,
+            args.verify_weights,
+            true,
+            Some(progress),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((reopened, Some(chosen)))
+}
+
+fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Result<(), Failure> {
+    if !args.stage_only {
+        let shape = crate::cluster::Shape::from_flags(
+            args.roce_ring,
+            args.roce_chain,
+            args.roce_proxy,
+        );
+        shape
+            .validate_serving_world(world)
+            .map_err(|e| e.to_string())?;
+        shape
+            .validate_serving_collectives(runtime_core::core_requires_closed_ring_proxy(core))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Join serving ranks using a complete source or independently staged local cores.
+pub fn root(
+    core: AuthorizedCore,
+    publisher: &Publisher,
+    primary: &Path,
+    args: &Run,
+    progress: &StartupProgress,
+    local_capability: runtime_core::RankCapability,
+) -> Result<(AuthorizedCore, Membership), Failure> {
+    let (world, _) =
+        runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
         return Err("distribution requires 2..16 ranks".into());
     }
+    validate_serving_roce(args, &core, world)?;
     let address = args
         .rendezvous
         .as_deref()
         .ok_or("multi-host serving requires --rendezvous HOST:PORT")?;
     let listener = TcpListener::bind(address)?;
+    root_on(
+        core,
+        publisher,
+        primary,
+        args,
+        progress,
+        listener,
+        endpoint()?,
+        local_capability,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn root_on(
+    core: AuthorizedCore,
+    publisher: &Publisher,
+    primary: &Path,
+    args: &Run,
+    progress: &StartupProgress,
+    listener: TcpListener,
+    network: (TcpListener, Endpoint),
+    local_capability: runtime_core::RankCapability,
+) -> Result<(AuthorizedCore, Membership), Failure> {
+    let (world, _) =
+        runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
+    if !(2..=16).contains(&world) {
+        return Err("distribution requires 2..16 ranks".into());
+    }
+    validate_serving_roce(args, &core, world)?;
     listener.set_nonblocking(true)?;
-    let (network, local) = endpoint()?;
-    let primary = primary
+    let (network, local) = network;
+    let primary_name = primary
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("core filename must be UTF-8")?
         .to_owned();
     let streams = args.transfer_streams.unwrap_or(8) as usize;
-    let signed = core.identity().map_err(|e| e.to_string())?;
-    let expected_envelope = core.envelope_digest();
-    let platform = if flare_helios::core::naming::PLATFORMS.contains(&signed.hardware.as_str()) {
-        signed.hardware.clone()
-    } else {
-        String::new()
-    };
-    let mut files = Vec::new();
-    let mut specifications = Vec::new();
-    for rank in 0..world {
-        let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
-        let mut specs = Vec::new();
-        let mut handles = Vec::new();
-        for file in ranges {
-            specs.push(FileSpec {
-                name: if file.filename.is_empty() {
-                    primary.clone()
-                } else {
-                    file.filename
-                },
-                size: file.file.metadata()?.len(),
-                ranges: file.ranges,
-            });
-            handles.push(file.file);
-        }
-        specifications.push(specs);
-        files.push(handles);
-    }
-    let source = Source::start(files, specifications.clone(), streams)?;
     let phase = progress.phase("Wait for tensor-parallel hosts", None);
     let mut peers: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
     let mut endpoints = vec![local; world];
+    let mut rank_capabilities = vec![runtime_core::RankCapability::default(); world];
+    rank_capabilities[0] = local_capability;
     let deadline = Instant::now() + TIMEOUT;
     let mut joined = 1;
     while joined < world {
@@ -196,17 +320,30 @@ pub fn root(
             return Err("timed out waiting for serving ranks".into());
         }
         match listener.accept() {
-            Ok((mut socket, _)) => {
-                configure(&socket, IO_TIMEOUT)?;
-                let join: Join = read(&mut socket)?;
+            Ok((mut socket, peer_addr)) => {
+                if let Err(error) = configure(&socket, IO_TIMEOUT) {
+                    eprintln!("ignoring rendezvous probe from {peer_addr}: {error}");
+                    continue;
+                }
+                let join: Join = match read(&mut socket) {
+                    Ok(join) => join,
+                    Err(error) => {
+                        eprintln!("ignoring stray rendezvous connection from {peer_addr}: {error}");
+                        continue;
+                    }
+                };
                 if join.version != VERSION
                     || join.rank == 0
                     || join.rank >= world
                     || peers[join.rank].is_some()
                 {
-                    return Err("serving rank has an incompatible protocol, duplicate rank, or invalid rank".into());
+                    return Err(
+                        "serving rank has an incompatible protocol, duplicate rank, or invalid rank"
+                            .into(),
+                    );
                 }
                 endpoints[join.rank] = join.endpoint;
+                rank_capabilities[join.rank] = join.capability;
                 configure(&socket, TIMEOUT)?;
                 peers[join.rank] = Some(socket);
                 joined += 1;
@@ -217,7 +354,59 @@ pub fn root(
             Err(e) => return Err(e.into()),
         }
     }
-    phase.finish(format!("{} peer ranks", world - 1));
+    let (core, negotiated) = negotiate_cluster_deployment(
+        core,
+        publisher,
+        primary,
+        args,
+        progress,
+        world,
+        &rank_capabilities,
+    )?;
+    let (negotiated_world, export) =
+        runtime_core::core_cluster(&core).ok_or("negotiated deployment is not multi-host")?;
+    if negotiated_world != world {
+        return Err("negotiated deployment cluster size differs from connected ranks".into());
+    }
+    let mut wait_summary = format!("{} peer ranks", world - 1);
+    if let Some(selected) = negotiated {
+        wait_summary.push_str(&format!(" · {}", selected.summary));
+    }
+    phase.finish(wait_summary);
+    let signed = core.identity().map_err(|e| e.to_string())?;
+    let expected_envelope = core.envelope_digest();
+    let platform = if flare_helios::core::naming::PLATFORMS.contains(&signed.hardware.as_str()) {
+        signed.hardware.clone()
+    } else {
+        String::new()
+    };
+    let (source, specifications) = if args.prestaged {
+        (None, Vec::new())
+    } else {
+        let mut files = Vec::new();
+        let mut specifications = Vec::new();
+        for rank in 0..world {
+            let ranges = runtime_core::rank_ranges(&core, rank).map_err(|e| e.to_string())?;
+            let mut specs = Vec::new();
+            let mut handles = Vec::new();
+            for file in ranges {
+                specs.push(FileSpec {
+                    name: if file.filename.is_empty() {
+                        primary_name.clone()
+                    } else {
+                        file.filename
+                    },
+                    size: file.file.metadata()?.len(),
+                    ranges: file.ranges,
+                });
+                handles.push(file.file);
+            }
+            specifications.push(specs);
+            files.push(handles);
+        }
+        let source = Source::start(files, specifications.clone(), streams)?;
+        (Some(source), specifications)
+    };
     let topology = Topology::plan_shape(
         &endpoints
             .iter()
@@ -226,9 +415,23 @@ pub fn root(
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
         args.roce_ring,
         args.roce_chain,
+        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+            .is_hairpin(),
+        args.serving.roce_switch_only,
     )?;
-    let relay = Relay::start(0, streams, topology.clone(), network, source.port)?;
+    let relay = source
+        .as_ref()
+        .map(|source| Relay::start(0, streams, topology.clone(), network, source.port))
+        .transpose()?;
     for rank in 1..world {
+        let (directory, files) = if args.prestaged {
+            (String::new(), Vec::new())
+        } else {
+            (
+                format!("{export}-{}-rank{rank}", specifications[rank][0].size),
+                specifications[rank].clone(),
+            )
+        };
         write(
             peers[rank].as_mut().unwrap(),
             &Plan {
@@ -238,14 +441,16 @@ pub fn root(
                 model: signed.model.clone(),
                 platform: platform.clone(),
                 tensor_parallel: signed.tensor_parallel,
+                deployment_id: core.deployment_id().unwrap_or_default().to_owned(),
                 expected_envelope,
-                primary: primary.clone(),
-                directory: format!("{export}-{}-rank{rank}", specifications[rank][0].size),
-                files: specifications[rank].clone(),
+                primary: primary_name.clone(),
+                directory,
+                files,
                 publisher: publisher.clone(),
                 topology: topology.clone(),
                 streams,
                 stage_only: args.stage_only,
+                prestaged: args.prestaged,
             },
         )?;
     }
@@ -256,7 +461,14 @@ pub fn root(
     for socket in peers.iter_mut().skip(1).flatten() {
         write(socket, &"transfer")?;
     }
-    let phase = progress.phase("Distribute rank cores over CX7", None);
+    let phase = progress.phase(
+        if args.prestaged {
+            "Verify prestaged rank cores"
+        } else {
+            "Distribute rank cores over CX7"
+        },
+        None,
+    );
     let cancellation = Channels::default();
     for socket in peers.iter().skip(1).flatten() {
         cancellation.add(socket)?;
@@ -283,20 +495,27 @@ pub fn root(
         Ok(())
     })?;
     // Receivers closed their data sockets before acknowledging verification.
-    source.finish()?;
-    relay.finish()?;
+    if let Some(source) = source {
+        source.finish()?;
+    }
+    if let Some(relay) = relay {
+        relay.finish()?;
+    }
     for socket in peers.iter_mut().skip(1).flatten() {
         write(socket, &"serve")?;
     }
     phase.finish("all rank cores verified");
     cancellation.state.lock().unwrap().1.clear();
-    Ok(Membership::Zero(
-        peers
-            .into_iter()
-            .skip(1)
-            .flatten()
-            .map(membership)
-            .collect::<Result<_, _>>()?,
+    Ok((
+        core,
+        Membership::Zero(
+            peers
+                .into_iter()
+                .skip(1)
+                .flatten()
+                .map(membership)
+                .collect::<Result<_, _>>()?,
+        ),
     ))
 }
 fn expect(socket: &mut TcpStream, expected: &str) -> Result<(), Failure> {
@@ -332,7 +551,34 @@ fn select_plan_tensor_parallel(args: &mut Run, tensor_parallel: u32) -> Result<(
     }
 }
 
+/// Validate an explicit peer `--deployment` against rank zero's distribution plan.
+fn select_plan_deployment(args: &Run, plan_deployment_id: &str) -> Result<(), Failure> {
+    let Some(requested) = args.serving.deployment.as_deref() else {
+        return Ok(());
+    };
+    if plan_deployment_id.is_empty() {
+        return Err("--deployment applies only to payload-format cores".into());
+    }
+    if requested != plan_deployment_id {
+        return Err(format!(
+            "requested deployment {requested:?} differs from rank zero's plan {plan_deployment_id:?}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, Failure> {
+    let local_capability = probe_local_rank_capability();
+    peer_on(args, progress, endpoint()?, local_capability)
+}
+
+fn peer_on(
+    args: &mut Run,
+    progress: &mut StartupProgress,
+    network: (TcpListener, Endpoint),
+    local_capability: runtime_core::RankCapability,
+) -> Result<Received, Failure> {
     let rank = args.rank.ok_or("a peer requires --rank")?;
     if rank == 0 {
         return Err("rank zero requires a core".into());
@@ -342,7 +588,7 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
         .as_deref()
         .ok_or("a peer requires --rendezvous HOST:PORT")?;
     let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
-    let (network, endpoint) = endpoint()?;
+    let (network, endpoint) = network;
     let deadline = Instant::now() + TIMEOUT;
     let mut control = loop {
         let socket = addresses
@@ -363,6 +609,7 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
             version: VERSION,
             rank,
             endpoint,
+            capability: local_capability,
         },
     )?;
     let plan: Plan = read(&mut control)?;
@@ -372,10 +619,12 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
         || plan.rank != rank
         || rank >= plan.topology.links.len()
         || !(1..=64).contains(&plan.streams)
-        || plan.files.is_empty()
-        || plan.primary != plan.files[0].name
+        || (!plan.prestaged && (plan.files.is_empty() || plan.primary != plan.files[0].name))
     {
         return Err("invalid serving distribution plan".into());
+    }
+    if plan.prestaged != args.prestaged {
+        return Err("rank zero and peers must agree on --prestaged".into());
     }
     if args.roce_ring && !plan.topology.ring {
         return Err("rank zero did not select --roce-ring".into());
@@ -383,14 +632,43 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     if args.roce_chain && !plan.topology.chain {
         return Err("rank zero did not select --roce-chain".into());
     }
+    let plan_proxy = crate::cluster::Shape::from_persisted(
+        plan.topology.ring,
+        plan.topology.chain,
+        plan.topology.hairpin,
+    )?
+    .relays();
+    if args.roce_proxy && !plan_proxy {
+        return Err("rank zero did not select --roce-proxy".into());
+    }
+    if args.roce_hairpin && !plan.topology.hairpin {
+        return Err("rank zero did not select --roce-hairpin".into());
+    }
+    if args.serving.roce_switch_only && !plan.topology.switch_only {
+        return Err("rank zero did not select --roce-switch-only".into());
+    }
     if args.stage_only && !plan.stage_only {
         return Err("rank zero did not select --stage-only".into());
     }
     args.roce_ring = plan.topology.ring;
     args.roce_chain = plan.topology.chain;
+    args.roce_proxy = plan_proxy;
+    args.roce_hairpin = plan.topology.hairpin;
+    args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;
-    let relay = Relay::start(rank, plan.streams, plan.topology.clone(), network, 0)?;
+    select_plan_deployment(args, &plan.deployment_id)?;
+    let relay = if plan.prestaged {
+        None
+    } else {
+        Some(Relay::start(
+            rank,
+            plan.streams,
+            plan.topology.clone(),
+            network,
+            0,
+        )?)
+    };
     write(&mut control, &"ready")?;
     expect(&mut control, "transfer")?;
     if let Some(path) = args.core.as_ref().filter(|path| path.is_file()) {
@@ -402,17 +680,24 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
             .map_err(|e| e.to_string())?
             .entry_for_path(path)
             .map_err(|e| e.to_string())?;
-        let (authorized, _) = trust::load(path, args, progress, None).map_err(|e| e.to_string())?;
+        let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
+        let (authorized, _) =
+            trust::load_deployment(path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
         verify_local_core(&authorized, &plan)?;
         write(&mut control, &"verified")?;
         expect(&mut control, "serve")?;
-        relay.finish()?;
+        if let Some(relay) = relay {
+            relay.finish()?;
+        }
         return Ok(Received {
             authorized,
             membership: Membership::Peer(membership(control)?),
             lease,
         });
     }
+    let Some(relay) = relay else {
+        return Err("prestaged rank requires its independently verified local core".into());
+    };
     let model_root = cache::model_root(core_cache_root(args))?;
     let entry = receive_rank(&model_root, &plan, &relay, progress, rank)?;
     let path = entry.directory().join("model.safetensors");
@@ -421,7 +706,9 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     let profile = profiles.join(format!("{}.json", plan.publisher.fingerprint()));
     fs::write(&profile, serde_json::to_vec(&vec![&plan.publisher])?)?;
     args.serving.publisher_keys.push(profile);
-    let (authorized, _) = trust::load(&path, args, progress, None).map_err(|e| e.to_string())?;
+    let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
+    let (authorized, _) =
+        trust::load_deployment(&path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
     if runtime_core::core_cluster(&authorized) != Some((plan.topology.links.len(), plan.export)) {
         return Err("received core differs from rank zero's export".into());
     }
@@ -470,6 +757,14 @@ fn verify_plan_metadata(
     // the compatibility constructor. Both keep their normal signature/rank verification.
     let rank_id = u32::try_from(rank).map_err(|_| "rank id exceeds the core rank domain")?;
     let core = match NativeResources::core_format(path).map_err(|e| e.to_string())? {
+        CoreFormat::Payload if !plan.deployment_id.is_empty() => {
+            runtime_core::VerifiedCore::open_deployment_id(
+                path,
+                std::slice::from_ref(&plan.publisher),
+                &plan.deployment_id,
+                Some(rank_id),
+            )
+        }
         CoreFormat::Payload => runtime_core::VerifiedCore::open_tensor_parallel(
             path,
             std::slice::from_ref(&plan.publisher),
@@ -597,13 +892,18 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], Failure> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0u8; 4 << 20];
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
+    let result = (|| -> Result<(), Failure> {
+        loop {
+            let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            context.update(&buffer[..read]);
         }
-        context.update(&buffer[..read]);
-    }
+        Ok(())
+    })();
+    flare_helios::release_page_cache(&file);
+    result?;
     Ok(context
         .finish()
         .as_ref()
@@ -622,15 +922,20 @@ fn entry_file_name(plan: &Plan, file: &FileSpec) -> String {
 
 /// Record the state a successful full verification covered. The marker is written beside the
 /// immutable entry and binds the signed envelope, the primary digest, and every file's identity.
-fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+pub(crate) fn write_verified_marker_for(
+    root: &Path,
+    envelope: [u8; 32],
+    export: &str,
+    rank: usize,
+    file_names: &[String],
+) -> Result<(), Failure> {
     let primary_sha256 = hex_bytes(&sha256_file(&root.join("model.safetensors"))?);
-    let mut files = Vec::with_capacity(plan.files.len());
-    for file in &plan.files {
-        let name = entry_file_name(plan, file);
-        let metadata = fs::metadata(root.join(&name)).map_err(|e| e.to_string())?;
+    let mut files = Vec::with_capacity(file_names.len());
+    for name in file_names {
+        let metadata = fs::metadata(root.join(name)).map_err(|e| e.to_string())?;
         let (inode, device) = inode_device(&metadata);
         files.push(VerifiedFile {
-            name,
+            name: name.clone(),
             size: metadata.len(),
             modified_ns: modified_ns(&metadata),
             changed_ns: changed_ns(&metadata),
@@ -638,10 +943,11 @@ fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Fa
             device,
         });
     }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
     let marker = VerifiedMarker {
         version: 2,
-        envelope: hex_bytes(&plan.expected_envelope),
-        export: plan.export.clone(),
+        envelope: hex_bytes(&envelope),
+        export: export.to_owned(),
         rank,
         primary_sha256,
         files,
@@ -667,6 +973,15 @@ fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Fa
     Ok(())
 }
 
+fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+    let names: Vec<String> = plan
+        .files
+        .iter()
+        .map(|file| entry_file_name(plan, file))
+        .collect();
+    write_verified_marker_for(root, plan.expected_envelope, &plan.export, rank, &names)
+}
+
 /// True when the entry still matches the state its last full verification covered.
 fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
     let Ok(bytes) = fs::read(root.join(VERIFIED_MARKER)) else {
@@ -684,11 +999,21 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
         return false;
     }
     // Cheap identity checks first: a file that was replaced, truncated, or rewritten fails
-    // without reading its contents.
-    for (file, expected) in plan.files.iter().zip(&marker.files) {
-        if entry_file_name(plan, file) != expected.name {
+    // without reading its contents. Match by filename so marker generation order cannot cause
+    // false misses on multi-file cores.
+    let by_name: std::collections::BTreeMap<&str, &VerifiedFile> = marker
+        .files
+        .iter()
+        .map(|file| (file.name.as_str(), file))
+        .collect();
+    if by_name.len() != plan.files.len() {
+        return false;
+    }
+    for file in &plan.files {
+        let name = entry_file_name(plan, file);
+        let Some(expected) = by_name.get(name.as_str()) else {
             return false;
-        }
+        };
         let Ok(metadata) = fs::metadata(root.join(&expected.name)) else {
             return false;
         };
@@ -823,10 +1148,24 @@ fn receive_rank(
                     fs::rename(&source, &destination).map_err(|e| e.to_string())?;
                 }
                 let _ = fs::remove_dir_all(staging_dir.join("cores"));
+                let _ = fs::remove_dir_all(staging_dir.join("blobs"));
                 let path = staging_dir.join("model.safetensors");
                 let verify = progress.phase("Verify rank core", Some(plan_bytes(plan)));
                 verify_plan(&path, plan, rank, Some(&verify))?;
                 verify.finish(format!("rank {rank} verified"));
+                if NativeResources::core_format(&path).map_err(|e| e.to_string())?
+                    == CoreFormat::Payload
+                {
+                    let report = root
+                        .deduplicate_staged_companions(&staging, &path)
+                        .map_err(|e| e.to_string())?;
+                    if report.skipped > 0 {
+                        eprintln!(
+                            "Warning: skipped shared blob deduplication for {} companion(s) on received rank {rank}",
+                            report.skipped
+                        );
+                    }
+                }
                 Ok(())
             });
             if let Err(error) = received {
@@ -1011,6 +1350,15 @@ impl Source {
         specifications: Vec<Vec<FileSpec>>,
         streams: usize,
     ) -> Result<Self, Failure> {
+        Self::start_with_timeouts(files, specifications, streams, IO_TIMEOUT, TIMEOUT)
+    }
+    fn start_with_timeouts(
+        files: Vec<Vec<Arc<File>>>,
+        specifications: Vec<Vec<FileSpec>>,
+        streams: usize,
+        io_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Result<Self, Failure> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -1019,6 +1367,8 @@ impl Source {
         let (stop, held) = (stopping.clone(), channels.clone());
         let worker = thread::spawn(move || {
             let slots = Mutex::new(std::collections::HashSet::new());
+            let capacity = (files.len() - 1) * streams;
+            let mut listener = Some(listener);
             thread::scope(|scope| -> Result<(), Failure> {
                 let mut workers = Vec::new();
                 let (sender, receiver) = std::sync::mpsc::channel();
@@ -1028,18 +1378,30 @@ impl Source {
                         error = Some(e);
                         break;
                     }
-                    match listener.accept() {
+                    let Some(active_listener) = listener.as_ref() else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    match active_listener.accept() {
                         Ok((socket, _)) => {
-                            if workers.len() >= (files.len() - 1) * streams {
-                                error = Some("core source channel capacity exceeded".into());
-                                break;
+                            // Stop listening once every expected (rank, stream) channel is
+                            // accepted so stray loopback probes cannot disrupt live transfers.
+                            if workers.len() + 1 >= capacity {
+                                listener = None;
                             }
                             held.add(&socket)?;
                             let (files, specs, slots, sender) =
                                 (&files, &specifications, &slots, sender.clone());
                             workers.push(scope.spawn(move || {
-                                let _ =
-                                    sender.send(serve_source(socket, files, specs, streams, slots));
+                                let _ = sender.send(serve_source(
+                                    socket,
+                                    files,
+                                    specs,
+                                    streams,
+                                    slots,
+                                    io_timeout,
+                                    idle_timeout,
+                                ));
                             }));
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1051,9 +1413,20 @@ impl Source {
                         }
                     }
                 }
+                listener = None;
                 held.stop();
                 for worker in workers {
                     worker.join().map_err(|_| "core source panicked")?;
+                }
+                // Peer shard files are not opened by rank zero's model loader, so release their
+                // Linux page cache here before CUDA initialization and KV cache sizing.
+                let mut seen = std::collections::HashSet::new();
+                for rank_files in &files {
+                    for file in rank_files {
+                        if seen.insert(Arc::as_ptr(file) as usize) {
+                            flare_helios::release_page_cache(file);
+                        }
+                    }
                 }
                 for result in receiver.try_iter() {
                     if let Err(e) = result {
@@ -1094,11 +1467,10 @@ fn serve_source(
     specs: &[Vec<FileSpec>],
     streams: usize,
     slots: &Mutex<std::collections::HashSet<(usize, usize)>>,
+    io_timeout: Duration,
+    idle_timeout: Duration,
 ) -> Result<(), Failure> {
-    // Preparation streams idle for many minutes between weight reads and the
-    // finish handshake (tuning, warmup and capture run in between); the short
-    // IO_TIMEOUT would close every stream during the first quiet gap.
-    configure(&socket, TIMEOUT)?;
+    configure(&socket, io_timeout)?;
     let mut bytes = [0; 8];
     socket.read_exact(&mut bytes)?;
     let rank = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
@@ -1111,7 +1483,7 @@ fn serve_source(
         return Err("invalid or duplicate core source channel".into());
     }
     // Receivers hash and publish each file before reusing channels for the next request.
-    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_read_timeout(Some(idle_timeout))?;
     loop {
         // EOF between requests is normal: a receiver closes its channels before the final barrier.
         if socket.peek(&mut [0])? == 0 {
@@ -1131,11 +1503,125 @@ fn serve_source(
             return Err("requested bytes are outside the rank's core ranges".into());
         }
         socket.write_all(&cache::range_bytes(&request.ranges).to_le_bytes())?;
-        io::copy(
-            &mut cache::RangeReader::new(&files[rank][request.file], &request.ranges),
-            &mut socket,
-        )?;
+        let file = &files[rank][request.file];
+        copy_source_ranges(file, &request.ranges, &mut socket)?;
     }
+}
+
+#[cfg(unix)]
+const DIRECT_BLOCK: usize = 4096;
+#[cfg(unix)]
+const DIRECT_CHUNK: usize = 4 << 20;
+
+#[cfg(unix)]
+struct AlignedBuffer {
+    address: usize,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+impl AlignedBuffer {
+    fn new(bytes: usize) -> io::Result<Self> {
+        let address = flare_helios::allocate_aligned(bytes)?;
+        // SAFETY: `address` points to `bytes` allocated writable bytes; zeroing initializes them
+        // before exposing `&mut [u8]`.
+        unsafe { std::ptr::write_bytes(address as *mut u8, 0, bytes) };
+        Ok(Self { address, bytes })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `address` owns `bytes` initialized writable bytes until `Drop`.
+        unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.bytes) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `address` and `bytes` came from `allocate_aligned`.
+        unsafe { flare_helios::free_aligned(self.address, self.bytes) };
+    }
+}
+
+fn copy_ranges_buffered(
+    file: &File,
+    ranges: &[(u64, u64)],
+    writer: &mut impl Write,
+) -> io::Result<u64> {
+    io::copy(&mut cache::RangeReader::new(file, ranges), writer)
+}
+
+#[cfg(unix)]
+fn copy_ranges_direct<R: flare_helios::FileReadAt>(
+    buffered: &File,
+    direct: &R,
+    ranges: &[(u64, u64)],
+    writer: &mut impl Write,
+    chunk_bytes: usize,
+) -> io::Result<u64> {
+    debug_assert!(chunk_bytes >= DIRECT_BLOCK && chunk_bytes.is_multiple_of(DIRECT_BLOCK));
+    let mut buffer = AlignedBuffer::new(chunk_bytes)?;
+    let slice = buffer.as_mut_slice();
+    let mut total = 0u64;
+
+    for (index, &(offset, size)) in ranges.iter().enumerate() {
+        let mut position = offset;
+        let mut remaining = size;
+        while remaining > 0 {
+            let skip = (position % DIRECT_BLOCK as u64) as usize;
+            let aligned_offset = position - skip as u64;
+            let take = remaining.min((chunk_bytes - skip) as u64) as usize;
+            let read_len = (skip + take).next_multiple_of(DIRECT_BLOCK);
+            let read = loop {
+                match direct.read_at(&mut slice[..read_len], aligned_offset) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => break result,
+                }
+            };
+            match read {
+                Ok(count) => {
+                    if count <= skip {
+                        return Err(io::Error::other("file ended inside a requested range"));
+                    }
+                    let available = (count - skip).min(take);
+                    writer.write_all(&slice[skip..skip + available])?;
+                    position += available as u64;
+                    remaining -= available as u64;
+                    total += available as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    let mut rest = Vec::with_capacity(ranges.len() - index);
+                    rest.push((position, remaining));
+                    rest.extend_from_slice(&ranges[index + 1..]);
+                    let copied = copy_ranges_buffered(buffered, &rest, writer)?;
+                    return Ok(total + copied);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn copy_source_ranges(
+    file: &File,
+    ranges: &[(u64, u64)],
+    writer: &mut impl Write,
+) -> io::Result<u64> {
+    if ranges.is_empty() || ranges.iter().all(|&(_, size)| size == 0) {
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    let result = match flare_helios::direct_reopen(file) {
+        Ok(direct) => copy_ranges_direct(file, &direct, ranges, writer, DIRECT_CHUNK),
+        Err(_) => copy_ranges_buffered(file, ranges, writer),
+    };
+    #[cfg(not(unix))]
+    let result = copy_ranges_buffered(file, ranges, writer);
+    for &(offset, size) in ranges {
+        flare_helios::release_page_cache_range(file, offset, size);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1322,11 +1808,13 @@ mod tests {
             model: identity.model,
             platform: String::new(),
             tensor_parallel: identity.tensor_parallel,
+            deployment_id: String::new(),
             expected_envelope: authorized.envelope_digest(),
             publisher: publishers[0].clone(),
             topology,
             streams: 1,
             stage_only: true,
+            prestaged: false,
         };
         let model_root = tempfile::tempdir().unwrap();
         let entry = receive_rank(
@@ -1368,13 +1856,30 @@ mod tests {
             }];
             2
         ];
-        let source = Source::start(files, specs, 1).unwrap();
+        let io_timeout = Duration::from_millis(200);
+        let idle_timeout = Duration::from_secs(5);
+        let source = Source::start_with_timeouts(
+            files.clone(),
+            specs.clone(),
+            1,
+            io_timeout,
+            idle_timeout,
+        )
+        .unwrap();
         let mut socket = TcpStream::connect(("127.0.0.1", source.port)).unwrap();
-        configure(&socket, IO_TIMEOUT).unwrap();
+        configure(&socket, idle_timeout).unwrap();
         socket.write_all(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         for request in 0..2 {
             if request == 1 {
-                thread::sleep(IO_TIMEOUT + Duration::from_secs(10));
+                // Once all expected channels connect, Source closes its listener so stray
+                // loopback probes are refused instead of aborting active transfers.
+                assert!(
+                    TcpStream::connect(("127.0.0.1", source.port)).is_err(),
+                    "listener must close once all expected channels are connected"
+                );
+                // Exceed io_timeout between file requests to verify serve_source switched to
+                // idle_timeout after the channel handshake.
+                thread::sleep(io_timeout + Duration::from_millis(250));
             }
             write(
                 &mut socket,
@@ -1391,6 +1896,16 @@ mod tests {
         }
         socket.shutdown(Shutdown::Both).unwrap();
         source.finish().unwrap();
+
+        // Confirm io_timeout still bounds an idle channel that never sends its handshake.
+        let handshake_source =
+            Source::start_with_timeouts(files, specs, 1, io_timeout, idle_timeout).unwrap();
+        let _stalled = TcpStream::connect(("127.0.0.1", handshake_source.port)).unwrap();
+        thread::sleep(io_timeout + Duration::from_millis(150));
+        assert!(
+            handshake_source.finish().is_err(),
+            "channel stalling before handshake must fail at io_timeout"
+        );
     }
 
     #[test]
@@ -1430,7 +1945,7 @@ mod tests {
                 .map(|s| s.local_addr().unwrap().port())
                 .collect::<Vec<_>>();
             let topology =
-                Topology::plan(&vec![b"a 127.0.0.1/8\n".to_vec(); world], &ports, ring).unwrap();
+                Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); world], &ports, ring).unwrap();
             let relays = network
                 .into_iter()
                 .enumerate()
@@ -1460,6 +1975,7 @@ mod tests {
                             model: "fixture".into(),
                             platform: "gb202".into(),
                             tensor_parallel: world as u32,
+                            deployment_id: String::new(),
                             expected_envelope: [0; 32],
                             publisher: Publisher {
                                 name: "Fixture".into(),
@@ -1470,6 +1986,7 @@ mod tests {
                             topology: topology.clone(),
                             streams: 8,
                             stage_only: true,
+                            prestaged: false,
                         };
                         receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
                         receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
@@ -1526,7 +2043,360 @@ mod tests {
         assert!(socket.read_exact(&mut [0; 8]).is_err());
         assert!(source.finish().is_err());
     }
+
+    #[test]
+    fn verified_marker_matches_independent_of_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("weights")).unwrap();
+        fs::write(root.join("model.safetensors"), b"primary-bytes").unwrap();
+        fs::write(root.join("weights/b.safetensors"), b"companion-b").unwrap();
+        fs::write(root.join("weights/a.safetensors"), b"companion-a").unwrap();
+
+        let envelope = [0x42u8; 32];
+        // Write marker with unsorted order (as raw read_dir could produce).
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-order",
+            1,
+            &[
+                "weights/b.safetensors".into(),
+                "model.safetensors".into(),
+                "weights/a.safetensors".into(),
+            ],
+        )
+        .unwrap();
+
+        let plan = Plan {
+            version: VERSION,
+            rank: 1,
+            export: "exp-order".into(),
+            primary: "orig-primary.safetensors".into(),
+            directory: "exp-order-rank1".into(),
+            files: vec![
+                FileSpec {
+                    name: "orig-primary.safetensors".into(),
+                    size: 13,
+                    ranges: vec![(0, 13)],
+                },
+                FileSpec {
+                    name: "weights/b.safetensors".into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+                FileSpec {
+                    name: "weights/a.safetensors".into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+            ],
+            model: "fixture".into(),
+            platform: "gb10".into(),
+            tensor_parallel: 2,
+            deployment_id: String::new(),
+            expected_envelope: envelope,
+            publisher: Publisher {
+                name: "Fixture".into(),
+                namespace: "local-development".into(),
+                development: true,
+                public_key: [0; 32],
+            },
+            topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false)
+                .unwrap(),
+            streams: 1,
+            stage_only: false,
+            prestaged: false,
+        };
+        assert!(verified_marker_matches(root, &plan, 1));
+
+        // Mutating one companion invalidates the marker.
+        fs::write(root.join("weights/a.safetensors"), b"companion-a-mutated").unwrap();
+        assert!(!verified_marker_matches(root, &plan, 1));
+    }
+
+    #[test]
+    fn copy_source_ranges_matches_range_reader_across_unaligned_and_multi_range_inputs() {
+        let len: usize = (5 << 20) + 123;
+        let payload: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let ranges: &[(u64, u64)] = &[
+            (0, 1),
+            (13, 4095),
+            (4095, 2),
+            (4096, 8192),
+            (12_345, (4 << 20) + 777),
+            (len as u64 - 5000, 5000),
+        ];
+
+        // Default tempdir exercises `copy_source_ranges` end-to-end (buffered fallback is covered separately below).
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("payload.bin");
+        fs::write(&path, &payload).unwrap();
+        let file = File::open(&path).unwrap();
+
+        let mut expected = Vec::new();
+        let expected_len =
+            io::copy(&mut cache::RangeReader::new(&file, ranges), &mut expected).unwrap();
+
+        let mut actual = Vec::new();
+        let actual_len = copy_source_ranges(&file, ranges, &mut actual).unwrap();
+        assert_eq!(actual_len, expected_len);
+        assert_eq!(actual, expected);
+
+        // Empty and zero-length requests copy zero bytes.
+        let mut empty = Vec::new();
+        assert_eq!(copy_source_ranges(&file, &[], &mut empty).unwrap(), 0);
+        assert_eq!(
+            copy_source_ranges(&file, &[(17, 0), (4096, 0)], &mut empty).unwrap(),
+            0
+        );
+        assert!(empty.is_empty());
+
+        // Real O_DIRECT path when backed by a filesystem that supports O_DIRECT (e.g. /var/tmp).
+        #[cfg(unix)]
+        if let Ok(disk_dir) = tempfile::tempdir_in("/var/tmp") {
+            let disk_path = disk_dir.path().join("direct-payload.bin");
+            fs::write(&disk_path, &payload).unwrap();
+            let disk_file = File::open(&disk_path).unwrap();
+            if let Ok(direct) = flare_helios::direct_reopen(&disk_file) {
+                let mut direct_out = Vec::new();
+                let direct_len =
+                    copy_ranges_direct(&disk_file, &direct, ranges, &mut direct_out, DIRECT_CHUNK)
+                        .unwrap();
+                assert_eq!(direct_len, expected_len);
+                assert_eq!(direct_out, expected);
+
+                // Also test small aligned chunk size (8 KiB) to stress multi-chunk unaligned loops.
+                let mut small_chunk_out = Vec::new();
+                let small_len =
+                    copy_ranges_direct(&disk_file, &direct, ranges, &mut small_chunk_out, 8192)
+                        .unwrap();
+                assert_eq!(small_len, expected_len);
+                assert_eq!(small_chunk_out, expected);
+
+                // Range past EOF fails cleanly just like RangeReader.
+                let mut err_out = Vec::new();
+                let err = copy_ranges_direct(
+                    &disk_file,
+                    &direct,
+                    &[(len as u64 - 16, 32)],
+                    &mut err_out,
+                    8192,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("file ended inside a requested range"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_ranges_direct_falls_back_cleanly_on_invalid_input() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailAfter {
+            file: File,
+            fail_on_call: usize,
+            calls: AtomicUsize,
+        }
+
+        impl flare_helios::FileReadAt for FailAfter {
+            fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) >= self.fail_on_call {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                self.file.read_at(bytes, offset)
+            }
+        }
+
+        let payload: Vec<u8> = (0..40_000).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fallback.bin");
+        fs::write(&path, &payload).unwrap();
+        let buffered = File::open(&path).unwrap();
+        let ranges: &[(u64, u64)] = &[(3, 12_000), (15_001, 17_777), (39_900, 100)];
+
+        let mut expected = Vec::new();
+        let expected_len = io::copy(
+            &mut cache::RangeReader::new(&buffered, ranges),
+            &mut expected,
+        )
+        .unwrap();
+
+        // Fail immediately (call 0) and mid-stream (call 2): both must be byte-exact.
+        for fail_on_call in [0, 1, 2, 3] {
+            let reader = FailAfter {
+                file: File::open(&path).unwrap(),
+                fail_on_call,
+                calls: AtomicUsize::new(0),
+            };
+            let mut out = Vec::new();
+            let copied = copy_ranges_direct(&buffered, &reader, ranges, &mut out, 8192).unwrap();
+            assert_eq!(copied, expected_len, "fail_on_call={fail_on_call}");
+            assert_eq!(out, expected, "fail_on_call={fail_on_call}");
+        }
+    }
+
+    #[test]
+    fn manual_rendezvous_rejects_oversized_hairpin_before_waiting_for_peers() {
+        use clap::Parser as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (files, _, plan) = cache_tests::fixture_tps(temp.path(), "ring6-rendezvous", &[2, 6]);
+        let core_dir = files
+            .iter()
+            .find(|path| path.ends_with("model.safetensors"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        let primary = core_dir.join("model.safetensors");
+        let open_authorized = || {
+            runtime_core::VerifiedCore::open_tensor_parallel(
+                core_dir,
+                std::slice::from_ref(&plan.publisher),
+                6,
+                Some(1),
+            )
+            .unwrap()
+            .authorize(&plan.publisher.namespace, true)
+            .unwrap()
+        };
+        let parse_run = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model.safetensors",
+                "--rank",
+                "0",
+                "--rendezvous",
+                "127.0.0.1:0",
+            ];
+            argv.extend_from_slice(extra);
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+        let progress = StartupProgress::silent();
+
+        // Hardware-hairpin ring and chain on 6 ranks must fail immediately before binding or
+        // waiting for peers.
+        for flag in ["--roce-ring", "--roce-chain"] {
+            let args = parse_run(&[flag]);
+            let err = root(
+                open_authorized(),
+                &plan.publisher,
+                &primary,
+                &args,
+                &progress,
+                runtime_core::RankCapability::default(),
+            )
+            .err()
+            .expect("6-rank manual rendezvous hairpin must fail before waiting")
+            .to_string();
+            assert!(err.contains("at most 4 ranks"), "{flag}: {err}");
+        }
+
+        // Retain the CPU-proxy range (2..=16) and TCP-only staging exemption on 6 ranks.
+        let authorized = open_authorized();
+        for extra in [
+            &["--roce-ring", "--roce-proxy"][..],
+            &["--roce-chain", "--roce-proxy"][..],
+            &["--roce-ring", "--stage-only"][..],
+            &["--roce-chain", "--stage-only"][..],
+        ] {
+            let args = parse_run(extra);
+            assert!(
+                validate_serving_roce(&args, &authorized, 6).is_ok(),
+                "expected {extra:?} to be admitted on 6 ranks"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_deployment_skips_cluster_renegotiation_and_validates_peer_plan() {
+        use clap::Parser as _;
+        let parse_run = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model.safetensors",
+                "--rank",
+                "1",
+                "--rendezvous",
+                "127.0.0.1:29800",
+            ];
+            argv.extend_from_slice(extra);
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        // Omitted --deployment accepts any plan deployment ID.
+        assert!(select_plan_deployment(&parse_run(&[]), "sm120-tp2-pooled").is_ok());
+        assert!(select_plan_deployment(&parse_run(&[]), "").is_ok());
+
+        // Matching --deployment succeeds; mismatched or legacy empty plan rejects cleanly.
+        let pinned = parse_run(&["--deployment", "sm120-tp2-pooled"]);
+        assert!(select_plan_deployment(&pinned, "sm120-tp2-pooled").is_ok());
+        let mismatch = select_plan_deployment(&pinned, "sm120-tp2-fixed")
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch.contains("differs from rank zero's plan"), "{mismatch}");
+        let legacy = select_plan_deployment(&pinned, "")
+            .unwrap_err()
+            .to_string();
+        assert!(legacy.contains("payload-format cores"), "{legacy}");
+
+        // On rank zero, explicit `--deployment` skips `negotiate_cluster_deployment` rather than
+        // reopening a different deployment.
+        let temp = tempfile::tempdir().unwrap();
+        let (files, _, plan) = cache_tests::fixture_tps(temp.path(), "pin-dep", &[2]);
+        let core_dir = files
+            .iter()
+            .find(|path| path.ends_with("model.safetensors"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        let primary = core_dir.join("model.safetensors");
+        let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+            core_dir,
+            std::slice::from_ref(&plan.publisher),
+            2,
+            None,
+        )
+        .unwrap()
+        .authorize(&plan.publisher.namespace, true)
+        .unwrap();
+        let dep_id = authorized.deployment_id().unwrap().to_owned();
+        let args = parse_run(&["--deployment", &dep_id]);
+        let progress = StartupProgress::silent();
+        let (kept, selected) = negotiate_cluster_deployment(
+            authorized,
+            &plan.publisher,
+            &primary,
+            &args,
+            &progress,
+            2,
+            &[
+                runtime_core::RankCapability::default(),
+                runtime_core::RankCapability::default(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(kept.deployment_id(), Some(dep_id.as_str()));
+        assert!(selected.is_none());
+    }
 }
 
 #[cfg(test)]
-mod cache_tests;
+pub(crate) mod cache_tests;
+
+#[cfg(test)]
+mod prestaged_tests;

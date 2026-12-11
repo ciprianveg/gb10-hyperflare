@@ -21,27 +21,28 @@ class PreparedModel(PreparedExecution):
     them; it is None for recipes that do not retain them.
     """
 
-    def __init__(self, *, server_config, memory_report, session, close_resources=(), core_data=None,
+    def __init__(self, *, server_config, memory_report, session, close_resources=(), graph_resources=(), core_data=None,
                  forwards=None, embedding_catalog=None, rebuild_weights=None,
                  benchmark_state=None, benchmark_pool=None, benchmark_requests=None, benchmark_rounds=None,
-                 benchmark_prefills=None, **kwargs):
-        registry = getattr(session, "_startup_collectives", None)
-        if registry is not None:
-            buffers, tuners, bindings, owners = registry.catalog(kwargs["graphs"])
-            kwargs["buffers"] = {**kwargs["buffers"], **buffers}
-            kwargs["resources"] = (*kwargs.get("resources", ()), *owners)
-            kwargs["tuning_graphs"] = tuners
-            kwargs["tuned_bindings"] = bindings
+                 benchmark_prefills=None, benchmark_observers=None, **kwargs):
         super().__init__(**kwargs)
         if forwards is not None and set(forwards) != set(self.serving_graphs):
             raise ValueError("retained forwards must cover exactly the captured graphs")
         self.server_config = dict(server_config)
+        prefill_chunk = self.server_config.get("prefill_chunk_size")
+        for name, signature in self.signatures.items():
+            if signature.kind in ("prefill", "terminal_prefill") and signature.batch_capacity >= 2:
+                if prefill_chunk is None or signature.packed_token_capacity > prefill_chunk:
+                    raise ValueError(
+                        f"packed prefill graph {name!r} packed_token_capacity "
+                        f"({signature.packed_token_capacity}) exceeds prefill_chunk_size ({prefill_chunk})"
+                    )
         if self.tuned_bindings:
             contract = dict(self.server_config["model_contract"])
             contract["graphs"] = [dict(graph, tuned_bindings=[dict(buffer=value.buffer, tuning_graph=value.tuning_graph)
                 for value in self.tuned_bindings.get(graph["graph"], ())]) for graph in contract["graphs"]]
             self.server_config["model_contract"] = contract
-        self.memory_report = memory_report if registry is None else {**memory_report, **registry.memory_report()}
+        self.memory_report = memory_report
         self.session = session
         self.core_data = core_data
         self.rebuild_weights = rebuild_weights
@@ -51,9 +52,18 @@ class PreparedModel(PreparedExecution):
         self.benchmark_requests = benchmark_requests
         self.benchmark_rounds = None if benchmark_rounds is None else MappingProxyType(dict(benchmark_rounds))
         self.benchmark_prefills = None if benchmark_prefills is None else MappingProxyType(dict(benchmark_prefills))
+        self.benchmark_observers = None if benchmark_observers is None else MappingProxyType(dict(benchmark_observers))
         self.embedding_catalog = embedding_catalog
         self.embedding_tables = self._embedding_binding = None
+        from .persistent import active_core_storage
+
+        storage = active_core_storage()
         self._close_resources = tuple(close_resources)
+        self._graph_resources = tuple(graph_resources)
+        if storage is not None:
+            if all(resource is not storage for resource in self._close_resources):
+                self._close_resources = (*self._close_resources, storage)
+            storage._persistent_model_owned = True
         self._rank_drained = False
         self.runtime = None
         self.closed = False
@@ -90,6 +100,13 @@ class PreparedModel(PreparedExecution):
 
     def start_server(self, *, bind: str = "127.0.0.1:8000", template_defaults=None, peers=None, options=None):
         """Start in-process HTTP diagnostics with a qualification build of heliopause."""
+        if self.persistent_workers:
+            raise ValueError(
+                "persistent worker requires green-context runtime control (export a core and serve with flare run)"
+            )
+        from .execution import reject_in_process_async_transfers
+
+        reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
 
         if not hasattr(flare_heliopause, "Server"):
@@ -148,6 +165,8 @@ class PreparedModel(PreparedExecution):
         torch.cuda.synchronize(self.device)
         for graph in self.graphs.values():
             graph.reset()
+        for resource in self._graph_resources:
+            resource.close()
         self.session.close()
         for resource in self._close_resources:
             resource.close()
@@ -156,11 +175,17 @@ class PreparedModel(PreparedExecution):
         self._buffers = MappingProxyType({})
         self._graphs = MappingProxyType({})
         self.serving_graphs = self.tuning_graphs = self.tuned_bindings = MappingProxyType({})
+        self.persistent_workers = ()
+        self.async_transfers = ()
+        self.strided_initializers = ()
+        self.deployment_id = None
         self.forwards = None
         self.benchmark_state = self.benchmark_pool = self.benchmark_requests = self.benchmark_rounds = None
         self.benchmark_prefills = None
+        self.benchmark_observers = None
         self.session = None
         self._close_resources = ()
+        self._graph_resources = ()
         self.runtime = None
         self._embedding_binding = self.embedding_tables = None
         self.closed = True

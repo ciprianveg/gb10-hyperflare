@@ -5,7 +5,6 @@
 
 fn packed_round_manifest(config: &mut ModelConfig) -> crate::execution::ExecutionManifest {
     use crate::execution::{BufferDescriptor, Dtype, InputBinding};
-    config.history_drafts = false;
     config.speculative_widths = (1..=8).collect();
     let mut result = manifest(config);
     result.graphs.retain(|g| (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
@@ -119,10 +118,11 @@ fn packed_combined_packing_preserves_sparse_slot_keys_and_ceiling_padding() {
     for _ in 0..4 {
         let prompt = vec![7; 64];
         let h = scheduler.admit(RequestSpec { prompt_logprobs: false, message_boundaries: vec![], prompt: prompt.clone(), conditioning: vec![],
-            max_new_tokens: 64, grammar_constrained: false, host_stops: false, growable_output: false }).unwrap();
-        admissions[h.slot as usize] = Some(Admission { prompt_logprobs: false, handle: h, sampling: SamplingParameters::default(),
+            max_new_tokens: 64, grammar_constrained: false, growable_output: false, preserve_message_anchor: false }).unwrap();
+        admissions[h.slot as usize] = Some(Admission { prompt_logprobs: false, handle: h,
+            sampling: SamplingParameters::default(), core_parameters: Default::default(),
             max_new_tokens: 64, prompt, data: PromptData { positions: (0..64).map(|i| [i; 3]).collect(),
-                vision_token_indices: vec![-1; 64], ..Default::default() }, grammar_mask: None, ignore_eos: true });
+                vision_token_indices: vec![-1; 64], ..Default::default() }, grammar: AdmissionGrammar::Disabled, ignore_eos: true });
         handles.push(h);
     }
     scheduler.cancel(handles[1]).unwrap();admissions[handles[1].slot as usize] = None;

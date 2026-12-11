@@ -35,14 +35,14 @@ impl PreparedInputRecord {
     fn bytes(&self) -> u64 {
         ENTRY_BYTES
             + self.metadata.len() as u64
-            + self.payload.as_ref().map_or(0, |p| p.capacity() as u64)
+            + self.payload.as_ref().map_or(0, |p| p.len() as u64)
     }
     fn valid(&self) -> bool {
         self.metadata.len() as u64 <= MAX_METADATA
             && self
                 .payload
                 .as_ref()
-                .is_none_or(|p| p.capacity() as u64 <= MAX_PAYLOAD)
+                .is_none_or(|p| p.len() as u64 <= MAX_PAYLOAD)
     }
 }
 
@@ -111,6 +111,13 @@ impl DiskBudget {
         self.limit
             .store(limit, std::sync::atomic::Ordering::Relaxed);
         usage.checkpoint = usage.checkpoint.min(limit);
+        let excess = usage
+            .checkpoint
+            .saturating_add(usage.input)
+            .saturating_sub(limit);
+        if excess != 0 {
+            usage.input_pressure = usage.input_pressure.max(excess);
+        }
     }
     pub fn reserve_checkpoint(&self, bytes: u64) -> bool {
         let mut u = self.usage.lock().unwrap();
@@ -136,7 +143,6 @@ impl DiskBudget {
             false
         } else {
             u.input += bytes;
-            u.checkpoint_pressure = 0;
             true
         }
     }
@@ -158,8 +164,11 @@ impl DiskBudget {
         let u = self.usage.lock().unwrap();
         u.checkpoint.saturating_add(u.input).saturating_add(bytes) <= self.limit()
     }
-    fn clear_input_pressure(&self) {
-        self.usage.lock().unwrap().input_pressure = 0;
+    fn clear_input_pressure_if(&self, seen: u64) {
+        let mut u = self.usage.lock().unwrap();
+        if u.input_pressure <= seen {
+            u.input_pressure = 0;
+        }
     }
 }
 
@@ -199,11 +208,12 @@ impl Drop for Reservation {
     }
 }
 
-type Waiters =
-    Arc<Mutex<HashMap<(InputKey, bool), Vec<mpsc::SyncSender<Option<Arc<PreparedInputRecord>>>>>>>;
+type Waiters = Arc<
+    Mutex<HashMap<(InputKey, bool, u64), Vec<mpsc::SyncSender<Option<Arc<PreparedInputRecord>>>>>>,
+>;
 enum Job {
     Invalidate(InputKey),
-    Get(InputKey, bool),
+    Get(InputKey, bool, u64),
     Put(InputKey, Arc<PreparedInputRecord>, Reservation),
 }
 struct InputLookup {
@@ -213,6 +223,8 @@ struct Owner {
     source_stripes: [Mutex<()>; 64],
     staging: Arc<Mutex<Staging>>,
     waiters: Waiters,
+    generation: std::sync::atomic::AtomicU64,
+    invalidations: Arc<Mutex<Vec<InputKey>>>,
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: Arc<Mutex<InputStats>>,
@@ -250,6 +262,16 @@ impl InputStore {
         budget: Arc<DiskBudget>,
         staging_capacity: u64,
     ) -> crate::Result<Self> {
+        Self::start_bounded_with_progress(memory, directory, budget, staging_capacity, None)
+    }
+
+    pub fn start_bounded_with_progress(
+        memory: u64,
+        directory: Option<PathBuf>,
+        budget: Arc<DiskBudget>,
+        staging_capacity: u64,
+        observer: Option<Arc<dyn super::record::ScanObserver>>,
+    ) -> crate::Result<Self> {
         let staging = Arc::new(Mutex::new(Staging {
             limit: staging_capacity,
             queued: 0,
@@ -264,15 +286,34 @@ impl InputStore {
         let shared = stats.clone();
         let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
         let pending = waiters.clone();
+        let invalidations: Arc<Mutex<Vec<InputKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let worker_invalidations = invalidations.clone();
         let (ready, startup) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("flare-input-records".into())
             .spawn(move || {
+                struct WaiterGuard(Waiters);
+                impl Drop for WaiterGuard {
+                    fn drop(&mut self) {
+                        self.0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
+                    }
+                }
+                let _waiters = WaiterGuard(pending.clone());
                 flare_eos::lower_priority(super::disk::NICE);
-                match Worker::new(memory, directory, budget, shared, worker_staging) {
+                match Worker::new(
+                    memory,
+                    directory,
+                    budget,
+                    shared,
+                    worker_staging,
+                    observer.as_deref(),
+                ) {
                     Ok(worker) => {
                         if ready.send(Ok(())).is_ok() {
-                            worker.run(receiver, pending);
+                            worker.run(receiver, pending, worker_invalidations);
                         }
                     }
                     Err(error) => {
@@ -300,6 +341,8 @@ impl InputStore {
                 source_stripes: std::array::from_fn(|_| Mutex::new(())),
                 staging,
                 waiters,
+                generation: std::sync::atomic::AtomicU64::new(0),
+                invalidations,
                 sender: Mutex::new(Some(sender)),
                 thread: Mutex::new(Some(thread)),
                 stats,
@@ -320,7 +363,11 @@ impl InputStore {
     fn lookup(&self, key: InputKey, payload: bool) -> Option<InputLookup> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let mut waiters = self.owner.waiters.lock().unwrap();
-        if let Some(existing) = waiters.get_mut(&(key, payload)) {
+        let epoch = self
+            .owner
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(existing) = waiters.get_mut(&(key, payload, epoch)) {
             if existing.len() >= QUEUE {
                 self.owner.stats.lock().unwrap().skipped += 1;
                 return None;
@@ -328,7 +375,7 @@ impl InputStore {
             existing.push(reply);
             return Some(InputLookup { receiver });
         }
-        waiters.insert((key, payload), vec![reply]);
+        waiters.insert((key, payload, epoch), vec![reply]);
         self.owner.stats.lock().unwrap().queued += 1;
         let submitted = self
             .owner
@@ -336,9 +383,9 @@ impl InputStore {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|sender| sender.try_send(Job::Get(key, payload)).is_ok());
+            .is_some_and(|sender| sender.try_send(Job::Get(key, payload, epoch)).is_ok());
         if !submitted {
-            waiters.remove(&(key, payload));
+            waiters.remove(&(key, payload, epoch));
             let mut stats = self.owner.stats.lock().unwrap();
             stats.skipped += 1;
             stats.queued = stats.queued.saturating_sub(1);
@@ -351,12 +398,15 @@ impl InputStore {
     }
     /// Drop a record rejected by the consumer's typed metadata or payload validation.
     pub fn invalidate(&self, key: InputKey) {
+        self.owner
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.owner.invalidations.lock().unwrap().push(key);
         if let Some(sender) = self.owner.sender.lock().unwrap().as_ref() {
             self.owner.stats.lock().unwrap().queued += 1;
             if sender.try_send(Job::Invalidate(key)).is_err() {
                 let mut stats = self.owner.stats.lock().unwrap();
                 stats.queued = stats.queued.saturating_sub(1);
-                stats.skipped += 1;
             }
         }
     }
@@ -369,6 +419,9 @@ impl InputStore {
             self.owner.stats.lock().unwrap().skipped += 1;
             return;
         };
+        self.owner
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Some(sender) = self.owner.sender.lock().unwrap().as_ref() {
             self.owner.stats.lock().unwrap().queued += 1;
             if sender.try_send(Job::Put(key, record, reservation)).is_err() {
@@ -453,6 +506,7 @@ impl Worker {
         budget: Arc<DiskBudget>,
         stats: Arc<Mutex<InputStats>>,
         staging: Arc<Mutex<Staging>>,
+        observer: Option<&dyn super::record::ScanObserver>,
     ) -> crate::Result<Self> {
         let mut w = Self {
             staging,
@@ -467,7 +521,7 @@ impl Worker {
             orphan_bytes: 0,
             disk_writes_blocked: false,
         };
-        if let Err(error) = w.scan() {
+        if let Err(error) = w.scan(observer) {
             w.budget
                 .release_input(w.disk.values().map(|entry| entry.bytes).sum());
             return Err(error);
@@ -475,13 +529,19 @@ impl Worker {
         w.refresh();
         Ok(w)
     }
-    fn scan(&mut self) -> crate::Result<()> {
+    fn scan(
+        &mut self,
+        observer: Option<&dyn super::record::ScanObserver>,
+    ) -> crate::Result<()> {
+        const LABEL: &str = "scanning prepared inputs";
         let Some(directory) = &self.directory else {
             return Ok(());
         };
         let failure = |action: &str, path: &Path, error| {
             super::record::io_failure(format!("{action} {}", path.display()), error)
         };
+        let mut entries = Vec::new();
+        let mut temporaries = Vec::new();
         for entry in fs::read_dir(directory)
             .map_err(|error| failure("scan prepared-input directory", directory, error))?
         {
@@ -500,9 +560,7 @@ impl Worker {
                 .and_then(|name| name.to_str())
                 .is_some_and(is_temporary_name)
             {
-                fs::remove_file(&path).map_err(|error| {
-                    failure("remove incomplete prepared-input record", &path, error)
-                })?;
+                temporaries.push(path);
                 continue;
             }
             if path
@@ -511,7 +569,39 @@ impl Worker {
             {
                 continue;
             }
-            match inspect(&path) {
+            entries.push(path);
+        }
+        entries.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        if let Some(observer) = observer
+            && !entries.is_empty()
+        {
+            observer.start(LABEL, entries.len());
+        }
+        let mut inspected = super::record::par_map_with_progress(
+            &entries,
+            |delta| {
+                if let Some(observer) = observer {
+                    observer.advance(LABEL, delta);
+                }
+            },
+            |path| inspect(path),
+        );
+        if let Some(pos) = inspected.iter().position(|result| {
+            matches!(result, Err(error) if error.kind() != std::io::ErrorKind::InvalidData)
+        }) {
+            return Err(failure(
+                "read prepared-input record",
+                &entries[pos],
+                inspected.swap_remove(pos).unwrap_err(),
+            ));
+        }
+        for path in temporaries {
+            fs::remove_file(&path).map_err(|error| {
+                failure("remove incomplete prepared-input record", &path, error)
+            })?;
+        }
+        for (path, result) in entries.into_iter().zip(inspected) {
+            match result {
                 Ok((key, bytes, has_payload))
                     if self.disk.len() < MAX_DISK_RECORDS && self.budget.reserve_input(bytes) =>
                 {
@@ -524,9 +614,6 @@ impl Worker {
                         },
                     );
                 }
-                Err(error) if error.kind() != std::io::ErrorKind::InvalidData => {
-                    return Err(failure("read prepared-input record", &path, error));
-                }
                 _ => fs::remove_file(&path)
                     .map_err(|error| failure("remove prepared-input record", &path, error))?,
             }
@@ -537,7 +624,33 @@ impl Worker {
         let mut s = self.stats.lock().unwrap();
         s.queued = s.queued.saturating_sub(1);
     }
-    fn run(mut self, receiver: mpsc::Receiver<Job>, waiters: Waiters) {
+    fn apply_invalidate(
+        &mut self,
+        key: InputKey,
+        pending: &mut std::collections::VecDeque<(
+            InputKey,
+            Arc<PreparedInputRecord>,
+            std::time::Instant,
+            Reservation,
+        )>,
+    ) {
+        let before = pending.len();
+        pending.retain(|(pending_key, _, _, _)| *pending_key != key);
+        for _ in pending.len()..before {
+            self.completed();
+        }
+        if let Some(entry) = self.memory.remove(&key) {
+            self.leased
+                .push((Arc::downgrade(&entry.record), entry.record.bytes()));
+        }
+        self.remove_disk(&key);
+    }
+    fn run(
+        mut self,
+        receiver: mpsc::Receiver<Job>,
+        waiters: Waiters,
+        invalidations: Arc<Mutex<Vec<InputKey>>>,
+    ) {
         flare_eos::lower_priority(super::disk::NICE);
         let mut pending: std::collections::VecDeque<(
             InputKey,
@@ -547,8 +660,13 @@ impl Worker {
         )> = std::collections::VecDeque::new();
         let mut disconnected = false;
         loop {
+            for key in std::mem::take(&mut *invalidations.lock().unwrap()) {
+                self.apply_invalidate(key, &mut pending);
+            }
             self.reclaim();
-            self.budget.clear_checkpoint_pressure();
+            if pending.is_empty() {
+                self.budget.clear_checkpoint_pressure();
+            }
             let waiting = pending.len();
             for _ in 0..waiting {
                 let (key, record, until, reservation) = pending.pop_front().unwrap();
@@ -568,19 +686,13 @@ impl Worker {
             }
             match receiver.recv_timeout(Duration::from_millis(10)) {
                 Ok(Job::Invalidate(key)) => {
-                    let before = pending.len();
-                    pending.retain(|(pending_key, _, _, _)| *pending_key != key);
-                    for _ in pending.len()..before {
-                        self.completed();
-                    }
-                    if let Some(entry) = self.memory.remove(&key) {
-                        self.leased
-                            .push((Arc::downgrade(&entry.record), entry.record.bytes()));
-                    }
-                    self.remove_disk(&key);
+                    self.apply_invalidate(key, &mut pending);
                     self.completed();
                 }
-                Ok(Job::Get(key, payload)) => {
+                Ok(Job::Get(key, payload, epoch)) => {
+                    for inv in std::mem::take(&mut *invalidations.lock().unwrap()) {
+                        self.apply_invalidate(inv, &mut pending);
+                    }
                     self.clock += 1;
                     let value = self.get(key, payload);
                     let mut s = self.stats.lock().unwrap();
@@ -601,7 +713,7 @@ impl Worker {
                         }
                     }
                     drop(s);
-                    if let Some(replies) = waiters.lock().unwrap().remove(&(key, payload)) {
+                    if let Some(replies) = waiters.lock().unwrap().remove(&(key, payload, epoch)) {
                         for reply in replies {
                             let _ = reply.try_send(value.clone());
                         }
@@ -709,6 +821,23 @@ impl Worker {
                 return;
             }
         }
+        // Check whether evicting unleased entries can make room before modifying the cache.
+        self.leased.retain(|(weak, _)| weak.strong_count() != 0);
+        let pinned_bytes = self.leased.iter().map(|(_, bytes)| *bytes).sum::<u64>()
+            + self
+                .memory
+                .iter()
+                .filter(|(k, e)| **k != key && Arc::strong_count(&e.record) > 1)
+                .map(|(_, e)| e.record.bytes())
+                .sum::<u64>()
+            + self
+                .memory
+                .get(&key)
+                .filter(|e| Arc::strong_count(&e.record) > 1)
+                .map_or(0, |e| e.record.bytes());
+        if pinned_bytes.saturating_add(record.bytes()) > self.limit {
+            return;
+        }
         if let Some(entry) = self.memory.remove(&key) {
             self.leased
                 .push((Arc::downgrade(&entry.record), entry.record.bytes()));
@@ -764,7 +893,7 @@ impl Worker {
         let pressure = self.budget.input_pressure();
         if pressure != 0 {
             while !self.budget.room_for_checkpoint(pressure) && self.evict_disk() {}
-            self.budget.clear_input_pressure();
+            self.budget.clear_input_pressure_if(pressure);
         }
     }
     fn write(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) -> bool {
@@ -1523,5 +1652,144 @@ mod tests {
         assert!(crate::testing::directory_lock(&dir.0).is_err());
         drop(store);
         assert!(crate::testing::directory_lock(&dir.0).is_ok());
+    }
+
+    #[test]
+    fn invalidate_succeeds_even_when_job_queue_is_saturated() {
+        let dir = Directory::new();
+        let store =
+            InputStore::start(1 << 20, Some(dir.0.clone()), DiskBudget::new(1 << 20, 0)).unwrap();
+        let key = [7u8; 32];
+        store.insert(key, record(true));
+        wait(&store, |s| s.stored == 1);
+        for i in 1..=32u8 {
+            store.insert([i + 10; 32], record(true));
+        }
+        store.invalidate(key);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while store.get_blocking(key, true).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "invalidated record remained visible"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn indexed_key(fill: u8, index: u64) -> [u8; 32] {
+        let mut key = [fill; 32];
+        key[..8].copy_from_slice(&index.to_be_bytes());
+        key
+    }
+
+    fn seed_valid_inputs(
+        dir: &Path,
+        indices: impl IntoIterator<Item = u64>,
+        sample: &PreparedInputRecord,
+    ) -> Vec<[u8; 32]> {
+        indices
+            .into_iter()
+            .map(|index| {
+                let key = indexed_key(0, index);
+                write(&dir.join(file_name(&key)), key, sample).unwrap();
+                key
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_scan_recovers_large_directory_deterministically_under_tight_budget() {
+        let dir = Directory::new();
+        let sample = record(true);
+        let record_bytes = HEADER as u64
+            + sample.metadata.len() as u64
+            + sample.payload.as_ref().unwrap().len() as u64;
+        // Seed in non-monotonic (odd-then-even) order so admission fails without sorting on FIFO, LIFO (tmpfs), and hash-indexed (ext4) filesystems.
+        let mut keys = seed_valid_inputs(&dir.0, (1u64..140).step_by(2).chain((0u64..140).step_by(2)), &sample);
+        keys.sort_unstable();
+        let mut deleted = Vec::new();
+        for index in 0u64..10 {
+            let pending = dir.0.join(format!("{}.pending", file_name(&indexed_key(0xee, index))));
+            fs::write(&pending, b"partial").unwrap();
+            deleted.push(pending);
+            let corrupt = dir.0.join(file_name(&indexed_key(0xdd, index)));
+            fs::write(&corrupt, b"corrupt").unwrap();
+            deleted.push(corrupt);
+        }
+        let unrelated = dir.0.join("notes.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        let keep_count = 80usize;
+        let budget = DiskBudget::new(record_bytes * keep_count as u64, 0);
+        let store = InputStore::start(0, Some(dir.0.clone()), budget).unwrap();
+        assert_eq!(store.stats().disk_records, keep_count);
+        for key in &keys[..keep_count] {
+            assert!(store.get_blocking(*key, true).is_some());
+        }
+        for key in &keys[keep_count..] {
+            assert!(!dir.0.join(file_name(key)).exists());
+            assert!(store.get_blocking(*key, true).is_none());
+        }
+        for path in &deleted {
+            assert!(!path.exists(), "{} survived parallel input scan", path.display());
+        }
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn parallel_scan_preserves_directory_and_budget_on_unreadable_entry() {
+        if !modes_restrict_user() {
+            return;
+        }
+        let dir = Directory::new();
+        let sample = record(true);
+        let record_bytes = HEADER as u64
+            + sample.metadata.len() as u64
+            + sample.payload.as_ref().unwrap().len() as u64;
+        let mut preserved = Vec::new();
+        let seed_invalid_siblings = |range: std::ops::Range<u64>, out: &mut Vec<PathBuf>| {
+            for index in range {
+                let corrupt = dir.0.join(file_name(&indexed_key(0xdd, index)));
+                fs::write(&corrupt, b"corrupt").unwrap();
+                out.push(corrupt);
+                let pending =
+                    dir.0.join(format!("{}.pending", file_name(&indexed_key(0xee, index))));
+                fs::write(&pending, b"partial").unwrap();
+                out.push(pending);
+            }
+        };
+        for key in seed_valid_inputs(&dir.0, (1u64..80).step_by(2), &sample) {
+            preserved.push(dir.0.join(file_name(&key)));
+        }
+        seed_invalid_siblings(0..8, &mut preserved);
+        let blocked_key = [0xff; 32];
+        let blocked = dir.0.join(file_name(&blocked_key));
+        write(&blocked, blocked_key, &sample).unwrap();
+        let _mode = ModeGuard::set(&blocked, 0o000);
+        preserved.push(blocked.clone());
+        seed_invalid_siblings(8..16, &mut preserved);
+        for key in seed_valid_inputs(&dir.0, (0u64..80).step_by(2), &sample) {
+            preserved.push(dir.0.join(file_name(&key)));
+        }
+
+        let limit = record_bytes * 40;
+        let budget = DiskBudget::new(limit, 0);
+        let error = InputStore::start(0, Some(dir.0.clone()), budget.clone())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("read prepared-input record"), "{error}");
+        assert!(error.contains(&file_name(&blocked_key)), "{error}");
+        for path in &preserved {
+            assert!(
+                path.exists(),
+                "{} must not be deleted on unreadable scan failure",
+                path.display()
+            );
+        }
+        assert_eq!(budget.checkpoint_limit(), limit);
+        assert_eq!(budget.checkpoint_pressure(), 0);
+        assert!(budget.reserve_input(limit));
     }
 }

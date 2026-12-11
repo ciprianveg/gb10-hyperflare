@@ -17,11 +17,12 @@ and notice texts. [packages.json](third_party/rust/packages.json) records versio
 source locations, and runtime versus build/proc-macro roles for each target.
 Build-tool notices are included conservatively; this does not mean the tools are
 distributed. The inventory covers the default Flare build for Linux x86_64,
-Linux aarch64, and Windows x86_64 MSVC. Optional `rdma` builds require their own
-dependency review before release.
+Linux aarch64, Windows x86_64 MSVC, and Windows aarch64 MSVC. Optional `rdma`
+builds require their own dependency review before release.
 
-The Rust standard library's notices are copied from the build toolchain into
-`third_party/rust-standard-library/` by the release packager. Their contents
+The release packager, `packaging/archive.py`, copies the Rust standard library's
+notices from the build toolchain into `third_party/rust-standard-library/` inside
+the release archive. That directory is not part of the source tree. Its contents
 depend on the compiler used to build the executable.
 
 Crate-level license declarations do not replace notices for embedded native code.
@@ -50,14 +51,17 @@ FlashInfer/b12x source. Its upstream Apache-2.0 license
 is retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
 This native C source is distinct from the separately installed Python package.
 
-The vLLM-derived sampler and DeepSeek recipe assets belong to the source and
-preparation tools. Their existing notices and license texts remain in the source
-tree. They are not part of the native executable's dependency graph.
+The vLLM-derived sampler belongs to the source and preparation tools in this
+repository, while DeepSeek recipe assets live in
+[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
+Their notices and license texts remain with their respective source trees and
+are not part of the native executable's dependency graph.
 
 ## Preparation and build dependencies
 
-`pyproject.toml` and `uv.lock` describe the separately installed preparation and
-test environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
+`pyproject.toml` (and `uv.lock` in `local-inference-lab/hyperflare-recipes` for
+official recipe exports) describes the separately installed preparation and test
+environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
 bindings, and NVIDIA CUDA wheels. Heliopause is a native extension used by that
 Python preparation environment, not a shipped runtime library. These packages
 are installed from their own distributions and retain their own license terms.
@@ -80,9 +84,29 @@ archive packager copies no shared libraries or CUDA SDK components.
 The Windows desktop instead bundles app-local Windows App SDK and Visual C++
 runtime files. Its dependency versions are pinned in
 `flare-winui/packages.config`, `flare-winui/bridge/Cargo.lock`, and
-`flare-winui/launcher/Cargo.lock`. The desktop single-file packager does not yet
-collect these dependencies' distribution notices; the CLI notice inventory
-above does not cover the complete desktop distribution.
+`flare-winui/launcher/Cargo.lock`. The CLI notice inventory above does not
+cover the desktop.
+
+The Windows release archive carries both `flare.exe` and `flare-app.exe` along
+with their notices. `packaging/archive.py --binary ... --desktop-binary ...
+--winui-packages ...` collects the Rust dependency notices of `flare-cli`,
+`flare-winui/bridge`, and `flare-winui/launcher` for the archive's target into
+`third_party/rust/`, and the license and notice files of every NuGet package
+pinned in `flare-winui/packages.config` into `third_party/nuget/`. Packaging
+fails when a pinned crate or NuGet package has no license text. The pinned
+WebView2 package supplies build metadata only; its notices are included although
+none of its files are bundled.
+
+The Visual C++ runtime DLLs are copied from the newest app-local runtime
+directory, such as `Microsoft.VC143.CRT`, of the Visual Studio installation that
+built the desktop, under its `VC\Redist` folder. Microsoft's
+[Visual Studio 2022 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
+permits distributing unmodified files from that folder with a program, subject
+to the Visual Studio license terms. Visual Studio supplies no license file
+beside them, and the archive contains none for them.
+
+The single-file `flare-app.exe` embeds the bundled runtime but no notices.
+Distribute it inside the release archive.
 
 | System component | Terms and use |
 | --- | --- |
@@ -97,9 +121,9 @@ runtime version requirements with `dpkg-shlibdeps`.
 
 ## Source test fixtures
 
-The source tree includes small test inputs. The legacy `.safetensors` fixtures
-contain synthetic core data (byte patterns, text placeholders, and metadata),
-not pretrained model checkpoints. `tests/fixtures/qwen38_mtp_feedback.pt`
+The source tree includes small test inputs. The `.safetensors` fixtures under
+`helios/tests/fixtures/` contain synthetic core data (byte patterns, text
+placeholders, and metadata), not pretrained model checkpoints. `tests/fixtures/qwen38_mtp_feedback.pt`
 contains five hidden-state activation rows and five token IDs for a numerical
 test; that test loads its actual model weights from a separate checkpoint.
 Image preprocessing fixtures are generated by the scripts in `tests/frontend/`.
@@ -132,3 +156,20 @@ Use the matching target, executable path, and `.zip` output on Windows. The
 packager includes LICENSE, NOTICE, this document, adapted-code licenses, native
 dependency notices, and toolchain notices. It copies no Python packages,
 Heliopause extension, model weights, or prepared model assets.
+
+Package the Windows release archive after building the desktop with
+`scripts/build_winui.ps1 -SingleFile` and building `flare.exe`, from the shell
+that `scripts/dev_windows.ps1` configures, so that `cargo` and `rustc` are the
+toolchain that built them. `--winui-packages` names the directory into which
+the build restored the pinned NuGet packages:
+
+```powershell
+rustup component add rust-docs
+python packaging/archive.py `
+  --binary "$env:LOCALAPPDATA\FlareDev\winui-target\aarch64-pc-windows-msvc\release\flare.exe" `
+  --desktop-binary .local-dev/winui/ARM64/SingleFile/flare-app.exe `
+  --target aarch64-pc-windows-msvc --winui-packages .local-dev/native-packages `
+  --output flare-windows-arm64.zip
+```
+
+[Binary releases](docs/packaging-and-release.md#binary-releases) lists the archives a release publishes.

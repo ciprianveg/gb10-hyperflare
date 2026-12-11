@@ -44,8 +44,8 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
         .map_err(|e| invalid(format!("invalid core body: {e}")))?;
     let mut deployments = Vec::new();
     for signed in &envelope.deployments {
-        let authenticated = protection::verify(
-            &metadata.envelope,
+        let authenticated = protection::verify_metadata(
+            metadata,
             request.publishers,
             protection::Selection::Deployment {
                 deployment: signed.index as usize,
@@ -152,6 +152,7 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
                     payload_id: id,
                     file: String::new(),
                     tensor: tensor.clone(),
+                    external_repository_id: 0,
                 });
                 replacement = Some((tensor, bytes.to_vec()));
             }
@@ -179,18 +180,16 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
         .iter()
         .map(|(index, body)| (*index, body.encode_to_vec()))
         .collect();
-    for (index, bytes) in &bodies {
-        core.deployments[*index as usize].body_digest = protection::sha256(bytes).to_vec();
-    }
-    let mut builder =
-        protection::EnvelopeBuilder::new(core.encode_to_vec(), public_key, core_id)?;
-    for (index, body) in bodies {
-        builder.deployment(index, body)?;
-    }
-    for rank in &envelope.ranks {
-        builder.rank(rank.deployment, rank.rank, rank.body.clone())?;
-    }
-    let manifest = builder.sign(request.key)?;
+    let body_store = metadata.body_store();
+    let signed = protection::sign_rewritten_envelope(
+        &mut core,
+        bodies,
+        &envelope,
+        Some(body_store.as_ref()),
+        public_key,
+        core_id,
+        request.key,
+    )?;
     schema::validate_locations(&locations)?;
     let staging = unique_staging(request.output, "edit")?;
     fs::create_dir(&staging).map_err(|e| invalid(format!("create edit staging: {e}")))?;
@@ -220,6 +219,7 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
     let mut writer = Writer::new(file, metadata.primary().format())?;
     for name in metadata.primary().tensor_names() {
         if name.starts_with(container::ALIGNMENT_PREFIX)
+            || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
             || name == reader::MANIFEST
             || name == reader::LOCATIONS
             || removed_tensor.as_deref() == Some(name)
@@ -234,9 +234,13 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
     }
     writer.add(
         reader::MANIFEST,
-        manifest.len() as u64,
-        Source::Bytes(manifest),
+        signed.manifest.len() as u64,
+        Source::Bytes(signed.manifest),
     )?;
+    for (sha256, bytes) in signed.external_bodies {
+        let name = reader::external_body_tensor(&sha256);
+        writer.add(&name, bytes.len() as u64, Source::Bytes(bytes))?;
+    }
     let encoded_locations = locations.encode_to_vec();
     writer.add(
         reader::LOCATIONS,

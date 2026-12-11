@@ -17,7 +17,7 @@ fn unlimited() -> Budget {
     }
 }
 #[test]
-fn peer_registration_budget_disables_the_whole_ranked_instance() {
+fn peer_registration_budget_fails_startup() {
     use super::super::shard::{PoolOffer, pool_peer, pool_rank_zero};
     use crate::execution::RankStream;
     use std::net::{TcpListener, TcpStream};
@@ -36,6 +36,7 @@ fn peer_registration_budget_disables_the_whole_ranked_instance() {
             enabled: true,
             identity: [3; 32],
             layout: [4; 16],
+            codec_profile: None,
             rank,
             world: 2,
             gpu_uuid: [rank as u8 + 1; 16],
@@ -65,7 +66,6 @@ fn peer_registration_budget_disables_the_whole_ranked_instance() {
                 peers,
                 false,
             )
-            .unwrap()
         });
         let peers = pool_rank_zero(offer(0), &mut [RankStream::Tcp(zero_stream)]).unwrap();
         let (mut zero, _) = start_with_registrar(
@@ -81,11 +81,14 @@ fn peer_registration_budget_disables_the_whole_ranked_instance() {
             false,
         )
         .unwrap();
-        let (peer, charges) = peer.join().unwrap();
-        assert!(peer.agent.is_some() && peer.client.is_none() && peer.records.is_none());
+        let result = peer.join().unwrap();
         if reject {
-            assert_eq!(charges, [0]);
-            assert!(!peer.approved());
+            let reason = result
+                .err()
+                .expect("an unapproved peer must fail startup")
+                .to_string();
+            assert!(reason.contains("budget"), "{reason}");
+            assert!(reason.contains("remove --prefix-cache-pool"), "{reason}");
             assert!(peer_registrar.calls.lock().unwrap().is_empty());
             wait("startup", || {
                 matches!(
@@ -94,23 +97,25 @@ fn peer_registration_budget_disables_the_whole_ranked_instance() {
                 )
             });
             zero.close().unwrap();
-        } else {
-            assert!(peer.approved());
-            wait("startup", || zero.client.as_ref().unwrap().status() == PoolStatus::Ready);
-            wait("startup", || peer.agent.as_ref().unwrap().status() == PoolStatus::Ready);
-            assert_eq!(
-                zero.identity.layout,
-                flare_selene::geometry::fingerprint(&vec![
-                    flare_selene::testing::geometry(
-                        64,
-                        &[("kv", 4096)],
-                        4096
-                    );
-                    2
-                ])
-            );
-            zero.close().unwrap();
+            continue;
         }
+        let (peer, _) = result.unwrap();
+        assert!(peer.agent.is_some() && peer.client.is_none() && peer.records.is_none());
+        assert!(peer.approved());
+        wait("startup", || zero.client.as_ref().unwrap().status() == PoolStatus::Ready);
+        wait("startup", || peer.agent.as_ref().unwrap().status() == PoolStatus::Ready);
+        assert_eq!(
+            zero.identity.layout,
+            flare_selene::geometry::fingerprint(&vec![
+                flare_selene::testing::geometry(
+                    64,
+                    &[("kv", 4096)],
+                    4096
+                );
+                2
+            ])
+        );
+        zero.close().unwrap();
         let options = PoolOptions { address: manager.address(), ca: None };
         let options = super::super::PrefixCacheOffload {
             pool: Some(options),
@@ -118,13 +123,16 @@ fn peer_registration_budget_disables_the_whole_ranked_instance() {
         };
         let mut prepared = super::super::prepare_with_inputs(
             &options,
-            std::path::Path::new("model.safetensors"),
             [3; 32],
             vec![flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)],
             vec![(0, 0)],
-            1,
-            0,
-            Some((1, 2)),
+            super::super::PrepareInputs {
+                max_active: 1,
+                input_staging: 0,
+                shard: Some((1, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
         )
         .unwrap();
         let super::super::Preparation::Store(resources) = &mut prepared else {
@@ -136,7 +144,14 @@ fn peer_registration_budget_disables_the_whole_ranked_instance() {
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let zero = listener.accept().unwrap().0;
         let service = thread::spawn(move || {
-            super::super::shard::join_peer(Some(&shared), &mut RankStream::Tcp(stream), 1, 2)
+            super::super::shard::join_peer(
+                Some(&shared),
+                Vec::new(),
+                None,
+                &mut RankStream::Tcp(stream),
+                1,
+                2,
+            )
                 .unwrap()
                 .unwrap()
         });

@@ -6,6 +6,7 @@
 
 //! Native JSON-schema and llguidance Lark constraints over exact tokenizer bytes.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
@@ -16,12 +17,16 @@ use tokenizers::Tokenizer;
 
 use crate::{AdmissionError, Error, Failure, Result};
 
+#[cfg(feature = "server")]
+pub(crate) mod strict;
+
 const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
 const MAX_SCHEMA_DEPTH: usize = 64;
 
 /// Assistant recipient framing and the registered tool recipient names.
 pub struct RecipientEnvelope {
+    pub syntax: crate::model::contract::ToolParserKind,
     pub start: crate::output::tagged::OutputStart,
     pub tools: Vec<String>,
 }
@@ -29,8 +34,8 @@ pub struct RecipientEnvelope {
 /// Delimiters supplied by the same protocol that parses generated output.
 pub struct OutputEnvelope {
     pub recipient: Option<RecipientEnvelope>,
-    pub reasoning_end: Option<&'static str>,
-    pub tool: Option<(&'static str, &'static str)>,
+    pub reasoning_end: Option<Cow<'static, str>>,
+    pub tool: Option<(Cow<'static, str>, Cow<'static, str>)>,
     pub function: Option<(&'static str, &'static str)>,
     pub tool_ends_reasoning: bool,
     pub tool_body_start: bool,
@@ -235,7 +240,11 @@ impl GrammarCompiler {
             return self.compile(grammar);
         };
         if let Some(recipient) = &envelope.recipient {
-            return self.compile_recipient(grammar, recipient);
+            return if recipient.syntax == crate::model::contract::ToolParserKind::TmlJson {
+                self.compile_content_headers(grammar, recipient)
+            } else {
+                self.compile_recipient(grammar, recipient)
+            };
         }
         if envelope.reasoning_end.is_none()
             && envelope.tool.is_none()
@@ -257,7 +266,7 @@ impl GrammarCompiler {
         } else {
             rules.push_str("wrapped_answer: @answer\n");
         }
-        let branches = if let Some((open, close)) = envelope.tool {
+        let branches = if let Some((open, close)) = envelope.tool.as_ref() {
             if let Some((function_open, function_close)) = envelope.function {
                 rules.push_str(&format!(
                     "tool_after_open: ws {} tool_body (ws {})?\ntool: {} tool_after_open | tool_after_open\n",
@@ -291,8 +300,13 @@ impl GrammarCompiler {
                 return Err("tool-body output start requires tool syntax".into());
             }
             rules.push_str(&format!("start: tool_after_open tools_suffix {ending}\n"));
-        } else if let Some(end) = envelope.reasoning_end {
-            if let Some((open, _)) = envelope.tool.filter(|_| envelope.tool_ends_reasoning) {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
+            if let Some((open, _)) = envelope
+                .tool
+                .as_ref()
+                .filter(|_| envelope.tool_ends_reasoning)
+            {
+                let open = open.as_ref();
                 rules.push_str(&self.delimited_region("reasoning_done", end, &[end, open]));
                 rules.push_str(&self.delimited_region("reasoning_tool", open, &[end, open]));
                 // Only the outer tool opener implicitly ends reasoning.
@@ -357,6 +371,42 @@ impl GrammarCompiler {
             }
         }
         grammar.grammars[0].name = Some("answer".into());
+        grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
+        self.compile(grammar)
+    }
+
+    fn compile_content_headers(&self, mut grammar: TopLevelGrammar, envelope: &RecipientEnvelope) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        let restart = self.marker("<|message_model|>");
+        let end = self.marker("<|end_message|>");
+        let mut rules = self.region("thinking_body", "<|end_message|>");
+        rules.push_str(&format!("thinking: {} thinking_body {restart}\nanswer: {} @answer {end}\n",
+            self.marker("<|content_thinking|>"), self.marker("<|content_text|>")));
+        grammar.grammars[0].name = Some("answer".into());
+        let mut tools = vec![];
+        for (index, name) in envelope.tools.iter().enumerate() {
+            let mut payload = TopLevelGrammar::from_json_schema(serde_json::json!({
+                "type":"object", "properties":{"name":{"const":name},"args":{"type":"object"}},
+                "required":["name","args"], "additionalProperties":false,
+            })).grammars.remove(0);
+            payload.name = Some(format!("payload_{index}"));
+            grammar.grammars.push(payload);
+            rules.push_str(&format!("tool_{index}: {} {} @payload_{index} {end}\n",
+                self.marker(name), self.marker("<|content_invoke_tool_json|>")));
+            tools.push(format!("tool_{index}"));
+        }
+        let ending = if tools.is_empty() { "answer" } else {
+            rules.push_str(&format!("tool: {}\ntools: tool ({restart} thinking* tool)* ({restart} thinking* answer)?\n", tools.join(" | ")));
+            "(answer | tools)"
+        };
+        rules.push_str(&format!("tail: thinking* {ending}\n"));
+        match envelope.start {
+            OutputStart::RecipientHeader => rules.push_str("start: tail\n"),
+            OutputStart::RecipientFrame => rules.push_str(&format!("start: {restart} tail\n")),
+            OutputStart::Reasoning => rules.push_str(&format!("start: thinking_body {restart} tail\n")),
+            OutputStart::Content => rules.push_str(&format!("start: @answer {end}\n")),
+            OutputStart::ToolBody => return Err("structured output cannot continue a TML tool body".into()),
+        }
         grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
         self.compile(grammar)
     }
@@ -481,6 +531,14 @@ impl GrammarCompiler {
         format!("{terminal}: {text}\n{ending}{name}: {prefix}{name}_end\n")
     }
 
+    /// Compile a complete JSON byte language without sampling masks.
+    pub(crate) fn compile_json_schema_text(&self, schema: &Value) -> Result<TextGrammar> {
+        self.compile_text_grammar(
+            TopLevelGrammar::from_json_schema(schema.clone()),
+            "strict tool JSON schema",
+        )
+    }
+
     /// Compile a complete custom-tool input contract without sampling masks.
     pub(crate) fn compile_text(&self, syntax: &str, source: &str) -> Result<TextGrammar> {
         let grammar = match syntax {
@@ -498,11 +556,16 @@ impl GrammarCompiler {
                 ));
             }
         };
+        self.compile_text_grammar(grammar, "custom tool grammar")
+    }
+
+    fn compile_text_grammar(
+        &self,
+        grammar: TopLevelGrammar,
+        description: &'static str,
+    ) -> Result<TextGrammar> {
         let parser = self.factory.create_parser(grammar).map_err(|e| {
-            Error::admission(
-                AdmissionError::Grammar,
-                format!("invalid custom tool grammar: {e:#}"),
-            )
+            Error::admission(AdmissionError::Grammar, format!("invalid {description}: {e:#}"))
         })?;
         let mut matcher = Matcher::new(Ok(parser));
         let warnings = matcher.grammar_warnings();
@@ -510,12 +573,12 @@ impl GrammarCompiler {
             return Err(Error::admission(
                 AdmissionError::Grammar,
                 format!(
-                    "invalid custom tool grammar: {}",
+                    "invalid {description}: {}",
                     matcher.get_error().unwrap_or_else(|| warnings.join("; "))
                 ),
             ));
         }
-        Ok(TextGrammar { matcher })
+        Ok(TextGrammar { matcher, description })
     }
 
     fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
@@ -543,6 +606,7 @@ impl GrammarCompiler {
             eos_ids: self.eos_ids.clone(),
             accepting: false,
             stopped: false,
+            mask_dirty: false,
             error: None,
         };
         request.refresh_mask()?;
@@ -568,26 +632,32 @@ fn validate_lark(grammar: &str) -> Result<()> {
 
 pub(crate) struct TextGrammar {
     matcher: Matcher,
+    description: &'static str,
 }
 impl TextGrammar {
     pub fn validate(&self, text: &str) -> Result<()> {
+        let subject = match self.description {
+            "custom tool grammar" => "custom tool input",
+            "strict tool JSON schema" => "strict tool arguments",
+            description => description,
+        };
         let mut matcher = self.matcher.clone();
         let environment = matcher
             .tok_env()
-            .map_err(|e| format!("custom tool grammar: {e}"))?;
+            .map_err(|e| format!("{}: {e}", self.description))?;
         let trie = environment.tok_trie();
         // Greedy tokenization preserves the exact bytes, without checkpoint normalization.
         let tokens = trie.greedy_tokenize(text.as_bytes());
         if trie.decode_raw(&tokens) != text.as_bytes() {
-            return Err(
-                "custom tool input cannot be represented by the tokenizer byte trie".into(),
-            );
+            return Err(format!("{subject} cannot be represented by the tokenizer byte trie").into());
         }
         let consumed = matcher
             .try_consume_tokens(&tokens)
-            .map_err(|e| format!("custom tool input failed grammar validation: {e}"))?;
-        if consumed != tokens.len() || !matcher.is_accepting().map_err(|e| e.to_string())? {
-            return Err("custom tool input does not match its grammar".into());
+            .map_err(|e| format!("{subject} failed grammar validation: {e}"))?;
+        if consumed != tokens.len()
+            || !matcher.is_accepting().map_err(|e| format!("{subject} failed grammar validation: {e}"))?
+        {
+            return Err(format!("{subject} does not match its grammar").into());
         }
         Ok(())
     }
@@ -602,67 +672,27 @@ pub struct RequestGrammar {
     eos_ids: Arc<[u32]>,
     accepting: bool,
     stopped: bool,
+    /// True after `try_advance_unmasked` consumed a token without recomputing `mask`.
+    mask_dirty: bool,
     error: Option<Error>,
 }
 
 impl RequestGrammar {
-    /// Returns masks before each legal non-EOS draft and after the final draft.
-    /// The committed parser, including its lexer caches, remains independent.
-    pub fn copy_masks(&self, tokens: &[u32]) -> Result<(usize, Vec<i32>)> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
-        if self.stopped {
-            return Err(Error::admission(
-                AdmissionError::Grammar,
-                "cannot propose tokens for a stopped grammar",
-            ));
-        }
-        if tokens.len() > crate::scheduler::speculation::COPY_DRAFT_CAPACITY {
-            return Err(Error::admission(
-                AdmissionError::Grammar,
-                "copy grammar exceeds the signed provenance mask capacity",
-            ));
-        }
-        let mut tentative = Self {
-            matcher: self.matcher.deep_clone(),
-            mask: self.mask.clone(),
-            tokenizer_vocab: self.tokenizer_vocab,
-            eos_ids: self.eos_ids.clone(),
-            accepting: self.accepting,
-            stopped: false,
-            error: None,
-        };
-        let mut masks = Vec::with_capacity((tokens.len() + 1) * self.mask.len());
-        masks.extend_from_slice(&self.mask);
-        let mut count = 0;
-        for &token in tokens {
-            // EOS remains a target outcome; a stopped parser has no bonus mask.
-            if self.eos_ids.contains(&token) || !tentative.allows(token) {
-                break;
-            }
-            if let Err(error) = tentative.matcher.consume_token(token) {
-                return Err(Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                    format!("grammar advancement failed: {error:#}"),
-                    error.into_boxed_dyn_error(),
-                ))));
-            }
-            if !tentative.refresh_mask_available()? {
-                break;
-            }
-            masks.extend_from_slice(tentative.mask());
-            count += 1;
-        }
-        Ok((count, masks))
-    }
-
     /// Int32 words with token t stored in bit (t % 32) of word (t / 32).
     /// Padded model IDs and the mask of a stopped or failed parser are zero.
     pub fn mask(&self) -> &[i32] {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before reading a deferred grammar mask"
+        );
         &self.mask
     }
 
     pub fn allows(&self, token: u32) -> bool {
+        debug_assert!(
+            !self.mask_dirty,
+            "sync_mask must run before querying a deferred grammar mask"
+        );
         (token as usize) < self.tokenizer_vocab
             && self.mask[token as usize / 32] as u32 & (1 << (token % 32)) != 0
     }
@@ -676,6 +706,78 @@ impl RequestGrammar {
         self.stopped
     }
 
+    /// Recomputes the vocabulary mask when `try_advance_unmasked` deferred it.
+    pub fn sync_mask(&mut self) -> Result<()> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if !self.mask_dirty || self.stopped {
+            return Ok(());
+        }
+        self.mask_dirty = false;
+        self.refresh_mask()
+    }
+
+    /// Validates and consumes a token generated without device mask enforcement.
+    /// Returns `Ok(false)` without modifying parser state when the token is
+    /// forbidden; defers full vocabulary mask computation until `sync_mask`.
+    pub fn try_advance_unmasked(&mut self, token: u32) -> Result<bool> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.stopped || (token as usize) >= self.tokenizer_vocab {
+            return Ok(false);
+        }
+        if self.eos_ids.contains(&token) {
+            let accepting = match self.matcher.is_accepting() {
+                Ok(value) => value,
+                Err(error) => {
+                    return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                        format!("grammar acceptance check failed: {error:#}"),
+                        error.into_boxed_dyn_error(),
+                    ))));
+                }
+            };
+            if !accepting {
+                return Ok(false);
+            }
+            self.stopped = true;
+            self.accepting = true;
+            self.mask.fill(0);
+            self.mask_dirty = false;
+            return Ok(true);
+        }
+        let consumed = match self.matcher.try_consume_tokens(&[token]) {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                    format!("grammar advancement failed: {error:#}"),
+                    error.into_boxed_dyn_error(),
+                ))));
+            }
+        };
+        if consumed == 0 {
+            return Ok(false);
+        }
+        if !self.matcher.stop_reason().is_ok() {
+            return self.fail(Error::admission(
+                AdmissionError::Grammar,
+                format!("grammar stopped with {:?}", self.matcher.stop_reason()),
+            ));
+        }
+        self.accepting = match self.matcher.is_accepting() {
+            Ok(value) => value,
+            Err(error) => {
+                return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                    format!("grammar acceptance check failed: {error:#}"),
+                    error.into_boxed_dyn_error(),
+                ))));
+            }
+        };
+        self.mask_dirty = true;
+        Ok(true)
+    }
+
     pub fn advance(&mut self, token: u32) -> Result<()> {
         if let Some(error) = &self.error {
             return Err(error.clone());
@@ -685,6 +787,9 @@ impl RequestGrammar {
                 AdmissionError::Grammar,
                 "grammar already consumed EOS",
             ));
+        }
+        if self.mask_dirty {
+            self.sync_mask()?;
         }
         if !self.allows(token) {
             return self.fail(Error::admission(
@@ -701,6 +806,7 @@ impl RequestGrammar {
             }
             self.stopped = true;
             self.mask.fill(0);
+            self.mask_dirty = false;
             return Ok(());
         }
         if let Err(error) = self.matcher.consume_token(token) {
@@ -724,6 +830,7 @@ impl RequestGrammar {
 
     fn refresh_mask_available(&mut self) -> Result<bool> {
         self.mask.fill(0);
+        self.mask_dirty = false;
         if !self.matcher.stop_reason().is_ok() {
             return self.fail(Error::admission(
                 AdmissionError::Grammar,
@@ -761,6 +868,7 @@ impl RequestGrammar {
     fn fail<T>(&mut self, error: Error) -> Result<T> {
         self.mask.fill(0);
         self.accepting = false;
+        self.mask_dirty = false;
         self.error = Some(error.clone());
         Err(error)
     }
@@ -850,16 +958,16 @@ fn validate_schema_nodes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn byte_tokenizer() -> Tokenizer {
+    pub(crate) fn byte_tokenizer() -> Tokenizer {
         byte_tokenizer_with(&[])
     }
 
     /// Adds non-special tokens from 258, as checkpoints declare reasoning delimiters.
-    fn byte_tokenizer_with(added: &[&str]) -> Tokenizer {
+    pub(crate) fn byte_tokenizer_with(added: &[&str]) -> Tokenizer {
         let mut vocab = serde_json::Map::new();
         let mut extra = 256;
         for byte in 0..=255_u32 {
@@ -975,8 +1083,8 @@ mod tests {
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-                reasoning_end: reasoning.then_some("</think>"),
-                tool: Some(("<tool_call>", "</tool_call>")),
+                reasoning_end: reasoning.then_some("</think>".into()),
+                tool: Some(("<tool_call>".into(), "</tool_call>".into())),
                 function: None,
                 tool_ends_reasoning: false,
                 response: None,
@@ -1022,8 +1130,8 @@ mod tests {
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-                reasoning_end: reasoning.then_some("<|close|>think<|sep|><|open|>response<|sep|>"),
-                tool: Some(("<|open|>tools<|sep|>", "<|close|>tools<|sep|>")),
+                reasoning_end: reasoning.then_some("<|close|>think<|sep|><|open|>response<|sep|>".into()),
+                tool: Some(("<|open|>tools<|sep|>".into(), "<|close|>tools<|sep|>".into())),
                 function: None,
                 tool_ends_reasoning: false,
                 response: Some(("", "<|close|>response<|sep|>")),
@@ -1070,7 +1178,11 @@ mod tests {
                 (r#"{"ok":true}"#, false),
             ] {
                 let text = if reasoning {
-                    format!("Consider.{}{}", envelope.reasoning_end.unwrap(), body)
+                    format!(
+                        "Consider.{}{}",
+                        envelope.reasoning_end.as_deref().unwrap(),
+                        body
+                    )
                 } else {
                     body.into()
                 };
@@ -1091,7 +1203,7 @@ mod tests {
     fn xtml_message_close_mask_matches_output_parser() {
         use crate::model::contract::{ToolParser, ToolParserKind};
         use crate::output::{
-            Event, Input, ModelOutput, OutputConfig, OutputPipeline, Termination,
+            Event, Input, OutputConfig, OutputPipeline, Termination,
             tagged::{OutputConfig as TaggedConfig, OutputStart},
         };
 
@@ -1108,6 +1220,8 @@ mod tests {
             kind: ToolParserKind::Xtml,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         for start in [OutputStart::Content, OutputStart::Reasoning] {
             for tools in [
@@ -1167,8 +1281,8 @@ mod tests {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let envelope = OutputEnvelope {
             recipient: None,
-            reasoning_end: Some("</think>"),
-            tool: Some(("<tool_call>", "</tool_call>")),
+            reasoning_end: Some("</think>".into()),
+            tool: Some(("<tool_call>".into(), "</tool_call>".into())),
             function: Some(("<function=", "</function>")),
             tool_ends_reasoning: true,
             response: None,
@@ -1227,8 +1341,8 @@ mod tests {
         for tool_ends_reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-            reasoning_end: Some("</think>"),
-                tool: Some(("<tool_call>", "</tool_call>")),
+            reasoning_end: Some("</think>".into()),
+                tool: Some(("<tool_call>".into(), "</tool_call>".into())),
                 function: Some(("<function=", "</function>")),
                 tool_ends_reasoning,
                 response: None,
@@ -1268,38 +1382,6 @@ mod tests {
     }
 
     #[test]
-    fn output_envelope_copy_masks_cross_reasoning_and_tool_boundaries() {
-        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let envelope = OutputEnvelope {
-            recipient: None,
-            reasoning_end: Some("</think>"),
-            tool: Some(("<tool_call>", "</tool_call>")),
-            function: Some(("<function=", "</function>")),
-            tool_ends_reasoning: true,
-            response: None,
-            message_close: None,
-            tool_body_start: false,
-        };
-        let schema = json!({"const":7});
-        let text = "thought<tool_call><function=f></function></tool_call>7";
-        let tokens: Vec<_> = text.bytes().map(u32::from).collect();
-        let mut grammar = compiler
-            .compile_json_schema_in(&schema, Some(&envelope))
-            .unwrap();
-        for start in 0..tokens.len() {
-            let end = (start + 7).min(tokens.len());
-            let mask = grammar.mask().to_vec();
-            let (count, masks) = grammar.copy_masks(&tokens[start..end]).unwrap();
-            assert_eq!(count, end - start);
-            assert_eq!(grammar.mask(), mask);
-            assert_eq!(&masks[..mask.len()], mask);
-            grammar.advance(tokens[start]).unwrap();
-            assert_eq!(&masks[mask.len()..2 * mask.len()], grammar.mask());
-        }
-        grammar.advance(256).unwrap();
-    }
-
-    #[test]
     #[ignore = "requires FLARE_TEST_SNAPSHOT with the Qwen tokenizer"]
     fn qwen_output_envelope_uses_checkpoint_token_bytes() {
         let path = std::path::PathBuf::from(std::env::var_os("FLARE_TEST_SNAPSHOT").unwrap());
@@ -1336,8 +1418,8 @@ mod tests {
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-                reasoning_end: reasoning.then_some("</think>"),
-                tool: Some(("<tool_call>", "</tool_call>")),
+                reasoning_end: reasoning.then_some("</think>".into()),
+                tool: Some(("<tool_call>".into(), "</tool_call>".into())),
                 function: Some(("<function=", "</function>")),
                 tool_ends_reasoning: true,
                 response: None,
@@ -1374,11 +1456,7 @@ mod tests {
                     let mut grammar = compiler
                         .compile_json_schema_in(&schema, Some(&envelope))
                         .unwrap();
-                    for (at, &token) in tokens.iter().enumerate() {
-                        let (count, _) = grammar
-                            .copy_masks(&tokens[at..(at + 6).min(tokens.len())])
-                            .unwrap();
-                        assert_eq!(count, (tokens.len() - at).min(6), "at {at} in {text}");
+                    for &token in &tokens {
                         grammar.advance(token).unwrap();
                     }
                     grammar.advance(eos).unwrap();
@@ -1468,29 +1546,25 @@ mod tests {
                 ),
             )))
             .unwrap_err();
-        for cached in [
-            request.advance(b'a' as u32).unwrap_err(),
-            request.copy_masks(&[]).unwrap_err(),
-        ] {
-            assert!(matches!(
-                cached,
-                Error::Admission(AdmissionError::Grammar(_))
-            ));
-            assert_eq!(cached.to_string(), "parser fixture failure");
-            assert!(std::ptr::eq(
-                cached.source().unwrap(),
-                original.source().unwrap()
-            ));
-            assert_eq!(
-                cached
-                    .source()
-                    .unwrap()
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .raw_os_error(),
-                Some(5)
-            );
-        }
+        let cached = request.advance(b'a' as u32).unwrap_err();
+        assert!(matches!(
+            cached,
+            Error::Admission(AdmissionError::Grammar(_))
+        ));
+        assert_eq!(cached.to_string(), "parser fixture failure");
+        assert!(std::ptr::eq(
+            cached.source().unwrap(),
+            original.source().unwrap()
+        ));
+        assert_eq!(
+            cached
+                .source()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(5)
+        );
         assert!(request.mask().iter().all(|&word| word == 0));
     }
 
@@ -1537,70 +1611,6 @@ mod tests {
         assert_eq!(cached.to_string(), error.to_string());
         assert!(request.mask().iter().all(|&word| word == 0));
         assert!(!request.is_accepting());
-    }
-
-    #[test]
-    fn copy_masks_include_bonus_and_rejection_does_not_advance_committed_parser() {
-        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let mut committed = compiler.compile_lark("start: \"abc\" | \"axy\"").unwrap();
-        committed.advance(b'a' as u32).unwrap();
-        let before = committed.mask().to_vec();
-        let (count, masks) = committed
-            .copy_masks(&[b'b' as u32, b'c' as u32, 256])
-            .unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(masks.len(), 3 * before.len());
-        assert_eq!(committed.mask(), before);
-        let mut serial = compiler.compile_lark("start: \"abc\" | \"axy\"").unwrap();
-        serial.advance(b'a' as u32).unwrap();
-        for (index, mask) in masks.chunks(before.len()).enumerate() {
-            assert_eq!(mask, serial.mask());
-            if index < 2 {
-                serial.advance(b"bc"[index] as u32).unwrap();
-            }
-        }
-        assert!(serial.is_accepting());
-        assert!(masks[2 * before.len() + 256 / 32] as u32 & 1 != 0);
-        // A correction at the first candidate follows the unmodified parser.
-        committed.advance(b'x' as u32).unwrap();
-        committed.advance(b'y' as u32).unwrap();
-        committed.advance(257).unwrap();
-        assert!(committed.is_stopped());
-        assert!(committed.copy_masks(&[]).is_err());
-    }
-
-    #[test]
-    fn copy_masks_trim_forbidden_ids_without_poisoning_and_preserve_utf8_prefixes() {
-        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let mut committed = compiler
-            .compile_json_schema(&json!({"const":"猫"}))
-            .unwrap();
-        let original = committed.mask().to_vec();
-        let tokens = "\"猫\""
-            .as_bytes()
-            .iter()
-            .map(|b| *b as u32)
-            .collect::<Vec<_>>();
-        let (count, masks) = committed.copy_masks(&tokens).unwrap();
-        assert_eq!(count, tokens.len());
-        assert_eq!(committed.mask(), original);
-        for (index, &token) in tokens.iter().enumerate() {
-            assert_eq!(&masks[index * 10..(index + 1) * 10], committed.mask());
-            committed.advance(token).unwrap();
-        }
-        assert_eq!(&masks[count * 10..], committed.mask());
-        assert_eq!(
-            committed.copy_masks(&[u32::MAX]).unwrap(),
-            (0, committed.mask().to_vec())
-        );
-        assert!(committed.advance(256).is_ok());
-        let parser = compiler.compile_lark("start: \"ab\"").unwrap();
-        let (count, masks) = parser.copy_masks(&[b'a' as u32, b'x' as u32]).unwrap();
-        assert_eq!((count, masks.len()), (1, 20));
-        assert_eq!(
-            parser.copy_masks(&[b'x' as u32]).unwrap(),
-            (0, parser.mask().to_vec())
-        );
     }
 
     #[test]
@@ -1816,7 +1826,7 @@ mod tests {
             let envelope = OutputEnvelope {
                 recipient: None,
                 reasoning_end: None,
-                tool: Some((open, close)),
+                tool: Some((open.into(), close.into())),
                 function: None,
                 tool_ends_reasoning: false,
                 tool_body_start: true,
@@ -1853,6 +1863,73 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn unmasked_advancement_matches_masked_decisions_and_defers_mask_sync() {
+        let mut tokenizer = byte_tokenizer();
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("</think>", true)])
+            .unwrap();
+        let think_end = tokenizer.token_to_id("</think>").unwrap();
+        let tokenizer_vocab = tokenizer.get_vocab_size(true);
+        let model_vocab = tokenizer_vocab + 32;
+        let compiler =
+            GrammarCompiler::new(&tokenizer, model_vocab, &[256, 257], &[(think_end, "</think>".into())])
+                .unwrap();
+        let envelope = OutputEnvelope {
+            recipient: None,
+            reasoning_end: Some("</think>".into()),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let schema = json!({"const": {"ok": true}});
+        let mut masked = compiler
+            .compile_json_schema_in(&schema, Some(&envelope))
+            .unwrap();
+        let mut unmasked = compiler
+            .compile_json_schema_in(&schema, Some(&envelope))
+            .unwrap();
+
+        // Reasoning tokens succeed without refreshing the mask.
+        for &byte in b"step 1" {
+            let token = u32::from(byte);
+            assert!(unmasked.try_advance_unmasked(token).unwrap());
+            masked.advance(token).unwrap();
+            assert_eq!(unmasked.is_accepting(), masked.is_accepting());
+        }
+        // Forbidden tokens (premature EOS and padded out-of-vocab ID) return Ok(false)
+        // without poisoning or mutating parser state.
+        assert!(!unmasked.try_advance_unmasked(256).unwrap());
+        assert!(!unmasked.try_advance_unmasked(257).unwrap());
+        assert!(!unmasked.try_advance_unmasked(tokenizer_vocab as u32).unwrap());
+        assert!(!unmasked.try_advance_unmasked((model_vocab - 1) as u32).unwrap());
+
+        // Closing reasoning stays valid; syncing the deferred mask reproduces the exact
+        // bitmask and accepting state of step-by-step masked advancement.
+        assert!(unmasked.try_advance_unmasked(think_end).unwrap());
+        masked.advance(think_end).unwrap();
+        unmasked.sync_mask().unwrap();
+        assert_eq!(unmasked.mask(), masked.mask());
+        assert_eq!(unmasked.is_accepting(), masked.is_accepting());
+
+        // Constrained continuation rejects invalid bytes and accepts the valid answer + EOS.
+        assert!(!unmasked.allows(u32::from(b'x')));
+        for &byte in br#"{"ok":true}"# {
+            let token = u32::from(byte);
+            unmasked.advance(token).unwrap();
+            masked.advance(token).unwrap();
+            assert_eq!(unmasked.mask(), masked.mask());
+        }
+        assert!(unmasked.is_accepting());
+        assert!(unmasked.try_advance_unmasked(256).unwrap());
+        masked.advance(256).unwrap();
+        assert!(unmasked.is_stopped());
+        assert!(!unmasked.try_advance_unmasked(u32::from(b'a')).unwrap());
+    }
 }
 
 #[cfg(all(test,feature="server"))]
@@ -1869,7 +1946,7 @@ mod recipient_tests {
         let controls=["<|start|>","<|message|>","<|eom|>","<|eot|>"].map(|s|(tokenizer.token_to_id(s).unwrap(),s.to_owned()));
         let compiler=GrammarCompiler::new(&tokenizer,tokenizer.get_vocab_size(true),&[200001,200008],&controls).unwrap();
         let envelope=|start,tools:Vec<String>| OutputEnvelope {
-            recipient:Some(RecipientEnvelope{start,tools}),reasoning_end:None,tool:None,function:None,
+            recipient:Some(RecipientEnvelope{syntax:crate::model::contract::ToolParserKind::Atem,start,tools}),reasoning_end:None,tool:None,function:None,
             tool_ends_reasoning:false,tool_body_start:false,response:None,message_close:None,
         };
         let answer=r#"{"ok":true}"#;

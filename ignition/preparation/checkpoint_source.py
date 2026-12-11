@@ -4,14 +4,14 @@
 
 """Serve immutable checkpoint ranges while peer ranks retain only metadata."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import queue
 import secrets
 import socket
@@ -24,8 +24,6 @@ import time
 
 BLOCK_BYTES = 4 << 20
 METADATA_BYTES = 256 << 20
-# Concurrent bounded reads a peer issues against its own copy of the checkpoint.
-LOCAL_STREAMS = 8
 MARKER = ".flare-remote-source.json"
 _OWNER = ContextVar("flare_checkpoint_source", default=None)
 
@@ -138,10 +136,9 @@ def authenticate(connection, key, *, rank, identity, catalog=None):
 
 
 def relative_name(name):
-    path = PurePosixPath(name)
-    if not name or path.is_absolute() or ".." in path.parts or "\\" in name or path.as_posix() != name:
-        raise ValueError("checkpoint path must be a canonical source-relative path")
-    return name
+    from ignition.declaration import validate_relative_path
+
+    return validate_relative_path(name, "checkpoint path")
 
 
 def file_identity(descriptor):
@@ -167,10 +164,17 @@ class HeldFile:
     path: Path
     descriptor: int
     identity: tuple
+    name: str
 
     def validate(self):
-        if file_identity(self.descriptor) != self.identity or file_identity_path(self.path) != self.identity:
-            raise RuntimeError("checkpoint source changed after admission")
+        try:
+            if file_identity(self.descriptor) == self.identity and file_identity_path(self.path) == self.identity:
+                return
+            cause = None
+        except OSError as error:
+            # The error text carries the absolute path and is sent to the peer.
+            cause = error
+        raise RuntimeError(f"checkpoint source changed after admission: {self.name}") from cause
 
 
 def file_identity_path(path):
@@ -201,7 +205,7 @@ class RootSource:
                     continue
                 name = relative_name(path.relative_to(self.snapshot).as_posix())
                 descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-                held = HeldFile(path, descriptor, file_identity(descriptor))
+                held = HeldFile(path, descriptor, file_identity(descriptor), name)
                 self.files[name] = held
                 # Selective reads release their completed ranges; read-ahead outside those ranges
                 # would remain cached in the same DRAM needed by the integrated GPU.
@@ -299,6 +303,12 @@ class SourceServer:
                     raise ValueError(f"unknown checkpoint source operation {kind}")
         except BaseException as error:
             self.error = error
+            # The peer exits on this error and closes its control socket, and _watch_until_closed in
+            # host_ranks.py then ends this process; print the reason first.
+            try:
+                print(f"flare: checkpoint source for rank {self.rank} failed: {error}", flush=True)
+            except (OSError, ValueError):
+                pass
             if channel is not None:
                 try:
                     channel.send("error", error=str(error)[:4096])
@@ -323,19 +333,9 @@ class SourceServer:
 
 
 class RemoteSource:
-    """A scoped source directory containing real metadata and no tensor files.
+    """A scoped source directory containing real metadata and no tensor files."""
 
-    With `local`, a peer that holds the same checkpoint snapshot reads tensor ranges from that
-    directory instead of from rank zero. A local tensor file is admitted only with rank zero's
-    size and safetensors header digest, so it has the same tensor layout; payload bytes beyond
-    the header are trusted to be the same revision and are not hashed. With `require_local`,
-    any tensor file that fails admission fails the join; otherwise that file's ranges are still
-    requested from rank zero. Local reads bypass the authenticated channels and are counted
-    apart from the bytes rank zero serves, so completion accounting is unchanged.
-    """
-
-    def __init__(self, connection, key, rank, identity, checkpoint, *, directory=None, on_created=None, fabric=None,
-                 local=None, require_local=False):
+    def __init__(self, connection, key, rank, identity, checkpoint, *, directory=None, on_created=None, fabric=None):
         self.channel, digest = authenticate(connection, key, rank=rank, identity=identity)
         admission, payload = self.channel.receive("catalog")
         if hashlib.sha256(payload).hexdigest() != digest:
@@ -366,6 +366,7 @@ class RemoteSource:
             raise ValueError("checkpoint snapshot name must be a basename")
         self.snapshot = Path(self.temporary.name) / name
         self.snapshot.mkdir()
+        self.snapshot = self.snapshot.resolve()
         self.headers = {}
         self.stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
         self.control_stats = self.stats
@@ -373,11 +374,6 @@ class RemoteSource:
         self.fabric_connections = []
         self.channel_stats = []
         self.stats_lock = threading.Lock()
-        # Serializes requests on the single rendezvous channel when local reads add concurrency.
-        self.control_lock = threading.Lock()
-        self.local = {}
-        self.local_refused = {}
-        self.local_stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
         self.streams = 1
         self.read_started = self.read_finished = None
         self.finished = False
@@ -398,8 +394,6 @@ class RemoteSource:
                     target.write_bytes(content)
             if admission.get("transport") is not None:
                 self._connect_fabric(fabric, admission["transport"], key, rank, identity, digest)
-            if local is not None:
-                self._open_local(Path(local), require_local)
             self.channel.send("ready")
             self.channel.receive("ready")
         except BaseException:
@@ -424,81 +418,12 @@ class RemoteSource:
                 channel.send("ready")
                 channel.receive("ready")
             except BaseException:
-                if fabric is not None:
-                    fabric.dump_log()
-                if self.fabric_connections:
-                    self.fabric_connections.pop().close()
+                self.fabric_connections.pop().close()
                 raise
             connection.settimeout(None)
             stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
             self.channel_stats.append((channel, stats))
             self.channels.put((channel, stats))
-
-    def _open_local(self, directory, required):
-        """Hold this host's copy of each tensor file that matches rank zero's catalog entry.
-
-        Whole files (configs, code, caches such as __pycache__) already came over the control
-        channel, so only safetensors payloads are read from the local copy.
-        """
-        for name, entry in self.files.items():
-            if entry["header_bytes"] is None:
-                continue
-            try:
-                self.local[name] = self._admit_local(directory / name, entry)
-            except (OSError, ValueError) as error:
-                if required:
-                    raise ValueError(f"local checkpoint file {name} cannot replace rank zero's: {error}") from error
-                self.local_refused[name] = str(error)
-        if self.local:
-            self.streams = max(self.streams, LOCAL_STREAMS)
-
-    @staticmethod
-    def _admit_local(path, entry):
-        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            held = HeldFile(path, descriptor, file_identity(descriptor))
-            if held.identity[2] != entry["bytes"]:
-                raise ValueError("its size differs from rank zero's")
-            # As on rank zero: selective reads must not leave read-ahead in the shared DRAM.
-            os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_RANDOM)
-            extent, digest = entry["header_bytes"], hashlib.sha256()
-            for offset in range(0, extent, BLOCK_BYTES):
-                data = os.pread(descriptor, min(BLOCK_BYTES, extent - offset), offset)
-                if len(data) != min(BLOCK_BYTES, extent - offset):
-                    raise ValueError("its header read was truncated")
-                digest.update(data)
-            if digest.hexdigest() != entry["sha256"]:
-                raise ValueError("its safetensors header differs from rank zero's")
-            held.validate()
-            release_read_pages(descriptor)
-            return held
-        except BaseException:
-            os.close(descriptor)
-            raise
-
-    def _read_local(self, held, entry, offset, width, rows, stride):
-        extent = row_extent(held.identity[2], offset, width, rows, stride)
-        started = time.monotonic()
-        held.validate()
-        raw = os.pread(held.descriptor, extent, offset)
-        if len(raw) != extent:
-            raise ValueError("local checkpoint read was truncated")
-        held.validate()
-        release_read_pages(held.descriptor, offset, extent)
-        data = b"".join(raw[index * stride:index * stride + width] for index in range(rows))
-        field = "payload_bytes" if offset >= entry["header_bytes"] else "metadata_bytes"
-        self.count_local(started, **{field: len(data)})
-        return data
-
-    def count_local(self, started, *, payload_bytes=0, metadata_bytes=0, requests=1):
-        """Account local reads, including those a loading session issues directly."""
-        with self.stats_lock:
-            self.local_stats["payload_bytes"] += payload_bytes
-            self.local_stats["metadata_bytes"] += metadata_bytes
-            self.local_stats["requests"] += requests
-            if payload_bytes:
-                self.read_started = started if self.read_started is None else min(self.read_started, started)
-                self.read_finished = time.monotonic()
 
     @contextmanager
     def activate(self):
@@ -515,15 +440,12 @@ class RemoteSource:
         if self.finished:
             raise RuntimeError("checkpoint reader has already drained")
         entry = self.files[relative_name(name)]
-        if name in self.local:
-            return self._read_local(self.local[name], entry, offset, width, rows, stride)
         row_extent(entry["bytes"], offset, width, rows, stride)
         channel, stats = self.channels.get() if self.channels is not None else (self.channel, self.control_stats)
         started = time.monotonic()
         try:
-            with self.control_lock if self.channels is None else nullcontext():
-                channel.send("read", read=dict(name=name, offset=offset, width=width, rows=rows, stride=stride))
-                _, data = channel.receive("data")
+            channel.send("read", read=dict(name=name, offset=offset, width=width, rows=rows, stride=stride))
+            _, data = channel.receive("data")
             if len(data) != width * rows:
                 raise ConnectionError("checkpoint source returned a different byte extent")
             field = ("payload_bytes" if entry["header_bytes"] is not None and offset >= entry["header_bytes"]
@@ -547,17 +469,11 @@ class RemoteSource:
                  for field in self.stats}
         if total != self.stats:
             raise ValueError("checkpoint stream accounting differs from its aggregate")
-        channels = [*self.channel_stats, (self.channel, self.control_stats)]
-        for index, (channel, stats) in enumerate(channels):
-            try:
-                channel.send("finished", stats=stats)
-                message, _ = channel.receive("finished")
-                if message["stats"] != stats:
-                    raise ValueError("checkpoint completion accounting differs")
-            except BaseException:
-                print(f"checkpoint finish failed on channel {index}/{len(channels)} "
-                      f"({len(self.channel_stats)} fabric streams + 1 control)", flush=True)
-                raise
+        for channel, stats in [*self.channel_stats, (self.channel, self.control_stats)]:
+            channel.send("finished", stats=stats)
+            message, _ = channel.receive("finished")
+            if message["stats"] != stats:
+                raise ValueError("checkpoint completion accounting differs")
         self.finished = True
         if not keep_transport:
             self.close_transport()
@@ -568,15 +484,9 @@ class RemoteSource:
 
     def report(self):
         seconds = 0 if self.read_started is None else self.read_finished - self.read_started
-        transport = "fabric-tcp" if self.channels is not None else "rendezvous-tcp"
-        payload = self.stats["payload_bytes"] + self.local_stats["payload_bytes"]
-        report = dict(self.stats, transport=transport, streams=self.streams, payload_seconds=seconds,
-                      payload_gbps=payload * 8 / seconds / 1e9 if seconds else 0)
-        if self.local:
-            report.update(transport="local" if not self.local_refused else f"local+{transport}",
-                          local_bytes=self.local_stats["payload_bytes"], local_files=len(self.local),
-                          remote_files=len(self.local_refused))
-        return report
+        return dict(self.stats, transport="fabric-tcp" if self.channels is not None else "rendezvous-tcp",
+                    streams=self.streams, payload_seconds=seconds,
+                    payload_gbps=self.stats["payload_bytes"] * 8 / seconds / 1e9 if seconds else 0)
 
     def abort_reads(self):
         """Wake all concurrent reads before their owners release transfer buffers."""
@@ -591,10 +501,6 @@ class RemoteSource:
     def close(self):
         while getattr(self, "fabric_connections", []):
             self.fabric_connections.pop().close()
-        while getattr(self, "local", None):
-            _, held = self.local.popitem()
-            release_read_pages(held.descriptor)
-            os.close(held.descriptor)
         self.temporary.cleanup()
 
 
@@ -637,5 +543,5 @@ def read_small_tensor(manifest, name, *, limit):
         raise ValueError("remote scalar exceeds its declared read budget")
     if not tensor.nbytes:
         return torch.empty(tensor.shape, dtype=tensor_dtype(tensor.dtype), device="cpu")
-    content = bytearray(source.read(tensor.shard, tensor.offset, tensor.nbytes))
+    content = bytearray(source.read(source.name(manifest.snapshot / tensor.shard), tensor.offset, tensor.nbytes))
     return torch.frombuffer(content, dtype=tensor_dtype(tensor.dtype)).reshape(tensor.shape)

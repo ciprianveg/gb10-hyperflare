@@ -38,6 +38,7 @@ pub enum ImageEncoding {
     Png,
     Jpeg,
     Webp,
+    Gif,
 }
 
 #[derive(Debug)]
@@ -147,6 +148,15 @@ impl PreparedImageInput {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn conditioned_input(&self) -> crate::scheduler::ConditionedInput {
+        crate::scheduler::ConditionedInput {
+            token_span: self.token_span.clone(),
+            feature_range: self.feature_range.clone(),
+            patches: self.geometry.patches,
+        }
+    }
+
+    #[cfg(feature = "server")]
     pub fn materialize_cached(
         &self,
         store: Option<&flare_selene::input::InputStore>,
@@ -183,16 +193,22 @@ impl PreparedImageInput {
 
     fn valid_processed(&self, images: &ProcessedImages) -> bool {
         use super::Profile;
-        let pixel_width = match self.processor.profile {
-            Profile::Qwen(_) | Profile::MiMo(_) => 1536,
+        let pixel_width = match &self.processor.profile {
+            Profile::Qwen(profile) => profile.patches.pixel_width(),
+            Profile::MiMo(profile) => profile.pixel_width(),
+            Profile::PatchMerge(profile) => profile.patches.pixel_width(),
             Profile::Radio => 768,
             Profile::Glm => 1176,
-            _ => 588,
+            Profile::PaddedGrid => super::padded_grid::FEATURES,
+            Profile::DeepSeek4
+            | Profile::DeepseekRowMajor(_)
+            | Profile::Moonvit
+            | Profile::Step => 588,
         };
         let patches = self.geometry.patches;
         let interpolation = matches!(
             self.processor.profile,
-            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio
+            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid
         );
         let sequences = if matches!(self.processor.profile, Profile::Step) {
             let local = self.geometry.grid_thw[1] * self.geometry.grid_thw[2];
@@ -208,6 +224,8 @@ impl PreparedImageInput {
                 0,
                 (self.geometry.grid_thw[1] * self.geometry.grid_thw[2]) as i32,
             ]
+        } else if matches!(self.processor.profile, Profile::PaddedGrid) {
+            vec![0, patches as i32 + 1]
         } else {
             vec![0, patches as i32]
         };
@@ -311,6 +329,7 @@ impl ImageProcessor {
             ImageEncoding::Png => self.decode_png(bytes),
             ImageEncoding::Jpeg => self.decode_jpeg(bytes),
             ImageEncoding::Webp => self.decode_webp(bytes),
+            ImageEncoding::Gif => self.decode_gif(bytes),
         }?;
         self.counts
             .decoded
@@ -324,7 +343,7 @@ mod tests {
     use super::*;
     use crate::frontend::images::{
         DeepseekRowMajorImageSettings, ImageLimits, ImageSettings, MimoImageSettings,
-        QwenImageSettings,
+        PatchMergeImageSettings, QwenImageSettings,
     };
 
     fn settings() -> Vec<ImageSettings> {
@@ -342,6 +361,16 @@ mod tests {
                 image_mean: [0.5; 3],
                 image_std: [0.5; 3],
             }),
+            ImageSettings::PatchMerge(PatchMergeImageSettings {
+                patch_size: 14,
+                min_pixels: 3136,
+                max_pixels: 451584,
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711],
+                image_token: "image".into(),
+                start_token: "start".into(),
+                end_token: "end".into(),
+            }),
             ImageSettings::Deepseek4 {},
             ImageSettings::DeepseekRowMajor(DeepseekRowMajorImageSettings {
                 min_pixels: 46656,
@@ -351,6 +380,8 @@ mod tests {
             ImageSettings::Moonvit {},
             ImageSettings::Step {},
             ImageSettings::Radio {},
+            ImageSettings::Glm {},
+            ImageSettings::PaddedGrid {},
         ]
     }
 
@@ -699,6 +730,43 @@ mod tests {
         assert_eq!(cached.prepared_images, before.prepared_images + 1);
         let second = prepared.materialize_cached(Some(&store)).unwrap();
         assert_eq!(second.encode().unwrap(), first.encode().unwrap());
+        assert_eq!(processor.preparation_counts(), cached);
+        assert_eq!(store.stats().hits, 1);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn patch_merge_materializes_and_caches_with_exact_pixel_width() {
+        let store = flare_selene::input::InputStore::start(
+            64 << 20,
+            None,
+            flare_selene::input::DiskBudget::new(0, 0),
+        )
+        .unwrap();
+        let processor = processor(ImageSettings::PatchMerge(PatchMergeImageSettings {
+            patch_size: 14,
+            min_pixels: 3136,
+            max_pixels: 451584,
+            image_mean: [0.48145466, 0.4578275, 0.40821073],
+            image_std: [0.26862954, 0.26130258, 0.27577711],
+            image_token: "image".into(),
+            start_token: "start".into(),
+            end_token: "end".into(),
+        }));
+        let source = image(56, 56, 7);
+        let description = processor.describe_image(&source).unwrap();
+        let patches = description.geometry.patches;
+        let prepared = input(
+            processor.clone(),
+            processor.encoded_source(ImageEncoding::Png, png(&source), None),
+            description,
+        );
+        let first = prepared.materialize_cached(Some(&store)).unwrap();
+        assert_eq!(first.pixel_values.len(), patches * 1176);
+        assert_eq!(first.pixel_values.capacity(), first.pixel_values.len());
+        let cached = processor.preparation_counts();
+        let second = prepared.materialize_cached(Some(&store)).unwrap();
+        assert_eq!(second.pixel_values, first.pixel_values);
         assert_eq!(processor.preparation_counts(), cached);
         assert_eq!(store.stats().hits, 1);
     }

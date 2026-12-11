@@ -61,6 +61,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
             input_vocabulary: vocabulary as usize,
             vision: VisionCapabilities::disabled(),
             cache: CacheContract {
+                codec_layout: None,
                 page_tokens: 64,
                 regions: Vec::new(),
                 page_tables: Vec::new(),
@@ -78,6 +79,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 prefix_boundary: None,
                 image_tokens: None,
             },
+            core_parameters: Vec::new(),
         },
         identity: [0; 32],
         model_id: String::new(),
@@ -97,8 +99,6 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         speculative_fixed_width: None,
         speculative_token_capacity: 1,
         decode_weight_bytes: 0,
-        history_drafts: false,
-        speculative_proposal_source: Default::default(),
     };
     let vector = TokenVector {
         tokens,

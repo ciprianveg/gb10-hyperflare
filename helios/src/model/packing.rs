@@ -47,21 +47,11 @@ pub struct Inputs {
     /// Grammar-mask byte ranges (buffer, offset, length) that already hold an unconstrained mask.
     unconstrained_masks: Vec<(String, usize, usize)>,
     integers: Vec<i64>,
+    core_parameters: Vec<f32>,
     values: Vec<i64>,
 }
 
 impl Inputs {
-    pub(crate) fn copy_proposal_capacity(&self, vocabulary: usize) -> usize {
-        let words = vocabulary.div_ceil(32);
-        self.contract.graphs.iter().flat_map(|graph| &graph.inputs)
-            .filter_map(|input| match input.binding.source {
-                ValueSource::CopyTokenIds => Some(input.width),
-                ValueSource::CopyGrammarMask => Some((input.width / words).saturating_sub(1)),
-                _ => None,
-            })
-            .min().unwrap_or(0)
-    }
-
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
         let graphs = manifest
@@ -121,18 +111,30 @@ impl Inputs {
                             }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
-                                && matches!(graph.kind, GraphKind::Vision | GraphKind::Prefill | GraphKind::ScoredPrefill | GraphKind::Mixed),
+                                && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
+                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
+                            | PromptLookaheadToken
                             | PromptAndPendingToken
-                            | PromptPosition
-                            | ImageFeatureIndex
+                            | PromptPosition => binding.indexing == PackedToken,
+                            ImageFeatureIndex
                             | ImageLeftContext
-                            | ImageRightContext => binding.indexing == PackedToken,
+                            | ImageRightContext => {
+                                binding.indexing == PackedToken
+                                    && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                            }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
                             RequestSlot | RequestGeneration if graph.kind == GraphKind::Vision => {
                                 binding.indexing == Scalar
+                            }
+                            CoreParameter => {
+                                graph.kind.is_text_forward()
+                                    && matches!(
+                                        binding.indexing,
+                                        SubmissionRow | RequestRow | ActiveRow
+                                    )
                             }
                             _ => matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow),
                         };
@@ -142,12 +144,18 @@ impl Inputs {
                             );
                         }
                         if matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow)
-                            && elements < config.limits.request_capacity() * width
+                            && config
+                                .limits
+                                .request_capacity()
+                                .checked_mul(width)
+                                .is_none_or(|required| elements < required)
                         {
                             return Err("row input cannot cover the prepared request slots".into());
                         }
-                        if matches!(binding.source, SamplingParameters | ImageTensor | PageTable)
-                            && binding.value_offset != 0
+                        if matches!(
+                            binding.source,
+                            SamplingParameters | CoreParameter | ImageTensor | PageTable
+                        ) && binding.value_offset != 0
                         {
                             return Err("value offset requires an integer value source".into());
                         }
@@ -162,12 +170,17 @@ impl Inputs {
                             let rows = if graph.kind == GraphKind::Mixed {
                                 graph.prefill_capacity
                                     + (graph.batch_capacity - 1) * graph.token_capacity
+                            } else if graph.packed_token_capacity != 0 {
+                                graph.packed_token_capacity
                             } else if graph.kind.is_prefill() {
                                 graph.token_capacity
                             } else {
                                 graph.packed_tokens()
                             };
-                            if elements < rows * width {
+                            if rows
+                                .checked_mul(width)
+                                .is_none_or(|required| elements < required)
+                            {
                                 return Err(
                                     "packed input cannot cover the graph token capacity".into()
                                 );
@@ -215,13 +228,21 @@ impl Inputs {
                                     | ValueSource::RequestGeneration
                                     | ValueSource::CopyGeneration
                             ) && buffer.dtype != Dtype::Int64)
-                            || (binding.source == ValueSource::SamplingParameters
-                                && buffer.dtype != Dtype::Float32)
-                            || (binding.source != ValueSource::SamplingParameters
-                                && binding.source != ValueSource::ImageTensor
-                                && !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64))
+                            || (matches!(
+                                binding.source,
+                                ValueSource::SamplingParameters | ValueSource::CoreParameter
+                            ) && buffer.dtype != Dtype::Float32)
+                            || (!matches!(
+                                binding.source,
+                                ValueSource::SamplingParameters
+                                    | ValueSource::CoreParameter
+                                    | ValueSource::ImageTensor
+                            ) && !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64))
                             || (binding.indexing != InputIndexing::Scalar
-                                && elements < width * graph.batch_capacity)
+                                && graph
+                                    .batch_capacity
+                                    .checked_mul(width)
+                                    .is_none_or(|required| elements < required))
                         {
                             return Err(format!(
                                 "invalid shape or dtype for semantic input {}",
@@ -257,6 +278,14 @@ impl Inputs {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let core_parameter_capacity = if graphs.iter().flat_map(|graph| &graph.inputs).any(|input| {
+            input.binding.source == ValueSource::CoreParameter
+                && input.binding.indexing == InputIndexing::SubmissionRow
+        }) {
+            config.limits.request_capacity()
+        } else {
+            0
+        };
         let maximum = graphs
             .iter()
             .flat_map(|g| &g.inputs)
@@ -270,6 +299,7 @@ impl Inputs {
             pages: vec![[(0, 0); REQUEST_LANES]; config.contract.cache.page_tables.len()],
             unconstrained_masks: Vec::new(),
             integers: Vec::with_capacity(maximum),
+            core_parameters: Vec::with_capacity(core_parameter_capacity),
             values: Vec::with_capacity(maximum),
         })
     }
@@ -347,7 +377,11 @@ impl Inputs {
                         .iter()
                         .find(|t| t.buffer == input.binding.tensor)
                         .ok_or("image layout did not produce a required tensor")?;
-                    if tensor.offset + tensor.bytes.len() > input.elements * input.dtype.size() {
+                    if tensor
+                        .offset
+                        .checked_add(tensor.bytes.len())
+                        .is_none_or(|end| end > input.elements * input.dtype.size())
+                    {
                         return Err("image tensor exceeds prepared graph capacity".into());
                     }
                     self.staging.put(
@@ -385,25 +419,65 @@ impl Inputs {
                     && g.prefill == frame.step.prefill_capacity()
             })
             .ok_or("submission has no resolved packing plan")?;
+        if graph.kind.is_prefill() && graph.batch >= 2 {
+            let mut total_tokens = 0usize;
+            for lane in &frame.step.lanes {
+                if lane.tokens > graph.tokens {
+                    return Err("packed prefill lane exceeds per-request token capacity".into());
+                }
+                let live = frame.scheduler.request(lane.request)?;
+                if live.image_slot.is_some() {
+                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                total_tokens = total_tokens
+                    .checked_add(lane.tokens)
+                    .ok_or("packed prefill token sum overflow")?;
+            }
+            if total_tokens > graph.packed_tokens {
+                return Err("packed prefill lanes exceed packed token capacity".into());
+            }
+        }
         self.staging.clear();
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask input. Other bindings, graph state writes,
         // and graphs without that input may replace its contents.
         self.unconstrained_masks.retain(|(name, _, _)|
             graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        let mut history_proposals: [Option<(Vec<i64>, usize)>; REQUEST_LANES] = std::array::from_fn(|_| None);
-        if frame.config.history_drafts
-            && frame.config.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Mtp
+        let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
+        if let Some(la_input) = graph
+            .inputs
+            .iter()
+            .find(|i| i.binding.source == ValueSource::PromptLookaheadToken)
         {
+            let capacity = la_input.elements / la_input.width;
+            let prefill_lanes = frame
+                .step
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| frame.step.lane_kind(*row).is_prefill())
+                .count();
+            let mut budget = capacity;
             for (row, lane) in frame.step.lanes.iter().enumerate() {
-                let live = frame.scheduler.request(lane.request)?;
-                if frame.step.lane_kind(row) == GraphKind::Speculative && live.copy_allowed() {
-                    history_proposals[row] = Some(frame.scheduler.history_proposal(
-                        live.tokens(),
-                        frame.step.token_capacity - 1,
-                    ));
+                if !frame.step.lane_kind(row).is_prefill() || budget == 0 {
+                    continue;
                 }
+                let slot = lane.request.slot as usize;
+                let admission = frame.admissions[slot]
+                    .as_ref()
+                    .ok_or("missing packing admission")?;
+                let end = usize::try_from(lane.start_position)
+                    .map_err(|_| "prompt offset overflow")?
+                    .checked_add(lane.tokens)
+                    .ok_or("prompt extent overflow")?;
+                let remaining = admission.prompt.len().saturating_sub(end);
+                let take = if prefill_lanes == 1 {
+                    remaining.min(budget)
+                } else {
+                    remaining.min(lane.tokens).min(budget)
+                };
+                lookahead[row] = (end, take);
+                budget -= take;
             }
         }
         for input in &graph.inputs {
@@ -455,13 +529,25 @@ impl Inputs {
                 continue;
             }
             if binding.indexing == InputIndexing::SubmissionRow {
-                self.integers.clear();
-                self.integers.resize(
-                    frame.config.limits.request_capacity() * input.width,
-                    binding.padding,
-                );
+                let elements = frame
+                    .config
+                    .limits
+                    .request_capacity()
+                    .checked_mul(input.width)
+                    .ok_or("submission-row input extent overflow")?;
+                if elements > input.elements {
+                    return Err("packed values exceed prepared input storage".into());
+                }
+                if binding.source == ValueSource::CoreParameter {
+                    self.core_parameters.clear();
+                    self.core_parameters.resize(elements, 0.);
+                } else if binding.source != ValueSource::SamplingParameters {
+                    self.integers.clear();
+                    self.integers.resize(elements, binding.padding);
+                }
             }
-            let mut token_offset = 0;
+            let mut packed_offset: usize = 0;
+            let is_lookahead_tokens = binding.source == ValueSource::PromptLookaheadToken;
             for (row, lane) in frame.step.lanes.iter().enumerate() {
                 let slot = lane.request.slot as usize;
                 let admission = frame.admissions[slot]
@@ -470,22 +556,62 @@ impl Inputs {
                 let live = frame.scheduler.request(lane.request)?;
                 let lane_kind = frame.step.lane_kind(row);
                 let destination = match binding.indexing {
-                    InputIndexing::SubmissionRow | InputIndexing::ActiveRow => row * input.width,
-                    InputIndexing::RequestRow => slot * input.width,
-                    InputIndexing::PackedToken => token_offset * input.width,
+                    InputIndexing::SubmissionRow | InputIndexing::ActiveRow => {
+                        row.checked_mul(input.width)
+                    }
+                    InputIndexing::RequestRow => slot.checked_mul(input.width),
+                    InputIndexing::PackedToken => packed_offset.checked_mul(input.width),
                     InputIndexing::Scalar => unreachable!(),
+                }
+                .ok_or("packed input offset overflow")?;
+                let advance = if is_lookahead_tokens {
+                    lookahead[row].1
+                } else {
+                    lane.tokens
                 };
-                token_offset += lane.tokens;
+                packed_offset = packed_offset
+                    .checked_add(advance)
+                    .ok_or("packed token offset overflow")?;
                 if binding.source == ValueSource::SamplingParameters {
-                    self.staging.put(
-                        &binding.buffer,
-                        destination * 4,
-                        admission
-                            .sampling
-                            .values()
-                            .into_iter()
-                            .flat_map(f32::to_le_bytes),
-                    );
+                    let values = admission.sampling.values();
+                    write_floats(&mut self.staging, input, destination, &values)?;
+                    continue;
+                }
+                if binding.source == ValueSource::CoreParameter {
+                    let value = admission
+                        .core_parameters
+                        .get(&binding.parameter)
+                        .copied()
+                        .ok_or("core-parameter admission is incomplete")?;
+                    let planned = live
+                        .core_parameters()
+                        .get(&binding.parameter)
+                        .copied()
+                        .ok_or("core-parameter admission plan is incomplete")?;
+                    if value.to_bits() != planned.to_bits() {
+                        return Err(
+                            "packed core parameter differs from its prefix-history value".into(),
+                        );
+                    }
+                    if destination
+                        .checked_add(1)
+                        .is_none_or(|end| end > input.elements)
+                    {
+                        return Err("packed values exceed prepared input storage".into());
+                    }
+                    if binding.indexing == InputIndexing::SubmissionRow {
+                        *self
+                            .core_parameters
+                            .get_mut(destination)
+                            .ok_or("packed values exceed core-parameter staging storage")? = value;
+                    } else {
+                        write_floats(
+                            &mut self.staging,
+                            input,
+                            destination,
+                            std::slice::from_ref(&value),
+                        )?;
+                    }
                     continue;
                 }
                 if binding.source == ValueSource::GrammarMask
@@ -499,9 +625,9 @@ impl Inputs {
                     // Grammar masks already contain packed i32 bit patterns.
                     // Preserve those bytes without widening and validating every word.
                     let count = admission
-                        .grammar_mask
-                        .as_ref()
-                        .map_or(input.width, Vec::len);
+                        .grammar
+                        .mask()
+                        .map_or(input.width, <[i32]>::len);
                     if count == 0 {
                         continue;
                     }
@@ -511,7 +637,7 @@ impl Inputs {
                     {
                         return Err("packed values exceed prepared input storage".into());
                     }
-                    if let Some(mask) = &admission.grammar_mask {
+                    if let Some(mask) = admission.grammar.mask() {
                         // A constrained mask may overlap any unconstrained range of this buffer.
                         self.unconstrained_masks.retain(|(name, _, _)| *name != binding.buffer);
                         self.staging.i32(
@@ -542,6 +668,17 @@ impl Inputs {
                     RequestSlot => values.push(slot as i64),
                     RequestGeneration => values.push(lane.request.generation as i64),
                     QueryLength | SpeculativePrefixLimit => values.push(lane.tokens as i64),
+                    PromptLookaheadLength => values.push(lookahead[row].1 as i64),
+                    PromptLookaheadToken => {
+                        let (end, take) = lookahead[row];
+                        if take > 0 {
+                            values.extend(
+                                admission.prompt[end..end + take]
+                                    .iter()
+                                    .map(|t| *t as i64),
+                            );
+                        }
+                    }
                     SampleEnabled => values.push(frame.samples[row] as i64),
                     PromptTargetToken => {
                         for position in lane.start_position as usize + 1..=lane.start_position as usize + lane.tokens {
@@ -681,79 +818,18 @@ impl Inputs {
                         }
                     }
                     GrammarMask => {
-                        if let Some(mask) = &admission.grammar_mask {
+                        if let Some(mask) = admission.grammar.mask() {
                             values.extend(mask.iter().map(|v| *v as i64));
                         } else {
                             values.resize(input.width, -1);
                         }
                     }
-                    GrammarEnabled => values.push(i64::from(admission.grammar_mask.is_some())),
-                    CopyTokenIds | CopyTokenCount | CopyConsumedTokens | CopyGeneration
-                    | CopyGrammarMask | CopyGrammarCount => {
-                        let copy = if lane_kind != GraphKind::Speculative {
-                            None
-                        } else if frame.config.speculative_proposal_source
-                            == crate::scheduler::speculation::ProposalSource::Copy
-                        {
-                            Some(
-                                live.copy_proposal()
-                                    .ok_or("copy verification lacks a proposal")?,
-                            )
-                        } else {
-                            None
-                        };
-                        if copy.is_some_and(|proposal| proposal.count + 1 < lane.tokens) {
-                            return Err(
-                                "copy proposal is shorter than the verification input".into()
-                            );
-                        }
-                        let history = history_proposals[row].as_ref();
-                        let count = copy
-                            .map(|p| p.count)
-                            .or_else(|| history.as_ref().map(|(_, n)| *n))
-                            .unwrap_or(0);
-                        match binding.source {
-                            CopyTokenIds => {
-                                if count > input.width {
-                                    return Err("active copied-token proposal exceeds its input extent".into());
-                                }
-                                let tokens = copy.map(|p| p.tokens.as_slice())
-                                    .or_else(|| history.map(|(t, _)| t.as_slice()))
-                                    .unwrap_or(&[]);
-                                if count > tokens.len() {
-                                    return Err("copied-token proposal exceeds its host storage".into());
-                                }
-                                values.extend_from_slice(&tokens[..count]);
-                                values.resize(values.len() + input.width - count, -1);
-                            },
-                            CopyTokenCount => values.push(count as i64),
-                            CopyConsumedTokens => {
-                                values.push(if copy.is_some() || history.is_some() {
-                                    live.consumed_tokens as i64
-                                } else {
-                                    -1
-                                })
-                            }
-                            CopyGeneration => values.push(if copy.is_some() || history.is_some() {
-                                lane.request.generation as i64
-                            } else {
-                                0
-                            }),
-                            CopyGrammarMask => {
-                                if let Some(copy) = copy {
-                                    if copy.grammar_masks.len() > input.width {
-                                        return Err("active copied-token grammar exceeds its input extent".into());
-                                    }
-                                    values.extend(copy.grammar_masks.iter().map(|v| *v as i64));
-                                }
-                            }
-                            CopyGrammarCount => values.push(copy.map_or(0, |p| {
-                                p.grammar_masks.len()
-                                    / frame.config.contract.vocabulary.div_ceil(32)
-                            }) as i64),
-                            _ => unreachable!(),
-                        }
-                    }
+                    GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
+                    // Legacy copy-draft inputs in existing cores receive inactive sentinels.
+                    CopyTokenIds => values.resize(input.width, -1),
+                    CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
+                    CopyConsumedTokens => values.push(-1),
+                    CopyGrammarMask => {}
                     _ => return Err("input source has incompatible indexing".into()),
                 }
                 if values.is_empty() {
@@ -769,10 +845,14 @@ impl Inputs {
                     if values.len() != input.width {
                         return Err("submission row has an invalid value count".into());
                     }
-                    for (to, value) in self.integers[destination..destination + input.width]
-                        .iter_mut()
-                        .zip(values.iter())
-                    {
+                    let end = destination
+                        .checked_add(input.width)
+                        .ok_or("submission-row input extent overflow")?;
+                    let target = self
+                        .integers
+                        .get_mut(destination..end)
+                        .ok_or("packed values exceed integer staging storage")?;
+                    for (to, value) in target.iter_mut().zip(values.iter()) {
                         *to = value
                             .checked_add(binding.value_offset)
                             .ok_or("input value overflow")?;
@@ -781,14 +861,48 @@ impl Inputs {
                     write_integers(&mut self.staging, input, destination, &values)?;
                 }
             }
-            if binding.indexing == InputIndexing::SubmissionRow
-                && binding.source != ValueSource::SamplingParameters
-            {
-                write_raw(&mut self.staging, input, 0, self.integers.iter().copied())?;
+            if binding.indexing == InputIndexing::SubmissionRow {
+                if binding.source == ValueSource::CoreParameter {
+                    write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                } else if binding.source != ValueSource::SamplingParameters {
+                    write_raw(
+                        &mut self.staging,
+                        input,
+                        0,
+                        self.integers.len(),
+                        self.integers.iter().copied(),
+                    )?;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn write_floats(
+    staging: &mut UploadBatch,
+    input: &BoundInput,
+    offset: usize,
+    values: &[f32],
+) -> Result<()> {
+    if input.dtype != Dtype::Float32 {
+        return Err("floating-point source requires a float32 input buffer".into());
+    }
+    if offset
+        .checked_add(values.len())
+        .is_none_or(|end| end > input.elements)
+    {
+        return Err("packed values exceed prepared input storage".into());
+    }
+    let byte_offset = offset
+        .checked_mul(input.dtype.size())
+        .ok_or("packed input byte offset overflow")?;
+    staging.put(
+        &input.binding.buffer,
+        byte_offset,
+        values.iter().flat_map(|value| (*value).to_le_bytes()),
+    );
+    Ok(())
 }
 
 fn write_integers(
@@ -809,6 +923,7 @@ fn write_integers(
         staging,
         input,
         offset,
+        values.len(),
         values.iter().map(|v| v + input.binding.value_offset),
     )
 }
@@ -817,15 +932,25 @@ fn write_raw(
     staging: &mut UploadBatch,
     input: &BoundInput,
     offset: usize,
+    count: usize,
     values: impl Iterator<Item = i64> + Clone,
 ) -> Result<()> {
+    if offset
+        .checked_add(count)
+        .is_none_or(|end| end > input.elements)
+    {
+        return Err("packed values exceed prepared input storage".into());
+    }
+    let byte_offset = offset
+        .checked_mul(input.dtype.size())
+        .ok_or("packed input byte offset overflow")?;
     match input.dtype {
-        Dtype::Int64 => staging.i64(&input.binding.buffer, offset * 8, values),
+        Dtype::Int64 => staging.i64(&input.binding.buffer, byte_offset, values),
         Dtype::Int32 => {
             if values.clone().any(|value| i32::try_from(value).is_err()) {
                 return Err("input value exceeds int32".into());
             }
-            staging.i32(&input.binding.buffer, offset * 4, values.map(|v| v as i32));
+            staging.i32(&input.binding.buffer, byte_offset, values.map(|v| v as i32));
         }
         _ => return Err("integer source requires an integer input buffer".into()),
     }

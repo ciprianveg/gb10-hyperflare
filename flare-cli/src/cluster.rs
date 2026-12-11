@@ -6,8 +6,15 @@
 
 //! Ranks of one model on separate hosts: rendezvous at rank zero and connect their RoCE transport.
 
-pub use flare_helios::execution::roce_fabric::Shape;
+pub use flare_helios::execution::roce_fabric::{Links, Shape};
 use std::sync::Arc;
+
+/// How a rank's transport links to its peers: the shape, and which links may carry rails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Routing {
+    pub shape: Shape,
+    pub links: Links,
+}
 
 use flare_helios::{
     execution::{CollectiveHealth, RankStream},
@@ -45,95 +52,14 @@ pub struct Joined<S> {
     pub records: Option<flare_helios::offload::shard::Service>,
 }
 
-/// One completed frame's proxy-side decomposition, or None when no collective ran in the
-/// window since the previous frame: per op kind its total wait (dispatch to completion in
-/// the posting thread), op count, average wait and transfer bytes; compute is the frame's
-/// wall time minus every kind's wait.
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn frame_summary(
-    label: &str,
-    rank: usize,
-    elapsed: std::time::Duration,
-    before: &[flare_helios::execution::roce::KindStat;
-              flare_helios::execution::roce::KIND_STATS],
-    after: &[flare_helios::execution::roce::KindStat;
-             flare_helios::execution::roce::KIND_STATS],
-) -> Option<String> {
-    use flare_helios::execution::roce::{self, KindStat, KIND_STATS};
-    let kinds = [
-        (roce::KIND_ONESHOT, "oneshot"),
-        (roce::KIND_TWOSHOT, "pipe"),
-        (roce::KIND_REDUCE_SCATTER, "pipe-rs"),
-        (roce::KIND_GATHER_SHARDS, "pipe-ag"),
-        (roce::KIND_VARLEN_RECORDS, "varlen-records"),
-        (roce::KIND_VARLEN_HISTORY, "varlen-history"),
-    ];
-    let mut waited = 0u64;
-    let mut parts = Vec::new();
-    for (kind, name) in kinds {
-        let ops = after[kind].ops - before[kind].ops;
-        if ops == 0 {
-            continue;
-        }
-        let nanos = after[kind].nanos - before[kind].nanos;
-        let bytes = after[kind].bytes - before[kind].bytes;
-        waited += nanos;
-        parts.push(format!(
-            "{name} {:.1}s ({} ops, avg {:.1} ms, {:.2} GB)",
-            nanos as f64 / 1e9,
-            ops,
-            nanos as f64 / ops as f64 / 1e6,
-            bytes as f64 / 1e9,
-        ));
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let seconds = elapsed.as_secs_f64();
-    let compute = (seconds - waited as f64 / 1e9).max(0.0);
-    Some(format!(
-        "flare-roce rank {rank} {label}: {seconds:.1}s | compute ~{compute:.1}s | {}",
-        parts.join(" | "),
-    ))
-}
-
 /// The check every completed frame passes: a failed transport poisons the rank.
 pub fn health(transport: &Arc<Vec<(String, RoceTransport)>>) -> CollectiveHealth {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
     {
-        use flare_helios::execution::roce::{KindStat, KIND_STATS};
-        use std::sync::Mutex;
-
         let transport = transport.clone();
-        let frames: Mutex<Vec<Option<(std::time::Instant, [KindStat; KIND_STATS])>>> =
-            Mutex::new(vec![None; transport.len()]);
-        CollectiveHealth(Arc::new(move |kind| {
-            let now = std::time::Instant::now();
-            for (index, (id, channel)) in transport.iter().enumerate() {
-              let stats = channel.kind_stats();
-              if let Ok(mut frames) = frames.lock()
-                  && let Some((started, before)) = frames[index].replace((now, stats))
-                  && let Some(kind) = kind
-              {
-                let verbose =
-                    std::env::var("FLARE_ROCE_FRAME_STATS").ok().as_deref() == Some("1");
-                let label = if kind.is_prefill() {
-                    "prefill frame"
-                } else if matches!(kind, flare_helios::execution::GraphKind::Decode
-                    | flare_helios::execution::GraphKind::Speculative)
-                {
-                    "decode frame"
-                } else {
-                    "frame"
-                };
-                if kind.is_prefill() || verbose {
-                    if let Some(line) = frame_summary(label, channel.spec().rank, now - started, &before, &stats) {
-                        if transport.len() == 1 { eprintln!("{line}"); }
-                        else { eprintln!("communicator {id}: {line}"); }
-                    }
-                }
-              }
-              channel.health()?;
+        CollectiveHealth(Arc::new(move || {
+            for (_, channel) in transport.iter() {
+                channel.health()?;
             }
             Ok(())
         }))
@@ -145,44 +71,58 @@ pub fn health(transport: &Arc<Vec<(String, RoceTransport)>>) -> CollectiveHealth
     }
 }
 
-/// Open this rank's transport over the fabric every rank discovered, from their endpoint lists in
-/// rank order.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn declarations(owner: &NativeModel) -> Result<Vec<flare_helios::runtime_core::roce_communicators::Declaration>, Failure> {
+fn declarations(
+    owner: &NativeModel,
+) -> Result<Vec<flare_helios::runtime_core::roce_communicators::Declaration>, Failure> {
     use flare_helios::runtime_core::roce_communicators::{Declaration, require_cluster_transport};
     let comms = require_cluster_transport(owner.roce_communicators(0).filter(|v| !v.is_empty()))?;
     Ok(comms.iter().map(Declaration::from).collect())
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn agree_communicators(records: &[Vec<u8>]) -> Result<std::collections::BTreeMap<String,
-    flare_helios::runtime_core::roce_communicators::Declaration>, Failure> {
-    let records = records.iter().map(|r| serde_json::from_slice(r)).collect::<Result<Vec<_>, _>>()?;
+fn agree_communicators(
+    records: &[Vec<u8>],
+) -> Result<
+    std::collections::BTreeMap<String, flare_helios::runtime_core::roce_communicators::Declaration>,
+    Failure,
+> {
+    let records = records
+        .iter()
+        .map(|record| serde_json::from_slice(record))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(flare_helios::runtime_core::roce_communicators::agree(&records)?)
 }
 
+/// Open every normalized communicator over the fabric every rank discovered.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 fn open(
     owner: &NativeModel,
     fabric: &flare_helios::execution::roce_fabric::Fabric,
     endpoints: &[Vec<u8>],
-    shape: Shape,
+    routing: Routing,
 ) -> Result<Vec<(String, RoceTransport)>, Failure> {
     use flare_helios::execution::roce_fabric;
     use flare_helios::runtime_core::roce_communicators::require_cluster_transport;
+
     let comms = require_cluster_transport(owner.roce_communicators(0).filter(|v| !v.is_empty()))?;
     let mut opened = Vec::new();
-    // Normalization sorts IDs, so independently owned channels open deterministically.
-    // A failure drops every already-opened transport before the borrowed owner.
     for comm in comms {
-        let selected = comm.members.iter().map(|&rank| {
-            let bytes = endpoints.get(rank).ok_or("communicator endpoint missing")?;
-            Ok(roce_fabric::decode(bytes)?)
-        }).collect::<Result<Vec<_>, Failure>>()?;
-        let topology = fabric.topology(&selected, comm.transport.rank, shape)?;
+        let selected = comm
+            .members
+            .iter()
+            .map(|&rank| {
+                let bytes = endpoints.get(rank).ok_or("communicator endpoint missing")?;
+                Ok(roce_fabric::decode(bytes)?)
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        let topology = fabric.topology(&selected, comm.transport.rank, routing.shape, routing.links)?;
         // SAFETY: Signed disjoint storage is restored and owner outlives every transport.
         // No model graph runs until all communicators on every rank have connected.
-        opened.push((comm.id.clone(), unsafe { RoceTransport::open(&comm.transport, &topology)? }));
+        opened.push((
+            comm.id.clone(),
+            unsafe { RoceTransport::open(&comm.transport, &topology)? },
+        ));
     }
     Ok(opened)
 }
@@ -192,7 +132,11 @@ fn local_records(transports: &[(String, RoceTransport)]) -> Result<Vec<u8>, Fail
     use flare_helios::runtime_core::roce_communicators::Connection;
     let mut records = Vec::new();
     for (id, transport) in transports {
-        records.push(Connection { id:id.clone(),local_rank:transport.spec().rank,bytes:transport.local_record()? });
+        records.push(Connection {
+            id: id.clone(),
+            local_rank: transport.spec().rank,
+            bytes: transport.local_record()?,
+        });
     }
     Ok(serde_json::to_vec(&records)?)
 }
@@ -200,10 +144,16 @@ fn local_records(transports: &[(String, RoceTransport)]) -> Result<Vec<u8>, Fail
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 fn connect_all(
     transports: &mut [(String, RoceTransport)],
-    catalog: &std::collections::BTreeMap<String, flare_helios::runtime_core::roce_communicators::Declaration>,
+    catalog: &std::collections::BTreeMap<
+        String,
+        flare_helios::runtime_core::roce_communicators::Declaration,
+    >,
     records: &[Vec<u8>],
 ) -> Result<(), Failure> {
-    let records = records.iter().map(|r| serde_json::from_slice(r)).collect::<Result<Vec<_>, _>>()?;
+    let records = records
+        .iter()
+        .map(|record| serde_json::from_slice(record))
+        .collect::<Result<Vec<_>, _>>()?;
     let routed = flare_helios::runtime_core::roce_communicators::connection_records(catalog, &records)?;
     for (id, transport) in transports {
         transport.connect(routed.get(id).ok_or("communicator connection records missing")?)?;
@@ -213,29 +163,43 @@ fn connect_all(
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 fn connected(transport: &RoceTransport) -> String {
+    let topology = transport.topology();
     format!(
-        "{} rails per {} over {}",
-        transport.topology().rails,
-        match transport.topology().shape {
+        "{} rails per {}{}: {}",
+        topology.rails,
+        match topology.shape {
             Shape::Mesh => "peer",
             Shape::Ring => "neighbor (experimental CPU relay ring)",
             Shape::Chain => "neighbor (experimental CPU relay chain)",
+            Shape::HairpinRing => "peer (experimental hardware-hairpin ring)",
+            Shape::HairpinChain => "peer (experimental hardware-hairpin chain)",
         },
-        transport.topology().hcas.join(",")
+        match topology.links {
+            Links::All => "",
+            Links::Shared => ", switch only",
+        },
+        topology.peer_routes().join("; ")
     )
 }
 
-/// The transport shape a rank was started with, as the ranks exchange it before planning routes.
+/// The transport shape a rank was started with and the links it may route over, as the ranks
+/// exchange them before planning routes: `mesh`, `ring`, `chain`, `hairpin-ring`, or
+/// `hairpin-chain`, followed by ` switch-only` when direct cables are excluded.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn shape_record(shape: Shape) -> Vec<u8> {
-    shape.name().as_bytes().to_vec()
+fn shape_record(routing: Routing) -> Vec<u8> {
+    let links = match routing.links {
+        Links::All => "",
+        Links::Shared => " switch-only",
+    };
+    format!("{}{links}", routing.shape.name()).into_bytes()
 }
 
-/// Every rank must select the same shape: a chain rank plans no route to the far end that a ring
-/// rank would wait for.
+/// Every rank must select the same shape and links: a chain rank plans no route to the far end
+/// that a ring rank would wait for, and a switch-only rank routes a cabled partner over the switch
+/// while the partner would wait on the cable.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
-fn agree_shape(records: &[Vec<u8>], shape: Shape) -> Result<(), Failure> {
-    let local = shape_record(shape);
+fn agree_shape(records: &[Vec<u8>], routing: Routing) -> Result<(), Failure> {
+    let local = shape_record(routing);
     if let Some(rank) = records.iter().position(|record| *record != local) {
         return Err(format!(
             "rank {rank} selected RoCE transport shape {} where this rank selected {}",
@@ -261,6 +225,14 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         match self {
             Membership::Zero(peers) => rendezvous::agree_capacity(peers, local),
             Membership::Peer(stream) => rendezvous::propose_capacity(stream, local),
+        }
+    }
+
+    fn device_pools(&mut self, local: &[u64]) -> flare_helios::Result<Vec<u64>> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_device_pools(peers, local),
+            Membership::Peer(stream) => rendezvous::propose_device_pools(stream, local),
         }
     }
 
@@ -293,7 +265,7 @@ pub fn rank_zero(
     owner: &NativeModel,
     streams: Vec<RankStream>,
     progress: &StartupProgress,
-    shape: Shape,
+    routing: Routing,
 ) -> Result<Joined<Vec<RankStream>>, Failure> {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
     {
@@ -303,17 +275,26 @@ pub fn rank_zero(
         let phase = progress.phase("Connect RoCE transport", None);
         // Every rank learns every rank's devices and the shape, then plans the same routes from them.
         let fabric = roce_fabric::discover()?;
-        let shapes = rendezvous::share_records(&mut streams, shape_record(shape))?;
-        agree_shape(&shapes, shape)?;
-        let declared = rendezvous::share_records(&mut streams, serde_json::to_vec(&declarations(owner)?)?)?;
+        let shapes = rendezvous::share_records(&mut streams, shape_record(routing))?;
+        agree_shape(&shapes, routing)?;
+        let declared = rendezvous::share_records(
+            &mut streams,
+            serde_json::to_vec(&declarations(owner)?)?,
+        )?;
         let catalog = agree_communicators(&declared)?;
         let endpoints =
             rendezvous::share_records(&mut streams, roce_fabric::encode(&fabric.endpoints))?;
-        let mut transport = open(owner, &fabric, &endpoints, shape)?;
+        let mut transport = open(owner, &fabric, &endpoints, routing)?;
         let records = rendezvous::share_records(&mut streams, local_records(&transport)?)?;
         connect_all(&mut transport, &catalog, &records)?;
         rendezvous::await_connected(&mut streams)?;
-        phase.finish(transport.iter().map(|(id,t)| format!("{id}: {}", connected(t))).collect::<Vec<_>>().join("; "));
+        phase.finish(
+            transport
+                .iter()
+                .map(|(id, channel)| format!("{id}: {}", connected(channel)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
         let phase = progress.phase("Join host prefix stores", None);
         match flare_helios::offload::shard::join_rank_zero(owner.offload(), &mut streams)? {
             Some(summary) => phase.finish(summary),
@@ -327,7 +308,7 @@ pub fn rank_zero(
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
     {
-        let _ = (owner, streams, progress, shape);
+        let _ = (owner, streams, progress, routing);
         Err(NO_TRANSPORT.into())
     }
 }
@@ -338,7 +319,7 @@ pub fn peer(
     cluster: &ClusterRank,
     stream: RankStream,
     progress: &StartupProgress,
-    shape: Shape,
+    routing: Routing,
 ) -> Result<Joined<RankStream>, Failure> {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
     {
@@ -347,24 +328,37 @@ pub fn peer(
 
         let phase = progress.phase("Connect RoCE transport", None);
         let fabric = roce_fabric::discover()?;
-        let shapes = rendezvous::exchange_record(&mut stream, &shape_record(shape), cluster.world)?;
-        agree_shape(&shapes, shape)?;
-        let declared = rendezvous::exchange_record(&mut stream, &serde_json::to_vec(&declarations(owner)?)?, cluster.world)?;
+        let shapes =
+            rendezvous::exchange_record(&mut stream, &shape_record(routing), cluster.world)?;
+        agree_shape(&shapes, routing)?;
+        let declared = rendezvous::exchange_record(
+            &mut stream,
+            &serde_json::to_vec(&declarations(owner)?)?,
+            cluster.world,
+        )?;
         let catalog = agree_communicators(&declared)?;
         let endpoints = rendezvous::exchange_record(
             &mut stream,
             &roce_fabric::encode(&fabric.endpoints),
             cluster.world,
         )?;
-        let mut transport = open(owner, &fabric, &endpoints, shape)?;
+        let mut transport = open(owner, &fabric, &endpoints, routing)?;
         let records =
             rendezvous::exchange_record(&mut stream, &local_records(&transport)?, cluster.world)?;
         connect_all(&mut transport, &catalog, &records)?;
         rendezvous::report_connected(&mut stream)?;
-        phase.finish(transport.iter().map(|(id,t)| format!("{id}: {}", connected(t))).collect::<Vec<_>>().join("; "));
+        phase.finish(
+            transport
+                .iter()
+                .map(|(id, channel)| format!("{id}: {}", connected(channel)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
         let phase = progress.phase("Join host prefix stores", None);
         let records = flare_helios::offload::shard::join_peer(
             owner.offload(),
+            owner.gpu_codec_cubins().to_vec(),
+            owner.copy_gate(),
             &mut stream,
             cluster.rank,
             cluster.world,
@@ -381,7 +375,7 @@ pub fn peer(
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))))]
     {
-        let _ = (owner, cluster, stream, progress, shape);
+        let _ = (owner, cluster, stream, progress, routing);
         Err(NO_TRANSPORT.into())
     }
 }
@@ -419,76 +413,105 @@ mod pool_tests {
             assert_eq!(zero.join().unwrap(), peer_approved);
         }
     }
+
+    #[test]
+    fn device_pools_agreement_exchanges_cluster_minimum() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let zero = listener.accept().unwrap().0;
+        let zero_handle = std::thread::spawn(move || {
+            Membership::Zero(vec![RankStream::Tcp(zero)])
+                .device_pools(&[80 << 30, 16 << 30])
+                .unwrap()
+        });
+        let peer_agreed = Membership::Peer(RankStream::Tcp(peer))
+            .device_pools(&[64 << 30, 24 << 30])
+            .unwrap();
+        let expected = vec![64 << 30, 16 << 30];
+        assert_eq!(peer_agreed, expected);
+        assert_eq!(zero_handle.join().unwrap(), expected);
+    }
 }
 
 #[cfg(all(test, target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 mod communicator_tests {
     use super::*;
-    use flare_helios::runtime_core::{RoceSpec, roce_communicators::{Declaration,RoceCommunicator}};
+    use flare_helios::runtime_core::{
+        RoceSpec,
+        roce_communicators::{Declaration, RoceCommunicator},
+    };
 
     #[test]
     fn production_declaration_decoder_accepts_matching_records_and_rejects_missing_members() {
-        let records=(0..2).map(|rank| {
-            let c=RoceCommunicator { id:"tp".into(),members:vec![0,1],
-                transport:RoceSpec {proxy_abi:14,world:2,rank,region_address:0x10000,
-                    region_bytes:8192,counters_address:0x14000,counters_bytes:4096,
-                    slot_bytes:16,pipe_bytes:16,varlen_bytes:0,ctrl_offset:4096} };
-            serde_json::to_vec(&vec![Declaration::from(&c)]).unwrap()
-        }).collect::<Vec<_>>();
-        let catalog=agree_communicators(&records).unwrap();
-        assert_eq!(catalog["tp"].members,vec![0,1]);
-        let mut missing=records.clone();
-        missing[1]=b"[]".to_vec();
+        let records = (0..2)
+            .map(|rank| {
+                let comm = RoceCommunicator {
+                    id: "tp".into(),
+                    members: vec![0, 1],
+                    transport: RoceSpec {
+                        proxy_abi: 14,
+                        world: 2,
+                        rank,
+                        region_address: 0x10000,
+                        region_bytes: 8192,
+                        counters_address: 0x14000,
+                        counters_bytes: 4096,
+                        slot_bytes: 16,
+                        pipe_bytes: 16,
+                        varlen_bytes: 0,
+                        ctrl_offset: 4096,
+                        requires_closed_ring_proxy: false,
+                    },
+                };
+                serde_json::to_vec(&vec![Declaration::from(&comm)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let catalog = agree_communicators(&records).unwrap();
+        assert_eq!(catalog["tp"].members, vec![0, 1]);
+        let mut missing = records.clone();
+        missing[1] = b"[]".to_vec();
         assert!(agree_communicators(&missing).is_err());
-        let mut malformed=records;
-        malformed[0]=b"not json".to_vec();
+        let mut malformed = records;
+        malformed[0] = b"not json".to_vec();
         assert!(agree_communicators(&malformed).is_err());
     }
 }
 
 #[cfg(all(
     test,
-    all(target_os = "linux", any(target_arch = "aarch64", feature = "roce"))
+    target_os = "linux",
+    any(target_arch = "aarch64", feature = "roce")
 ))]
-mod frame_summary_tests {
+mod routing_tests {
     use super::*;
-    use flare_helios::execution::roce::{KindStat, KIND_STATS};
-
-    fn stat(ops: u64, nanos: u64, bytes: u64) -> KindStat {
-        KindStat { ops, nanos, bytes }
-    }
 
     #[test]
-    fn frame_summary_decomposes_one_prefill_chunk() {
-        let mut before = [KindStat::default(); KIND_STATS];
-        let mut after = [KindStat::default(); KIND_STATS];
-        after[flare_helios::execution::roce::KIND_TWOSHOT] = stat(110, 41_300_000_000, 6_160_000_000);
-        after[flare_helios::execution::roce::KIND_VARLEN_RECORDS] =
-            stat(1760, 96_200_000_000, 265_000_000_000);
-        after[flare_helios::execution::roce::KIND_VARLEN_HISTORY] =
-            stat(220, 3_200_000_000, 1_900_000_000);
-        let line = frame_summary(
-            "prefill frame",
-            3,
-            std::time::Duration::from_millis(152_800),
-            &before,
-            &after,
-        )
-        .unwrap();
-        assert!(line.starts_with("flare-roce rank 3 prefill frame: 152.8s"));
-        assert!(line.contains("compute ~12.1s"));
-        assert!(line.contains("pipe 41.3s (110 ops, avg 375.5 ms"));
-        assert!(line.contains("varlen-records 96.2s (1760 ops, avg 54.7 ms"));
-        assert!(line.contains("varlen-history 3.2s (220 ops"));
-        // Zero ops in the window produce no line.
-        assert!(frame_summary(
-            "decode frame",
-            0,
-            std::time::Duration::from_millis(80),
-            &after,
-            &after,
-        )
-        .is_none());
+    fn ranks_agree_on_switch_only_links_and_mesh_keeps_its_record() {
+        let mesh = Routing {
+            shape: Shape::Mesh,
+            links: Links::All,
+        };
+        let switched = Routing {
+            shape: Shape::Mesh,
+            links: Links::Shared,
+        };
+        assert_eq!(shape_record(mesh), b"mesh");
+        assert_eq!(shape_record(switched), b"mesh switch-only");
+        let hairpin = Routing {
+            shape: Shape::HairpinRing,
+            links: Links::All,
+        };
+        assert_eq!(shape_record(hairpin), b"hairpin-ring");
+        assert!(agree_shape(&vec![shape_record(hairpin); 4], hairpin).is_ok());
+        assert!(agree_shape(&[shape_record(hairpin), shape_record(mesh)], hairpin).is_err());
+        assert!(agree_shape(&vec![shape_record(switched); 2], switched).is_ok());
+        let error = agree_shape(&[shape_record(mesh), shape_record(switched)], mesh)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("rank 1 selected RoCE transport shape mesh switch-only where this rank selected mesh"),
+            "{error}"
+        );
     }
 }
 

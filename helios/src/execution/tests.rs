@@ -191,7 +191,7 @@ pub(super) fn manifest() -> ExecutionManifest {
             },
         ],
     };
-    ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![],
+    ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
         collectives: None,
         cache: None,
@@ -203,6 +203,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         input_frame_bytes: 48,
         buffers,
         graphs: vec![graph],
+        peer_copy_graphs: vec![],
     }
 }
 
@@ -1328,4 +1329,181 @@ fn eight_token_completions_accept_shorter_proposal_confidence() {
     value.graphs[0].draft_tokens = 6;
     value.graphs[0].token_capacity = 7;
     assert!(value.validate().is_err());
+}
+
+#[test]
+fn proposal_confidence_validation_describes_submission_row_layout() {
+    let mut value = manifest();
+    value.max_active = 3;
+    assert_eq!(value.request_capacity(), 4);
+    value.graphs[0].kind = GraphKind::Speculative;
+    value.graphs[0].token_capacity = 6;
+    value.graphs[0].draft_tokens = 5;
+    value.graphs[0].packed_token_capacity = 24;
+    value.graphs[0].confidence_width = 5;
+    value.buffers.push(BufferDescriptor {
+        name: "proposal_confidence".into(),
+        address: 0x20000,
+        nbytes: 2 * 4 * 5 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![2, 4, 5],
+        strides: vec![20, 5, 1],
+    });
+    value.validate().unwrap();
+
+    for (shape, strides, nbytes, dtype) in [
+        (vec![2, 3, 5], vec![15, 5, 1], 2 * 3 * 5 * 4, Dtype::Float32),
+        (vec![1, 4, 5], vec![20, 5, 1], 4 * 5 * 4, Dtype::Float32),
+        (vec![2, 4, 16], vec![64, 16, 1], 2 * 4 * 16 * 4, Dtype::Float32),
+        (vec![2, 4, 5], vec![20, 5, 1], 2 * 4 * 5 * 4, Dtype::Int32),
+    ] {
+        let mut invalid = value.clone();
+        let buffer = invalid.buffers.last_mut().unwrap();
+        buffer.shape = shape;
+        buffer.strides = strides;
+        buffer.nbytes = nbytes;
+        buffer.dtype = dtype;
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("submission row"), "{error}");
+        assert!(error.contains("request_capacity"), "{error}");
+        assert!(error.contains("draft depth 1..=completion_token_capacity - 1"), "{error}");
+        assert!(!error.contains("request slot"), "{error}");
+        assert!(!error.contains("request_slots"), "{error}");
+    }
+
+    let mut width_exceeds = value.clone();
+    width_exceeds.graphs[0].confidence_width = 6;
+    width_exceeds.graphs[0].draft_tokens = 6;
+    width_exceeds.graphs[0].token_capacity = 7;
+
+    let mut width_mismatch = value.clone();
+    width_mismatch.graphs[0].confidence_width = 4;
+
+    let mut non_speculative = value.clone();
+    non_speculative.graphs[0].kind = GraphKind::Decode;
+    non_speculative.graphs[0].token_capacity = 1;
+    non_speculative.graphs[0].draft_tokens = 0;
+    non_speculative.graphs[0].packed_token_capacity = 0;
+    non_speculative.graphs[0].confidence_width = 1;
+
+    for invalid in [width_exceeds, width_mismatch, non_speculative] {
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("speculative graph whose confidence_width equals draft_tokens"), "{error}");
+        assert!(error.contains("request_capacity"), "{error}");
+        assert!(error.contains("submission-row"), "{error}");
+        assert!(error.contains("draft depth 1..=completion_token_capacity - 1"), "{error}");
+        assert!(!error.contains("request slot"), "{error}");
+        assert!(!error.contains("request_slots"), "{error}");
+    }
+}
+
+#[test]
+fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinality() {
+    let mut value = manifest();
+    let worker = PersistentWorkerDescriptor {
+        worker_sm_count: 8,
+        graph: "worker_loop".into(),
+        handle: 0x99000,
+        stop_flag_allocation: "worker_ctrl".into(),
+        stop_flag_offset: 0,
+        stop_flag_address: 0x2000_0000_0000,
+        metrics_allocation: None,
+        metrics_offset: 0,
+        metrics_address: 0,
+        metrics_count: 0,
+        control: None,
+    };
+    value.persistent_workers = vec![worker.clone()];
+    value.validate().unwrap();
+
+    // Optional mapped-host u64 counter range validates when aligned and nonzero.
+    let mut with_metrics = value.clone();
+    {
+        let w = &mut with_metrics.persistent_workers[0];
+        w.metrics_allocation = Some("worker_ctrl".into());
+        w.metrics_offset = 64;
+        w.metrics_address = 0x2000_0000_0040;
+        w.metrics_count = 8;
+    }
+    with_metrics.validate().unwrap();
+
+    // More than one persistent worker is rejected explicitly.
+    let mut two_workers = value.clone();
+    let mut second = worker.clone();
+    second.graph = "worker_loop_2".into();
+    second.handle = 0x9a000;
+    two_workers.persistent_workers.push(second);
+    assert!(two_workers.validate().is_err());
+
+    // Multi-rank execution rejects persistent workers explicitly.
+    assert!(unsafe { threaded::ThreadedExecutor::new(value.clone(), vec![value.clone()]) }.is_err());
+    assert!(unsafe { threaded::ThreadedExecutor::new(manifest(), vec![value.clone()]) }.is_err());
+
+    for mutation in 0..14 {
+        let mut bad = if mutation < 8 {
+            value.clone()
+        } else {
+            with_metrics.clone()
+        };
+        let w = &mut bad.persistent_workers[0];
+        match mutation {
+            0 => w.worker_sm_count = 0,
+            1 => w.graph = bad.graphs[0].name.clone(),
+            2 => w.handle = bad.graphs[0].handle,
+            3 => w.handle = 0,
+            4 => w.stop_flag_allocation.clear(),
+            5 => w.stop_flag_offset = 2,
+            6 => w.stop_flag_address = 0x2000_0000_0002,
+            7 => w.metrics_offset = 8,
+            8 => w.metrics_allocation = None,
+            9 => w.metrics_count = 0,
+            10 => w.metrics_allocation = Some(String::new()),
+            11 => w.metrics_offset = 68,
+            12 => w.metrics_address = 0,
+            _ => w.metrics_address = 0x2000_0000_0044,
+        }
+        assert!(
+            bad.validate().is_err(),
+            "expected persistent worker manifest mutation {mutation} to fail"
+        );
+    }
+}
+
+#[test]
+fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_prefill() {
+    for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+        for (batch, width, packed) in [(2, 128, 128), (4, 128, 512), (4, 256, 512)] {
+            let mut value = manifest();
+            value.graphs[0].kind = kind;
+            value.graphs[0].batch_capacity = batch;
+            value.graphs[0].token_capacity = width;
+            value.graphs[0].packed_token_capacity = packed;
+            value.graphs[0].draft_tokens = 0;
+            value.validate().unwrap();
+            assert_eq!(value.graphs[0].packed_tokens(), packed);
+        }
+    }
+    let bad_cases = [
+        (GraphKind::Prefill, 1, 128, 128, 0),         // B == 1 forbids nonzero packed_token_capacity
+        (GraphKind::TerminalPrefill, 1, 128, 128, 0), // B == 1 forbids nonzero packed_token_capacity
+        (GraphKind::Prefill, 4, 128, 0, 0),           // B >= 2 requires explicit P
+        (GraphKind::Prefill, 4, 128, 96, 0),          // P must be 64-aligned
+        (GraphKind::Prefill, 4, 128, 32, 0),          // P < 64
+        (GraphKind::Prefill, 4, 256, 128, 0),         // W > P
+        (GraphKind::Prefill, 4, 64, 320, 0),          // P > B * W
+        (GraphKind::Prefill, 4, 128, 512, 1),         // draft_tokens must be 0
+        (GraphKind::ScoredPrefill, 4, 128, 512, 0),   // ScoredPrefill stays B == 1
+    ];
+    for (kind, batch, width, packed, drafts) in bad_cases {
+        let mut value = manifest();
+        value.graphs[0].kind = kind;
+        value.graphs[0].batch_capacity = batch;
+        value.graphs[0].token_capacity = width;
+        value.graphs[0].packed_token_capacity = packed;
+        value.graphs[0].draft_tokens = drafts;
+        assert!(
+            value.validate().is_err(),
+            "expected invalid packed prefill ({kind:?}, B={batch}, W={width}, P={packed}, D={drafts}) to fail"
+        );
+    }
 }

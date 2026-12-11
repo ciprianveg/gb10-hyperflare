@@ -43,6 +43,7 @@ const SESSION: u64 = 7;
 
 #[derive(Default)]
 pub(super) struct FakeCopier {
+    codec_profile: Option<[u8; 32]>,
     layout: Option<Layout>,
     /// Device pages and rows by id.
     pub gpu_pages: HashMap<u32, Vec<u8>>,
@@ -53,6 +54,7 @@ pub(super) struct FakeCopier {
     pub fail_next: bool,
     pub reject: bool,
     pub stall: bool,
+    pub active_elapsed: Option<Duration>,
 }
 
 impl FakeCopier {
@@ -109,6 +111,7 @@ impl FakeCopier {
                 result,
                 bytes: 0,
                 elapsed: Duration::ZERO,
+                active_elapsed: self.active_elapsed,
             });
         }
     }
@@ -119,6 +122,9 @@ impl FakeCopier {
 }
 
 impl PageCopier for FakeCopier {
+    fn codec_profile(&self) -> Option<[u8; 32]> {
+        self.codec_profile
+    }
     fn layout(&self) -> &Layout {
         self.layout.as_ref().unwrap()
     }
@@ -234,6 +240,7 @@ impl Rig {
 
     pub fn open_session(&mut self, regions: Option<Arc<Regions>>) -> Vec<wire::ClientMessage> {
         let opened = wire::SessionOpened {
+            codec: None,
             status: wire::OpenStatus::OpenOk as i32,
             session_incarnation: SESSION,
             scope_id: vec![3; 32],
@@ -398,6 +405,7 @@ pub(super) fn records(fetch: &PoolFetch) -> Vec<wire::Record> {
         .iter()
         .enumerate()
         .map(|(i, k)| wire::Record {
+            packed: None,
             key: Some(super::super::codec::key_to(*k)),
             first_page: 0,
             pages: nodes[i].tail_pages as u32,
@@ -415,6 +423,7 @@ pub(super) fn window(
     offset: u64,
 ) -> wire::WindowSpec {
     wire::WindowSpec {
+        packed: None,
         index,
         region: wire::Region::Staging as i32,
         offset,
@@ -477,7 +486,7 @@ pub(super) fn fetched(events: &[PoolEvent]) -> Vec<(u64, std::result::Result<u64
     events
         .iter()
         .filter_map(|e| match e {
-            PoolEvent::Fetched { id, result } => Some((
+            PoolEvent::Fetched { id, result, .. } => Some((
                 *id,
                 result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()),
             )),
@@ -499,6 +508,8 @@ fn the_session_opens_with_a_snapshot_and_becomes_ready_when_it_installs() {
         row: true,
         tier: Tier::Dram,
         bytes: PAGE,
+        packed: false,
+        required_profiles: Vec::new(),
     });
     let out = rig.open_session(Some(rig.regions.clone()));
     let begin = pick!(out, ResyncBegin);
@@ -522,6 +533,8 @@ fn notices_follow_the_snapshot_in_order_and_the_manager_not_ready_stops_lookups_
             row: true,
             tier: Tier::Gpu,
             bytes: PAGE,
+            packed: false,
+            required_profiles: Vec::new(),
         });
     }
     rig.engine.pump(rig.now);
@@ -541,6 +554,8 @@ fn notices_follow_the_snapshot_in_order_and_the_manager_not_ready_stops_lookups_
         row: true,
         tier: Tier::Gpu,
         bytes: PAGE,
+        packed: false,
+        required_profiles: Vec::new(),
     });
     rig.engine.pump(rig.now);
     assert_eq!(
@@ -562,6 +577,8 @@ fn a_resync_request_from_the_manager_takes_a_new_snapshot() {
         row: true,
         tier: Tier::Gpu,
         bytes: PAGE,
+        packed: false,
+        required_profiles: Vec::new(),
     });
     rig.engine.pump(rig.now);
     rig.engine.take_out();
@@ -790,6 +807,68 @@ fn records_that_do_not_match_the_plan_are_abandoned_after_nothing_was_copied() {
     let events = rig.events();
     assert_eq!(fetched(&events).len(), 1);
     assert!(fetched(&events)[0].1.is_err());
+}
+
+#[test]
+fn a_changed_packed_manifest_is_rejected_before_the_first_decode_job() {
+    for corrupt in [false, true] {
+        let mut rig = Rig::new();
+        rig.open();
+        rig.engine.sess.as_mut().unwrap().codec =
+            Some(crate::codec_copy::reader_caps(Some([3; 32])));
+        let fetch = single_part();
+        let begun = rig.command(Command::Fetch(fetch.clone()));
+        let claim = pick!(begun, Claim)[0].claim_id;
+        let In::ClaimGranted(mut g) = granted(claim, &fetch) else {
+            unreachable!()
+        };
+        let bytes = vec![17; 15];
+        let units = (0..2)
+            .map(|logical_index| wire::PackedUnit {
+                logical_index,
+                original_length: PAGE,
+                stored_length: 15,
+                representation: 1,
+                profile: vec![3; 32],
+                stored_crc: crate::shared::packed::crc32(&bytes),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        g.records[0].packed = Some(wire::PackedOffer {
+            first_page: 0,
+            units: units.clone(),
+        });
+        let out = rig.send(In::ClaimGranted(g));
+        assert!(
+            pick!(out, CopyResult).is_empty(),
+            "the pinned selection must be accepted"
+        );
+        let wire_bytes = bytes.repeat(2);
+        let mut units = units;
+        if corrupt {
+            units[1].stored_crc ^= 1;
+        }
+        rig.staging(0, &wire_bytes);
+        let mut spec = window(0, 0, 0, 2, false, 0);
+        spec.packed = Some(wire::PackedWindow { units });
+        spec.length = wire_bytes.len() as u64;
+        let out = rig.send(In::WindowReady(wire::WindowReady {
+            claim_id: claim,
+            window: Some(spec),
+            ..Default::default()
+        }));
+        if corrupt {
+            assert_eq!(
+                pick!(out, CopyResult)[0].outcome,
+                wire::CopyOutcome::CopyErrorOutcome as i32
+            );
+            assert!(rig.copier.lock().unwrap().submitted.is_empty());
+            assert!(pick!(out, WindowReleased).is_empty());
+        } else {
+            assert!(pick!(out, CopyResult).is_empty());
+            assert!(rig.copier.lock().unwrap().submitted[0].codec.is_some());
+        }
+    }
 }
 
 #[test]
@@ -1182,6 +1261,34 @@ fn a_busy_source_retries_until_the_scaled_restore_deadline() {
     assert!(rig.engine.requester.is_empty());
 }
 
+#[test]
+fn a_refusal_for_missing_headroom_reaches_the_store_as_no_headroom() {
+    let mut rig = Rig::new();
+    rig.open();
+    let fetch = single_part();
+    let source = (fetch.part.candidate.source.clone(), fetch.part.candidate.tier);
+    let claim = pick!(rig.command(Command::Fetch(fetch)), Claim)[0].claim_id;
+    rig.send(terminal(
+        claim,
+        wire::ClaimState::Failed,
+        wire::ClaimReason::NoHeadroom,
+        false,
+    ));
+    let events = rig.events();
+    assert_eq!(events.len(), 1);
+    let PoolEvent::Fetched {
+        id,
+        result: Err(failure),
+        ..
+    } = &events[0] else {
+        panic!("expected a failed restore");
+    };
+    assert_eq!(*id, 1);
+    assert_eq!(failure.source.as_ref(), Some(&source));
+    assert!(failure.no_headroom, "the source lacked headroom");
+    assert!(rig.engine.requester.is_empty());
+}
+
 // ---- exports ----------------------------------------------------------------
 
 pub(super) fn export_request(id: u64, reserved: u64) -> In {
@@ -1465,6 +1572,85 @@ fn a_copy_that_never_drains_quarantines_the_pin_and_the_regions() {
 }
 
 #[test]
+fn mid_session_quarantine_retains_active_session_and_attachment_regions() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.engine.attachment = Some(super::super::shm::Attachment::Shm {
+        shared: wire::SharedMemory::default(),
+        regions: rig.regions.clone(),
+    });
+    let weak = Arc::downgrade(&rig.regions);
+    let regions = rig.regions.clone();
+    rig.engine.quarantine();
+    assert!(rig.engine.quarantined());
+    drop(rig);
+    drop(regions);
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined SHM regions must remain mapped after the engine drops"
+    );
+}
+
+#[test]
+fn late_or_rejected_put_accept_always_emits_fence_ack_drained() {
+    let mut rig = Rig::new();
+    rig.open();
+    // Late PutAccept for a put already removed locally (cancelled/timed out in Phase::Begun).
+    let out = rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 777,
+        first_page: 0,
+        record_bytes: 4096,
+        ..Default::default()
+    }));
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(
+        fences[0].subject,
+        Some(wire::fence_ack::Subject::PutId(777))
+    );
+    assert_eq!(fences[0].outcome, wire::FenceOutcome::Drained as i32);
+
+    // Raw put that receives `accept.packed = true` fails cleanly AND emits FenceAck(Drained).
+    let _ = rig.command(Command::Put {
+        id: 888,
+        request: host_put(None),
+    });
+    let out = rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 888,
+        first_page: 0,
+        record_bytes: record_len(3),
+        packed: true,
+        ..Default::default()
+    }));
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(
+        fences[0].subject,
+        Some(wire::fence_ack::Subject::PutId(888))
+    );
+    assert_eq!(fences[0].outcome, wire::FenceOutcome::Drained as i32);
+}
+
+#[test]
+fn session_lost_preserves_unsent_fence_messages_for_next_session() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.engine.emit(Out::FenceAck(wire::FenceAck {
+        subject: Some(wire::fence_ack::Subject::PutId(42)),
+        outcome: wire::FenceOutcome::Drained as i32,
+    }));
+    rig.engine.session_lost(rig.now);
+    let out = rig.open_session(Some(rig.regions.clone()));
+    let fences = pick!(out, FenceAck);
+    assert!(
+        fences
+            .iter()
+            .any(|f| f.subject == Some(wire::fence_ack::Subject::PutId(42))),
+        "unsent fence-class messages must survive session loss in owed"
+    );
+}
+
+#[test]
 fn a_failed_d2h_fails_the_fill_and_ends_the_export_after_the_drain() {
     let mut rig = Rig::new();
     rig.open();
@@ -1655,12 +1841,18 @@ pub(super) fn host_put(parent: Option<PrefixKey>) -> crate::pool::PutRequest {
         .collect();
     let row = checksum(&data[3 * PAGE as usize..]);
     crate::pool::PutRequest {
+        ancestor_keys: Vec::new(),
         key: key(192, 2),
         parent,
         bucket: [4; 16],
         chain_pages: 3,
         tail_pages: 3,
+        capture_role: Default::default(),
+        child_paths: 0,
+        descendant_row: false,
+        next_child: None,
         row: true,
+        packed: None,
         source: crate::pool::PutSource::Host(Box::new(Bytes {
             data,
             sums,
@@ -1706,6 +1898,22 @@ pub(super) fn puts(events: &[PoolEvent]) -> Vec<(u64, String)> {
 }
 
 #[test]
+fn an_unlinked_put_keeps_its_refusal_reason() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.command(Command::Put {
+        id: 1,
+        request: host_put(None),
+    });
+    rig.send(In::PutRefused(wire::PutRefused {
+        put_id: 1,
+        reason: wire::Reason::Invalid as i32,
+        detail: crate::shared::PUT_UNLINKED.into(),
+    }));
+    assert_eq!(puts(&rig.events()), [(1, "Refused(Unlinked)".to_string())]);
+}
+
+#[test]
 fn a_refusal_ends_the_put_and_present_is_a_success() {
     let mut rig = Rig::new();
     rig.open();
@@ -1719,6 +1927,41 @@ fn a_refusal_ends_the_put_and_present_is_a_success() {
         detail: String::new(),
     }));
     assert_eq!(puts(&rig.events()), [(1, "Present".to_string())]);
+}
+
+#[test]
+fn a_linked_endpoint_put_uses_the_row_shape_accepted_by_the_manager() {
+    for omit in [false, true] {
+        let mut rig = Rig::new();
+        rig.open();
+        let mut request = host_put(Some(key(64, 1)));
+        request.tail_pages = 2;
+        request.capture_role = crate::CaptureRole::Endpoint;
+        rig.command(Command::Put { id: 4, request });
+        let In::PutAccept(mut accepted) = accept(4, 1, record_len(2)) else {
+            unreachable!()
+        };
+        accepted.capture_role = crate::CaptureRole::Endpoint as i32;
+        accepted.has_parent = true;
+        accepted.parent = Some(super::super::codec::key_to(key(64, 1)));
+        if omit {
+            accepted.record_bytes -= ROW;
+        }
+        rig.send(In::PutAccept(accepted));
+        rig.send(grant_put(4, window(0, 0, 0, 2, !omit, 0)));
+        let mut out = Vec::new();
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            out.extend(rig.tick(Duration::ZERO));
+            if !pick!(out, PutCommit).is_empty() {
+                break;
+            }
+        }
+        let filled = pick!(out, PutFilled);
+        assert_eq!(filled.len(), 1);
+        assert_eq!(filled[0].has_row, !omit);
+        assert_eq!(pick!(out, PutCommit).len(), 1);
+    }
 }
 
 #[test]
@@ -1853,6 +2096,8 @@ fn mutations_after_a_snapshot_cut_follow_its_last_chunk() {
         row: true,
         tier: Tier::Gpu,
         bytes: PAGE,
+        packed: false,
+        required_profiles: Vec::new(),
     };
     rig.announce.saved(entry.clone());
     let mut out = rig.send(In::ResyncRequired(wire::ResyncRequired {
@@ -1888,4 +2133,309 @@ fn pool_names_salt_scope_and_instance_ids_and_cannot_change_on_reconnect() {
     assert_eq!((a.scope_id, a.instance_id), bound);
     assert!(a.bind_pool("two").is_err());
     assert_eq!((a.scope_id, a.instance_id), bound);
+}
+
+#[test]
+fn put_accept_below_homogeneous_suffix_boundary_cancels_as_permanent_refusal() {
+    struct SuffixOnlyBytes {
+        inner: Box<dyn crate::pool::PutBytes>,
+        min_first: u64,
+    }
+    impl crate::pool::PutBytes for SuffixOnlyBytes {
+        fn min_first_page(&self) -> u64 {
+            self.min_first
+        }
+        fn fill(
+            &mut self,
+            first_page: u64,
+            page_count: u32,
+            row: bool,
+            dst: &mut [u8],
+        ) -> crate::Result<crate::pool::Checksums> {
+            self.inner.fill(first_page, page_count, row, dst)
+        }
+    }
+
+    let mut rig = Rig::new();
+    rig.open();
+    let mut req = host_put(None);
+    let crate::pool::PutSource::Host(inner) = req.source;
+    req.source = crate::pool::PutSource::Host(Box::new(SuffixOnlyBytes {
+        inner,
+        min_first: 2,
+    }));
+    rig.engine.start_put(rig.now, 1, req);
+    let _ = rig.engine.take_out();
+    // Manager forces a new root at page 0 (e.g., REROOT_DEPTH) across a mixed boundary.
+    let out = rig.send(accept(1, 0, record_len(3)));
+    let cancel_pos = out
+        .iter()
+        .position(|m| matches!(m.m, Some(Out::PutCancel(wire::PutCancel { put_id: 1 }))))
+        .expect("client must cancel the incompatible forced-root put");
+    let fence_pos = out
+        .iter()
+        .position(|m| {
+            matches!(
+                &m.m,
+                Some(Out::FenceAck(wire::FenceAck {
+                    subject: Some(wire::fence_ack::Subject::PutId(1)),
+                    outcome,
+                })) if *outcome == wire::FenceOutcome::Drained as i32
+            )
+        })
+        .expect("client must emit FenceAck(Drained) for the accepted put");
+    assert!(
+        cancel_pos < fence_pos,
+        "PutCancel must precede FenceAck(Drained)"
+    );
+    let events = rig.events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            PoolEvent::Put {
+                id: 1,
+                outcome: crate::pool::PutOutcome::Refused(crate::pool::PutRefusal::Invalid),
+            }
+        )),
+        "forced mixed root must surface as permanent Refused(Invalid), got {events:?}"
+    );
+}
+
+#[test]
+fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
+    let mut rig = Rig::new();
+    rig.open();
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Submit window 0 so the copier has work in flight, then mark the copier queue full so
+    // window 1's copy job stays queued in `self.pending`.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 1, false, 0),
+        1,
+    )));
+    rig.copier.lock().unwrap().reject = true;
+    let out = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 0, 1, 1, false, PAGE),
+        2,
+    )));
+    assert!(pick!(out, WindowReleased).is_empty());
+    // Attach a shared peer rank 1 still DMAing window 1 alongside rank 0's queued job.
+    rig.engine.attach_shared_peer_for_test(1, 1, 1);
+    assert!(
+        !rig.engine.pending.is_empty(),
+        "rank 0 job for window 1 must be queued so withdraw_queued exercises its release path"
+    );
+
+    // Expire the restore deadline so fail_restore -> withdraw_queued runs while peer rank 1
+    // still holds window 1 in `peers_left`.
+    let out = rig.tick(Duration::from_secs(600));
+    assert!(
+        pick!(out, WindowReleased).is_empty(),
+        "withdraw_queued must not emit WindowReleased while a peer rank is still DMAing"
+    );
+
+    // Once peer rank 1 finishes draining, window 1 is released.
+    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO);
+    let out = rig.engine.take_out();
+    let released = pick!(out, WindowReleased);
+    assert_eq!(released.len(), 1);
+    assert_eq!((released[0].claim_id, released[0].index), (1, 1));
+}
+
+#[test]
+fn pool_restore_reports_excluded_copier_wait_across_claim_windows() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.copier.lock().unwrap().active_elapsed = Some(Duration::from_millis(2));
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Submit both windows concurrently so they overlap in flight on the copier.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 2, false, 0),
+        1,
+    )));
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 1, 0, 1, true, 2 * PAGE),
+        2,
+    )));
+    std::thread::sleep(Duration::from_millis(35));
+
+    let _ = rig.drain_copies();
+    let _ = rig.send(terminal(
+        1,
+        wire::ClaimState::Copied,
+        wire::ClaimReason::Unspecified,
+        false,
+    ));
+
+    let events = rig.events();
+    let excluded = events
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::Fetched {
+                id: 1,
+                result: Ok(_),
+                excluded_wait,
+            } => Some(*excluded_wait),
+            _ => None,
+        })
+        .expect("expected successful PoolEvent::Fetched");
+    assert!(
+        excluded >= Duration::from_millis(45),
+        "expected excluded_wait to capture copier wait (~60 ms wall - 4 ms active), got {excluded:?}"
+    );
+}
+
+#[test]
+fn engine_shared_peer_window_lifecycle_and_terminal_delay_do_not_inflate_wait() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.copier.lock().unwrap().active_elapsed = Some(Duration::from_millis(1));
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Deliver both windows first, then attach shared peer rank 1 before rank 0 drains.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 2, false, 0),
+        1,
+    )));
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 1, 0, 1, true, 2 * PAGE),
+        2,
+    )));
+    rig.engine.attach_shared_peer_for_test(1, 0, 1);
+    rig.engine.attach_shared_peer_window_for_test(1, 1, 1);
+
+    // Rank 0 finishes fast; peer 1 waits ~50 ms and reports a wait large enough that the
+    // shared window wall (not `wait_cap`) bounds the exclusion.
+    let start = Instant::now();
+    let _ = rig.drain_copies();
+    std::thread::sleep(Duration::from_millis(50));
+    let big_wait = Duration::from_millis(500);
+    rig.engine.on_peer_window_done(1, 1, 0, Ok(()), big_wait);
+    rig.engine.on_peer_window_done(1, 1, 1, Ok(()), big_wait);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, big_wait);
+    let drain_wall = start.elapsed();
+    assert_eq!(rig.engine.claim_collective_in_flight_for_test(1), 0);
+    let pre_terminal = rig.engine.claim_collective_excluded_for_test(1);
+    assert!(
+        pre_terminal >= Duration::from_millis(30)
+            && pre_terminal <= drain_wall + Duration::from_millis(5),
+        "expected wall-bounded exclusion (~50 ms, drain_wall={drain_wall:?}), got {pre_terminal:?}"
+    );
+
+    // Delay ClaimTerminal by 60 ms after all ranks finished: because the shared window episode
+    // already closed, the final Fetched event must match `pre_terminal` identically.
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = rig.send(terminal(
+        1,
+        wire::ClaimState::Copied,
+        wire::ClaimReason::Unspecified,
+        false,
+    ));
+    let excluded = rig
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::Fetched {
+                id: 1,
+                result: Ok(_),
+                excluded_wait,
+            } => Some(*excluded_wait),
+            _ => None,
+        })
+        .expect("expected PoolEvent::Fetched");
+    assert_eq!(
+        excluded, pre_terminal,
+        "post-drain ClaimTerminal delay must not change excluded_wait"
+    );
+}
+
+#[test]
+fn backpressured_pending_window_preserves_collective_excluded_wait() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.copier.lock().unwrap().active_elapsed = Some(Duration::from_millis(1));
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Window 0 enters the copier; then saturate the copier queue so window 1 waits in
+    // `rig.engine.pending` behind window 0.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 2, false, 0),
+        1,
+    )));
+    rig.copier.lock().unwrap().reject = true;
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 1, 0, 1, true, 2 * PAGE),
+        2,
+    )));
+    rig.engine.attach_shared_peer_for_test(1, 0, 1);
+    rig.engine.attach_shared_peer_window_for_test(1, 1, 1);
+    assert!(
+        !rig.engine.pending.is_empty(),
+        "window 1 must be queued in self.pending under copier backpressure"
+    );
+
+    // Peer rank 1 finishes both windows immediately with zero wait while rank 0 is
+    // backpressured in `self.pending`.
+    rig.engine
+        .on_peer_window_done(1, 1, 0, Ok(()), Duration::ZERO);
+    rig.engine
+        .on_peer_window_done(1, 1, 1, Ok(()), Duration::ZERO);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO);
+
+    // Hold the copier gate for 60 ms while window 1 sits in `self.pending`.
+    std::thread::sleep(Duration::from_millis(60));
+    rig.copier.lock().unwrap().reject = false;
+    // First drain completes window 0 and submits window 1 from `self.pending`;
+    // second drain completes window 1.
+    let _ = rig.drain_copies();
+    let _ = rig.drain_copies();
+    let _ = rig.send(terminal(
+        1,
+        wire::ClaimState::Copied,
+        wire::ClaimReason::Unspecified,
+        false,
+    ));
+
+    let excluded = rig
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::Fetched {
+                id: 1,
+                result: Ok(_),
+                excluded_wait,
+            } => Some(*excluded_wait),
+            _ => None,
+        })
+        .expect("expected PoolEvent::Fetched");
+    assert!(
+        excluded >= Duration::from_millis(35),
+        "backpressured pending window must preserve copier gate wait rather than collapsing to zero, got {excluded:?}"
+    );
 }

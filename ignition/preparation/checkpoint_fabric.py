@@ -44,7 +44,6 @@ class FabricTransport:
         response = self.process.stdout.readline()
         if not response:
             self.log.seek(0)
-            self.dump_log()
             raise RuntimeError(f"checkpoint fabric helper stopped: {self.log.read()}")
         return json.loads(response)
 
@@ -63,19 +62,7 @@ class FabricTransport:
             connection.close()
             raise
 
-    def dump_log(self):
-        """Write the helper's stderr to a durable debug location."""
-        try:
-            self.log.seek(0)
-            data = self.log.read()
-            if data:
-                with open(f"/tmp/flare-fabric-dbg-rank{self.rank}.log", "w") as handle:
-                    handle.write(data)
-        except BaseException:
-            pass
-
     def close(self, *, check=True):
-        self.dump_log()
         result = 0
         try:
             if self.process is not None:

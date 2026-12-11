@@ -9,9 +9,9 @@
 pub use crate::output::tagged::OutputConfig;
 use crate::{
     Result,
-    output::tagged::{TaggedOutput, ToolDialect},
+    output::tagged::{Candidate, RawArguments, TaggedOutput, ToolDialect, strict_nonstring_raw},
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub struct FunctionTags<const WRAPPING_NEWLINES: bool>;
 impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLINES> {
@@ -22,7 +22,31 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     const FUNCTION: Option<(&'static str, &'static str)> = Some(("<function=", "</function>"));
     const TOOL_ENDS_REASONING: bool = true;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES)?])
+        parse_tool(body, tools, WRAPPING_NEWLINES, false)
+    }
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        parse_tool_candidate(body, tools, WRAPPING_NEWLINES, true)
+    }
+    fn scan_value_end(tail: &str) -> std::result::Result<usize, usize> {
+        for (at, _) in tail.match_indices('<') {
+            let suffix = &tail[at..];
+            if let Some(rest) = parameter_end(suffix) {
+                return Ok(at + suffix.len() - rest.len());
+            }
+            if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                return Ok(at);
+            }
+            if possible_parameter_end(suffix)
+                || possible_parameter_start(suffix)
+                || "</function>".starts_with(suffix)
+            {
+                return Err(at);
+            }
+        }
+        Err(tail.len())
+    }
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        parse_tool(body, tools, WRAPPING_NEWLINES, true)
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
@@ -36,6 +60,9 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
             };
         };
         let end = header.find(|c: char| c == '>' || c == '<' || c.is_whitespace())?;
+        if end == 0 {
+            return Some(false);
+        }
         let Some(body) = header[end..].strip_prefix('>') else {
             return Some(false);
         };
@@ -43,29 +70,76 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
         if body.is_empty() {
             return None;
         }
-        let Some(tag) = body.strip_prefix('<') else {
-            return Some(false);
-        };
-        let tag = tag.trim_start();
-        if ["parameter", "/function>"]
-            .iter()
-            .any(|next| tag.starts_with(next))
-        {
+        if parameter_start(body).is_some() || body.starts_with("</function>") {
             Some(true)
-        } else if ["parameter", "/function>"]
-            .iter()
-            .any(|next| next.starts_with(tag))
-        {
+        } else if possible_parameter_start(body) || "</function>".starts_with(body) {
             None
         } else {
             Some(false)
         }
     }
 }
+
+/// Whether incomplete `text` can still become a parameter opener accepted by
+/// `parameter_start`.
+fn possible_parameter_start(text: &str) -> bool {
+    let Some(text) = text.strip_prefix('<') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if "parameter".starts_with(text) {
+        return true;
+    }
+    let Some(text) = text.strip_prefix("parameter") else {
+        return false;
+    };
+    let text = text.trim_start();
+    text.is_empty() || text.starts_with('=')
+}
+
+fn possible_parameter_end(text: &str) -> bool {
+    let Some(text) = text.strip_prefix('<') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if text.is_empty() {
+        return true;
+    }
+    let Some(text) = text.strip_prefix('/') else {
+        return false;
+    };
+    let text = text.trim_start();
+    if "parameter".starts_with(text) {
+        return true;
+    }
+    let Some(text) = text.strip_prefix("parameter") else {
+        return false;
+    };
+    text.trim_start().is_empty()
+}
+
 pub type ChatMlOutput = TaggedOutput<FunctionTags<true>>;
 pub type CompactChatMlOutput = TaggedOutput<FunctionTags<false>>;
 
-fn parse_tool(body: &str, tools: &[Value], wrapped_parameters: bool) -> Result<(String, String)> {
+fn parse_tool(
+    body: &str,
+    tools: &[Value],
+    wrapped_parameters: bool,
+    allow_unclosed_function: bool,
+) -> Result<Vec<(String, String)>> {
+    match parse_tool_candidate(body, tools, wrapped_parameters, allow_unclosed_function)? {
+        Candidate::Complete(calls) => Ok(calls),
+        Candidate::InJsonString => Err("incomplete JSON parameter".into()),
+        Candidate::IncompleteValue => Err("unterminated tool parameter value".into()),
+    }
+}
+
+fn parse_tool_candidate(
+    body: &str,
+    tools: &[Value],
+    wrapped_parameters: bool,
+    allow_unclosed_function: bool,
+) -> Result<Candidate> {
     let body = body
         .trim()
         .strip_prefix("<function=")
@@ -78,11 +152,15 @@ fn parse_tool(body: &str, tools: &[Value], wrapped_parameters: bool) -> Result<(
         .iter()
         .filter_map(|tool| tool.get("function"))
         .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
-    let properties = function
-        .and_then(|function| function.get("parameters"))
+    let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
+    let parameters = function.and_then(|function| function.get("parameters"));
+    let properties = parameters
         .and_then(|parameters| parameters.get("properties"))
         .and_then(Value::as_object);
-    let mut arguments = Map::new();
+    let additional_properties = parameters
+        .and_then(|parameters| parameters.get("additionalProperties"))
+        .filter(|v| v.is_object() || v.as_bool() == Some(true));
+    let mut arguments = RawArguments::new();
     loop {
         rest = rest.trim_start();
         if let Some(tail) = rest.strip_prefix("</function>") {
@@ -91,24 +169,43 @@ fn parse_tool(body: &str, tools: &[Value], wrapped_parameters: bool) -> Result<(
             }
             break;
         }
+        if allow_unclosed_function && !strict && !arguments.is_empty() && rest.is_empty() {
+            break;
+        }
         let (parameter, tail) =
             parameter_start(rest).ok_or("tool function requires parameter or closing tag")?;
         if parameter.is_empty() || arguments.contains_key(parameter) {
             return Err("tool parameter names must be nonempty and unique".into());
         }
-        let (end, consumed) = tail
-            .match_indices('<')
-            .find_map(|(at, _)| {
-                let suffix = &tail[at..];
-                if let Some(rest) = parameter_end(suffix) {
-                    Some((at, suffix.len() - rest.len()))
-                } else if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
-                    Some((at, 0))
-                } else {
-                    None
-                }
+        let schema = properties
+            .and_then(|properties| properties.get(parameter))
+            .or(additional_properties);
+        let Ok(container) = super::tagged::container_parameter(tail, schema.filter(|_| strict))
+        else {
+            return Ok(Candidate::InJsonString);
+        };
+        if let Some((value, remaining)) = container
+            && let Some(next) = parameter_end(remaining).or_else(|| {
+                (remaining.starts_with("</function>") || parameter_start(remaining).is_some())
+                    .then_some(remaining)
             })
-            .ok_or("unterminated tool parameter value")?;
+        {
+            arguments.insert(parameter.into(), value);
+            rest = next;
+            continue;
+        }
+        let Some((end, consumed)) = tail.match_indices('<').find_map(|(at, _)| {
+            let suffix = &tail[at..];
+            if let Some(rest) = parameter_end(suffix) {
+                Some((at, suffix.len() - rest.len()))
+            } else if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                Some((at, 0))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(Candidate::IncompleteValue);
+        };
         let (value, tail) = (&tail[..end], &tail[end + consumed..]);
         let value = if wrapped_parameters {
             let value = value.strip_prefix('\n').unwrap_or(value);
@@ -116,16 +213,17 @@ fn parse_tool(body: &str, tools: &[Value], wrapped_parameters: bool) -> Result<(
         } else {
             value
         };
-        let schema = properties.and_then(|properties| properties.get(parameter));
-        arguments.insert(parameter.into(), parameter_value(value, schema)?);
+        if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
+            arguments.insert(parameter.into(), raw_json);
+        } else {
+            arguments.insert_value(parameter.into(), &parameter_value(value, schema)?)?;
+        }
         rest = tail;
     }
-    Ok((
+    Ok(Candidate::Complete(vec![(
         name.into(),
-        serde_json::to_string(&arguments).map_err(|error| {
-            crate::FrontendError::Input(crate::Failure::caused_by(error.to_string(), error))
-        })?,
-    ))
+        arguments.to_json_string()?,
+    )]))
 }
 
 fn parameter_start(text: &str) -> Option<(&str, &str)> {
@@ -149,9 +247,11 @@ fn parameter_end(text: &str) -> Option<&str> {
 }
 
 pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value {
-    let mut kinds = Vec::new();
-    parameter_types(schema, &mut kinds);
     let parsed = serde_json::from_str::<Value>(raw);
+    let mut kinds = Vec::new();
+    if parameter_types(schema, &mut kinds) {
+        return parsed.unwrap_or_else(|_| Value::String(raw.into()));
+    }
     let mut value = None;
     for kind in [
         "null", "integer", "number", "boolean", "object", "array", "string",
@@ -180,7 +280,8 @@ pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value
                 "false" | "0" => Some(Value::Bool(false)),
                 _ => None,
             },
-            "object" | "array" => parsed.as_ref().ok().cloned(),
+            "object" => parsed.as_ref().ok().filter(|v| v.is_object()).cloned(),
+            "array" => parsed.as_ref().ok().filter(|v| v.is_array()).cloned(),
             "string" => Some(Value::String(raw.into())),
             _ => None,
         };
@@ -197,33 +298,57 @@ pub(super) fn scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value
 pub(super) fn parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value> {
     let mut value = scalar_parameter_value(raw, schema);
     if let Some(schema) = schema {
-        match &mut value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    if let Some(property) = schema.get("properties").and_then(|p| p.get(key)) {
-                        let raw = match value {
-                            Value::String(text) => text.clone(),
-                            _ => value.to_string(),
-                        };
-                        *value = parameter_value(&raw, Some(property))?;
-                    }
-                }
-            }
-            Value::Array(items) => {
-                if let Some(item_schema) = schema.get("items").filter(|v| v.is_object()) {
-                    for value in items {
-                        let raw = match value {
-                            Value::String(text) => text.clone(),
-                            _ => value.to_string(),
-                        };
-                        *value = parameter_value(&raw, Some(item_schema))?;
-                    }
-                }
-            }
-            _ => {}
-        }
+        coerce_nested(&mut value, schema, 0);
     }
     Ok(value)
+}
+
+fn coerce_nested(value: &mut Value, schema: &Value, depth: usize) {
+    if depth >= 128 {
+        return;
+    }
+    match value {
+        Value::Object(fields) => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let additional = schema
+                .get("additionalProperties")
+                .filter(|v| v.is_object() || v.as_bool() == Some(true));
+            for (key, child) in fields {
+                if let Some(property) = properties.and_then(|p| p.get(key)).or(additional) {
+                    coerce_nested(child, property, depth + 1);
+                }
+            }
+        }
+        Value::Array(items) => {
+            let prefix = schema.get("prefixItems").and_then(Value::as_array);
+            let item_schema = schema
+                .get("items")
+                .filter(|v| v.is_object() || v.as_bool() == Some(true));
+            for (index, child) in items.iter_mut().enumerate() {
+                if let Some(child_schema) = prefix
+                    .and_then(|p| p.get(index))
+                    .filter(|v| v.is_object() || v.as_bool() == Some(true))
+                    .or(item_schema)
+                {
+                    coerce_nested(child, child_schema, depth + 1);
+                }
+            }
+        }
+        Value::String(text) => {
+            // Inside an already-parsed JSON container, keep quoted strings when
+            // the subschema is unconstrained or allows strings; only coerce
+            // strings for schemas that require a non-string JSON type.
+            let mut kinds = Vec::new();
+            let unconstrained = parameter_types(Some(schema), &mut kinds);
+            if !unconstrained && !kinds.contains(&"string") {
+                *value = scalar_parameter_value(text, Some(schema));
+                if value.is_object() || value.is_array() {
+                    coerce_nested(value, schema, depth + 1);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 fn integer_value(raw: &str) -> Option<Value> {
@@ -234,36 +359,82 @@ fn integer_value(raw: &str) -> Option<Value> {
         .or_else(|| raw.parse::<u64>().ok().map(Value::from))
 }
 
-pub(super) fn parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) {
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Collects the JSON types permitted by `schema` into `kinds`.
+///
+/// Returns `true` when `schema` is a present, unconstrained JSON Schema (such
+/// as `{}` or `true`) that accepts any JSON value. When `schema` is `None`
+/// (undeclared parameter or tool), pushes `"string"` and returns `false`.
+pub(super) fn parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) -> bool {
+    let Some(schema) = schema else {
+        kinds.push("string");
+        return false;
+    };
+    declared_schema_types(schema, kinds, 0)
+}
+
+fn declared_schema_types<'a>(
+    schema: &'a Value,
+    kinds: &mut Vec<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth >= 128 {
+        return true;
+    }
+    if let Some(allowed) = schema.as_bool() {
+        return allowed;
+    }
+    if !schema.is_object() {
+        return false;
+    }
     let start = kinds.len();
-    if let Some(schema) = schema {
-        match schema.get("type") {
-            Some(Value::String(kind)) => kinds.push(kind),
-            Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
-            _ => {}
+    match schema.get("type") {
+        Some(Value::String(kind)) => kinds.push(kind),
+        Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
+        _ => {}
+    }
+    if let Some(constant) = schema.get("const") {
+        kinds.push(json_type_name(constant));
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        kinds.extend(values.iter().map(|value| json_type_name(value)));
+    }
+    if kinds.len() == start {
+        if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
+            kinds.push("object");
         }
-        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-            kinds.extend(values.iter().map(|value| match value {
-                Value::Null => "null",
-                Value::Bool(_) => "boolean",
-                Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-                Value::Number(_) => "number",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            }));
+        if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
+            kinds.push("array");
         }
-        for key in ["anyOf", "oneOf", "allOf"] {
-            if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-                for branch in branches {
-                    parameter_types(Some(branch), kinds);
+    }
+    let explicit = kinds.len() > start;
+    let mut union_unconstrained = false;
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                if declared_schema_types(branch, kinds, depth + 1) {
+                    union_unconstrained = true;
                 }
             }
         }
     }
-    if kinds.len() == start {
-        kinds.push("string");
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            let _ = declared_schema_types(branch, kinds, depth + 1);
+        }
     }
+    (!explicit && union_unconstrained) || kinds.len() == start
 }
 
 #[cfg(test)]
@@ -355,12 +526,13 @@ mod tests {
         );
         parser.push("<tool_call><function=lookup>").unwrap();
         assert!(parser.finish().is_err());
-        assert!(parse_tool("<function=></function>", &config().tools, true).is_err());
+        assert!(parse_tool("<function=></function>", &config().tools, true, false).is_err());
         assert!(
             parse_tool(
                 "<function=lookup><parameter=n>1</parameter><parameter=n>2</parameter></function>",
                 &config().tools,
-                true
+                true,
+                false,
             )
             .is_err()
         );
@@ -483,7 +655,9 @@ mod tests {
             OutputConfig {
                 structured: false,
                 start: crate::output::tagged::OutputStart::Content,
-                tools: vec![json!({"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"yield_time_ms":{"type":"number"}}}}})],
+                tools: vec![
+                    json!({"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"yield_time_ms":{"type":"number"}}}}}),
+                ],
             },
             "number".into(),
         );
@@ -495,7 +669,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert!(arguments.contains(r#""yield_time_ms":25000"#), "{arguments}");
+        assert!(
+            arguments.contains(r#""yield_time_ms":25000"#),
+            "{arguments}"
+        );
         assert!(!arguments.contains("25000.0"), "{arguments}");
     }
 
@@ -578,6 +755,106 @@ mod tests {
                     "{text:?} at {split}"
                 );
             }
+        }
+    }
+    #[test]
+    fn parameterized_tag_after_function_mention_remains_prose() {
+        let prose = "Use <function=weather> <parameterized> literally.";
+        for split in prose.char_indices().map(|(at, _)| at).chain([prose.len()]) {
+            let mut parser = Harness::new(
+                OutputConfig {
+                    start: crate::output::tagged::OutputStart::Content,
+                    ..config()
+                },
+                "prose".into(),
+            );
+            parser.push(&prose[..split]).unwrap();
+            parser.push(&prose[split..]).unwrap();
+            parser.finish().unwrap();
+            assert_eq!(parser.message()["content"], prose, "split {split}");
+            assert!(!parser.has_tools(), "split {split}");
+        }
+
+        let call = "<function=lookup> <parameter=city>Paris</parameter></function>";
+        let mut parser = Harness::new(
+            OutputConfig {
+                start: crate::output::tagged::OutputStart::Content,
+                ..config()
+            },
+            "call".into(),
+        );
+        parser.push(call).unwrap();
+        parser.finish().unwrap();
+        let arguments: Value = serde_json::from_str(
+            parser.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(arguments, json!({"city":"Paris"}));
+    }
+    #[test]
+    fn qwen_call_detection_keeps_unknown_prefixes_distinct_from_prose() {
+        type Dialect = FunctionTags<true>;
+        for (text, expected) in [
+            ("<function=>", Some(false)),
+            ("<function=weather extra>", Some(false)),
+            ("<function=weather> <parameter name=q>", Some(false)),
+            ("<function=weather> <parameterized>", Some(false)),
+            ("<function=weather> <3", Some(false)),
+            ("<tool_call><3", Some(false)),
+            ("<function=weather> <param", None),
+            ("<function=weather> <parameter=q", None),
+            ("<function=weather> <parameter=bad literally.", None),
+            ("<function=weather> <parameter=q>", Some(true)),
+            ("<function=weather> < parameter =q>", Some(true)),
+            ("<function=weather> </function>", Some(true)),
+        ] {
+            assert_eq!(
+                <Dialect as ToolDialect>::starts_call(text),
+                expected,
+                "{text}"
+            );
+        }
+
+        for prose in [
+            "<function=>",
+            "<function=weather extra>",
+            "<function=weather> <parameter name=q>",
+            "<function=weather> <parameterized>",
+            "<function=weather> <3",
+            "<tool_call><3",
+        ] {
+            let mut parser = ChatMlOutput::new(OutputConfig {
+                start: crate::output::tagged::OutputStart::Content,
+                ..config()
+            });
+            let mut events = parser.push(Input::Text(prose)).unwrap();
+            events.extend(parser.finish(Termination::OutputLimit).unwrap());
+            assert_eq!(events, [crate::output::Event::Content(prose.into())]);
+        }
+
+        for partial in [
+            "<function=lookup>",
+            "<tool_call>",
+            "<function=lookup><param",
+            "<function=lookup><parameter=q",
+            "<function=lookup><parameter=bad literally.",
+            "<function=lookup><parameter=city>Paris",
+        ] {
+            let make = || {
+                ChatMlOutput::new(OutputConfig {
+                    start: crate::output::tagged::OutputStart::Content,
+                    ..config()
+                })
+            };
+            let mut parser = make();
+            assert!(parser.push(Input::Text(partial)).unwrap().is_empty());
+            assert!(parser.finish(Termination::OutputLimit).unwrap().is_empty());
+
+            let mut parser = make();
+            assert!(parser.push(Input::Text(partial)).unwrap().is_empty());
+            assert!(parser.finish(Termination::Eos).is_err());
         }
     }
     #[test]
@@ -742,5 +1019,561 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn unclosed_function_tags_recover_complete_parameters_at_eos_or_tool_close() {
+        let cases: &[(&str, crate::output::tagged::OutputStart, Option<&str>, Option<&str>, &[(&str, Value)])] = &[
+            (
+                "<tool_call>\n<function=lookup>\n<parameter=city>\nParis\n</parameter>\n",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris<parameter=n>3</parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":"Paris","n":3}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city></parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":""}))],
+            ),
+            (
+                "<function=lookup><parameter=city>Paris</parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call>Done.",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                Some("Done."),
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call></tool_call>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                Some("</tool_call>"),
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call><tool_call><function=lookup><parameter=city>Lyon</parameter></tool_call>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[
+                    ("lookup", json!({"city":"Paris"})),
+                    ("lookup", json!({"city":"Lyon"})),
+                ],
+            ),
+            (
+                "Plan.<tool_call><function=lookup><parameter=city>Paris</parameter>",
+                crate::output::tagged::OutputStart::Reasoning,
+                Some("Plan."),
+                None,
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></function>\n<tool_call><function=lookup><parameter=city>Lyon</parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[
+                    ("lookup", json!({"city":"Paris"})),
+                    ("lookup", json!({"city":"Lyon"})),
+                ],
+            ),
+        ];
+        for &(text, start, reasoning, content, expected_calls) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = Harness::new(OutputConfig { start, ..config() }, "eos".into());
+                parser.push(&text[..split]).unwrap();
+                parser.push(&text[split..]).unwrap();
+                parser.finish().unwrap();
+                let message = parser.message();
+                assert_eq!(
+                    message.get("reasoning_content").and_then(Value::as_str),
+                    reasoning,
+                    "{text:?} split {split}"
+                );
+                assert_eq!(
+                    message.get("content").and_then(Value::as_str),
+                    content,
+                    "{text:?} split {split}"
+                );
+                let calls = message["tool_calls"].as_array().unwrap();
+                assert_eq!(calls.len(), expected_calls.len(), "{text:?} split {split}");
+                for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                    assert_eq!(call["function"]["name"], *name, "{text:?} split {split}");
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(&args, expected_args, "{text:?} split {split}");
+                }
+            }
+        }
+        // Compact dialect preserves wrapping newlines verbatim on EOS recovery too.
+        let compact = "<tool_call><function=lookup><parameter=city>\n  café\n</parameter>\n";
+        for split in compact.char_indices().map(|(at, _)| at) {
+            let mut parser = CompactChatMlOutput::new(OutputConfig {
+                start: crate::output::tagged::OutputStart::Content,
+                ..config()
+            });
+            let mut output = Accumulator::new("compact-eos".into());
+            for part in [&compact[..split], &compact[split..]] {
+                output
+                    .apply(parser.push(Input::Text(part)).unwrap())
+                    .unwrap();
+            }
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let args: Value = serde_json::from_str(
+                output.message()["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(args, json!({"city":"\n  café\n"}), "split {split}");
+        }
+    }
+
+    #[test]
+    fn unclosed_function_tags_reject_partial_values_strict_and_non_eos() {
+        for invalid in [
+            "<tool_call><function=lookup>",
+            "<tool_call><function=lookup><parameter=city>Paris",
+            "<tool_call><function=lookup><parameter=city>Paris</tool_call>",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter><parameter=n>3",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter></func",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter>trailing",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter><parameter=n>3</tool_call>",
+        ] {
+            for split in invalid.char_indices().map(|(at, _)| at) {
+                let mut parser = ChatMlOutput::new(OutputConfig {
+                    start: crate::output::tagged::OutputStart::Content,
+                    ..config()
+                });
+                let pushed = parser
+                    .push(Input::Text(&invalid[..split]))
+                    .and_then(|_| parser.push(Input::Text(&invalid[split..])));
+                assert!(
+                    pushed.is_err() || parser.finish(Termination::Eos).is_err(),
+                    "{invalid:?} at split {split}"
+                );
+            }
+        }
+        // Strict function tools still require explicit `</function>`.
+        let strict_config = OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::Content,
+            tools: vec![json!({"type":"function","function":{
+                "name":"lookup","strict":true,
+                "parameters":{"type":"object","additionalProperties":false,"required":["city"],
+                    "properties":{"city":{"type":"string"}}}
+            }})],
+        };
+        for strict_missing in [
+            "<tool_call><function=lookup><parameter=city>Paris</parameter>",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call>",
+        ] {
+            let mut parser = ChatMlOutput::new(strict_config.clone());
+            let pushed = parser.push(Input::Text(strict_missing));
+            assert!(
+                pushed.is_err() || parser.finish(Termination::Eos).is_err(),
+                "{strict_missing:?}"
+            );
+        }
+        // Direct ToolDialect::parse / parse_eos and OutputStart::ToolBody enforce closing rules.
+        assert_eq!(
+            FunctionTags::<true>::parse(
+                "<function=lookup><parameter=city>Paris</parameter></function>",
+                &config().tools,
+            )
+            .unwrap(),
+            vec![("lookup".into(), r#"{"city":"Paris"}"#.into())]
+        );
+        assert!(
+            FunctionTags::<true>::parse(
+                "<function=lookup><parameter=city>Paris</parameter>",
+                &config().tools,
+            )
+            .is_err()
+        );
+        assert!(FunctionTags::<true>::parse_eos("<function=lookup>", &config().tools).is_err());
+        let mut tool_body = ChatMlOutput::new(OutputConfig {
+            start: crate::output::tagged::OutputStart::ToolBody,
+            ..config()
+        });
+        tool_body.push(Input::Text("<function=lookup>")).unwrap();
+        assert!(tool_body.finish(Termination::Eos).is_err());
+
+        // Non-EOS termination causes always omit unclosed calls.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = ChatMlOutput::new(OutputConfig {
+                start: crate::output::tagged::OutputStart::Content,
+                ..config()
+            });
+            parser
+                .push(Input::Text(
+                    "<tool_call><function=lookup><parameter=city>Paris</parameter>",
+                ))
+                .unwrap();
+            assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn starts_call_is_prefix_monotonic_and_possible_parameter_start_covers_all_prefixes() {
+        // Every whitespace-padded `< parameter = name >` prefix before `>` must keep
+        // `possible_parameter_start` true so streaming never misclassifies it as prose.
+        for sp1 in ["", " ", "\n\t"] {
+            for sp2 in ["", " ", "\n"] {
+                for sp3 in ["", " ", "\t"] {
+                    for name in ["k", "city", "α_1"] {
+                        let full = format!("<{sp1}parameter{sp2}={sp3}{name}>");
+                        assert_eq!(parameter_start(&full), Some((name, "")), "{full:?}");
+                        for (at, _) in full.char_indices() {
+                            if at == 0 {
+                                continue;
+                            }
+                            let prefix = &full[..at];
+                            assert!(parameter_start(prefix).is_none(), "{prefix:?}");
+                            assert!(possible_parameter_start(prefix), "{prefix:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Exhaustively check prefix monotonicity of `FunctionTags::starts_call` across
+        // `<tool_call>` and bare `<function=` openers and every UTF-8 prefix boundary.
+        const TOKENS: [&str; 10] = [
+            "<function=",
+            "f",
+            ">",
+            " ",
+            "\n",
+            "<parameter=",
+            "< param",
+            "</function>",
+            "ized>",
+            "α",
+        ];
+        let (mut saw_true, mut saw_false, mut saw_none) = (false, false, false);
+        for opener in ["<tool_call>", "<function="] {
+            for &a in &TOKENS {
+                for &b in &TOKENS {
+                    for &c in &TOKENS {
+                        let full = format!("{opener}{a}{b}{c}");
+                        let mut prev: Option<bool> = None;
+                        for (at, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                            if at < opener.len() {
+                                continue;
+                            }
+                            let prefix = &full[..at];
+                            let decision = FunctionTags::<true>::starts_call(prefix);
+                            match decision {
+                                Some(true) => saw_true = true,
+                                Some(false) => saw_false = true,
+                                None => saw_none = true,
+                            }
+                            if let Some(settled) = prev {
+                                assert_eq!(
+                                    decision,
+                                    Some(settled),
+                                    "non-monotonic starts_call transition on {full:?} at {at} ({prefix:?})"
+                                );
+                            }
+                            prev = prev.or(decision);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_true && saw_false && saw_none);
+    }
+
+    #[test]
+    fn unconstrained_nested_and_top_level_schemas_preserve_json_types() {
+        let apply_filters = json!({
+            "type": "function",
+            "function": {
+                "name": "apply_filters",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": {"type": "string"},
+                                    "operator": {"type": "string"},
+                                    "value": {},
+                                    "type": {"type": "string"}
+                                },
+                                "required": ["column", "operator", "value"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "payload": {},
+                        "described": {"description": "Any JSON value"},
+                        "union_any": {"anyOf": [{"type": "string"}, {}]},
+                        "all_string": {"allOf": [{"description": "code"}, {"type": "string"}]},
+                        "obj_or_str": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+                        "raw_text": {"type": "string"}
+                    },
+                    "additionalProperties": true
+                }
+            }
+        });
+        let call = concat!(
+            "<tool_call>\n<function=apply_filters>\n",
+            "<parameter=filters>\n",
+            r#"[{"column":"name","operator":"any of","value":["user_input"]},{"column":"type","operator":"any of","value":["SPAN"]},{"column":"meta","operator":"eq","value":{"k":1}},{"column":"count","operator":"eq","value":42},{"column":"flag","operator":"eq","value":true},{"column":"empty","operator":"eq","value":null},{"column":"literal","operator":"eq","value":"42"}]"#,
+            "\n</parameter>\n",
+            "<parameter=payload>\n[\"a\",\"b\"]\n</parameter>\n",
+            "<parameter=described>\n{\"x\":true}\n</parameter>\n",
+            "<parameter=union_any>\n[1,2]\n</parameter>\n",
+            "<parameter=all_string>\n[1,2]\n</parameter>\n",
+            "<parameter=obj_or_str>\n3\n</parameter>\n",
+            "<parameter=raw_text>\n[\"stay_string\"]\n</parameter>\n",
+            "<parameter=extra>\n[\"from_additional\"]\n</parameter>\n",
+            "</function>\n</tool_call>"
+        );
+        let mut parser = Harness::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![apply_filters],
+            },
+            "untyped".into(),
+        );
+        parser.push(call).unwrap();
+        parser.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            parser.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            json!({
+                "filters": [
+                    {"column": "name", "operator": "any of", "value": ["user_input"]},
+                    {"column": "type", "operator": "any of", "value": ["SPAN"]},
+                    {"column": "meta", "operator": "eq", "value": {"k": 1}},
+                    {"column": "count", "operator": "eq", "value": 42},
+                    {"column": "flag", "operator": "eq", "value": true},
+                    {"column": "empty", "operator": "eq", "value": null},
+                    {"column": "literal", "operator": "eq", "value": "42"}
+                ],
+                "payload": ["a", "b"],
+                "described": {"x": true},
+                "union_any": [1, 2],
+                "all_string": "[1,2]",
+                "obj_or_str": "3",
+                "raw_text": "[\"stay_string\"]",
+                "extra": ["from_additional"]
+            })
+        );
+
+        // Plain non-JSON text remains a string under unconstrained schemas,
+        // undeclared parameters remain strings, and typeless container schemas
+        // still coerce typed nested leaves.
+        assert_eq!(
+            parameter_value("plain text", Some(&json!({}))).unwrap(),
+            json!("plain text")
+        );
+        assert_eq!(parameter_value("42", None).unwrap(), json!("42"));
+        assert_eq!(
+            parameter_value(
+                r#"{"items":["3","4"],"const_num":"5","nested":"[{\"n\":\"6\"}]"}"#,
+                Some(&json!({
+                    "properties": {
+                        "items": {"items": {"type": "integer"}},
+                        "const_num": {"const": 5},
+                        "nested": {
+                            "type": "array",
+                            "items": {"properties": {"n": {"type": "integer"}}}
+                        }
+                    }
+                })),
+            )
+            .unwrap(),
+            json!({"items": [3, 4], "const_num": 5, "nested": [{"n": 6}]})
+        );
+    }
+
+    #[test]
+    fn literal_closing_tool_tag_inside_parameter_value_parses_across_every_split() {
+        let cases: &[(&str, &[(&str, Value)])] = &[
+            (
+                "</think><tool_call><function=lookup><parameter=city>grep </tool_call> pattern</parameter></function></tool_call>",
+                &[("lookup", json!({"city": "grep </tool_call> pattern"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</function></tool_call>",
+                &[("lookup", json!({"city": "a</tool_call>b"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</ parameter ></function></tool_call>",
+                &[("lookup", json!({"city": "a</tool_call>b"}))],
+            ),
+            (
+                "</think><tool_call><function=lookup><parameter=city>a</tool_call>b</parameter></function></tool_call><tool_call><function=lookup><parameter=city>c</parameter></function></tool_call>",
+                &[
+                    ("lookup", json!({"city": "a</tool_call>b"})),
+                    ("lookup", json!({"city": "c"})),
+                ],
+            ),
+        ];
+        for &(text, expected_calls) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                for compact in [false, true] {
+                    let mut output = Accumulator::new("chatml-literal-close".into());
+                    if compact {
+                        let mut parser = CompactChatMlOutput::new(config());
+                        for part in [&text[..split], &text[split..]] {
+                            output
+                                .apply(parser.push(Input::Text(part)).unwrap())
+                                .unwrap();
+                        }
+                        output
+                            .apply(parser.finish(Termination::Eos).unwrap())
+                            .unwrap();
+                    } else {
+                        let mut parser = ChatMlOutput::new(config());
+                        for part in [&text[..split], &text[split..]] {
+                            output
+                                .apply(parser.push(Input::Text(part)).unwrap())
+                                .unwrap();
+                        }
+                        output
+                            .apply(parser.finish(Termination::Eos).unwrap())
+                            .unwrap();
+                    }
+                    output.finish().unwrap();
+                    let message = output.message();
+                    let calls = message["tool_calls"].as_array().unwrap();
+                    assert_eq!(calls.len(), expected_calls.len(), "split {split} compact {compact}");
+                    for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                        assert_eq!(call["function"]["name"], *name, "split {split} compact {compact}");
+                        let args: Value = serde_json::from_str(
+                            call["function"]["arguments"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(&args, expected_args, "split {split} compact {compact}");
+                    }
+                }
+            }
+        }
+
+        // Single-character streaming handles literal `</tool_call>` inside `<parameter>`.
+        let mut parser = ChatMlOutput::new(config());
+        let mut output = Accumulator::new("chatml-char-by-char".into());
+        let mut char_buf = [0u8; 4];
+        for ch in cases[0].0.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args, json!({"city": "grep </tool_call> pattern"}));
+
+        // Unterminated `<parameter>` followed by `</tool_call>` and EOS still fails.
+        let mut parser = ChatMlOutput::new(config());
+        let pushed = parser.push(Input::Text(
+            "</think><tool_call><function=lookup><parameter=city>unfinished</tool_call>",
+        ));
+        assert!(pushed.is_err() || parser.finish(Termination::Eos).is_err());
+
+        // Strict tool with literal `</tool_call>` succeeds when closed and fails when unclosed at EOS.
+        let strict_tools = vec![json!({"type":"function", "function": {
+            "name":"strict_lookup", "strict":true,
+            "parameters":{"type":"object", "additionalProperties":false, "required":["city"],
+                "properties":{"city":{"type":"string"}}}
+        }})];
+        let mut parser = ChatMlOutput::new(OutputConfig {
+            tools: strict_tools.clone(),
+            ..config()
+        });
+        let mut output = Accumulator::new("chatml-strict-closed".into());
+        output
+            .apply(
+                parser
+                    .push(Input::Text(
+                        "</think><tool_call><function=strict_lookup><parameter=city>a</tool_call>b</parameter></function></tool_call>",
+                    ))
+                    .unwrap(),
+            )
+            .unwrap();
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        assert_eq!(
+            output.message()["tool_calls"][0]["function"]["arguments"],
+            r#"{"city":"a</tool_call>b"}"#
+        );
+
+        let mut parser = ChatMlOutput::new(OutputConfig {
+            tools: strict_tools,
+            ..config()
+        });
+        parser
+            .push(Input::Text(
+                "</think><tool_call><function=strict_lookup><parameter=city>a</tool_call>b</parameter>",
+            ))
+            .unwrap();
+        assert!(parser.finish(Termination::Eos).is_err());
+
+        // Many literal `</tool_call>` markers inside one `<parameter>` scan linearly.
+        let repeated = "</tool_call>".repeat(40_000);
+        let large = format!(
+            "</think><tool_call><function=lookup><parameter=city>{repeated}</parameter></function></tool_call>"
+        );
+        let mut parser = ChatMlOutput::new(config());
+        let mut output = Accumulator::new("chatml-linear".into());
+        for chunk in large.as_bytes().chunks(4096) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            output.apply(parser.push(Input::Text(s)).unwrap()).unwrap();
+        }
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let args: Value = serde_json::from_str(
+            output.message()["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args["city"].as_str().unwrap(), repeated);
     }
 }

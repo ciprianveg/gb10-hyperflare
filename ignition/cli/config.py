@@ -8,46 +8,50 @@ A flag overrides the configuration file, which overrides the recipe. Every
 resolved setting carries the source that supplied it.
 """
 
+import math
 import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from ignition.errors import UsageError
+from ignition.parameters import AUTOTUNE_EFFORTS
 
 DEFAULT_PATH = Path("~/.config/flare/config.toml")
 
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
-    "server": {"host": str, "port": int, "api_key": str, "thinking_token_budget": int},
-    "defaults": {"model": str, "max_concurrency": int, "image_concurrency": int,
-                 "speculative_token_capacity": int, "speculative_graph_budget": int, "speculative_method": str},
-    "memory": {"reserve": str},
-    "preparation": {"compile_workers": int, "autotune_effort": str, "collective_tuning": str, "checkpoint_token_file": str, "force_moe_decode_a16": bool},
-    "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str},
+    "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
+               "scheduler_checkpoint_extra_work_fraction": (int, float)},
+    "defaults": {"model": str, "max_concurrency": int},
+    "memory": {"reserve": str, "pool_vram": str, "pool_ram": str},
+    "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
+    "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
+                     "compression": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
               "prefix_cache": str, "cuda": str},
 }
-_MODEL_KEYS = {"max_concurrency": int, "image_concurrency": int,
-               "speculative_token_capacity": int, "speculative_graph_budget": int, "speculative_method": str}
+_MODEL_KEYS = {"max_concurrency": int}
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "",
+    "server.advertise": True,
     "server.thinking_token_budget": None,
+    "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "memory.reserve": "0",
-    "preparation.force_moe_decode_a16": False,
+    "memory.pool_vram": "",
+    "memory.pool_ram": "",
     "preparation.compile_workers": 0,
     "preparation.autotune_effort": "default",
-    "preparation.collective_tuning": None,
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
+    "prefix_cache.compression": "off",
     "paths.hub_cache": "~/.cache/huggingface/hub", "paths.kernel_cache": "~/.cache/flare/kernels",
     "paths.core_cache": "~/.cache/flare/cores",
     "paths.export_staging": "",
     "paths.prefix_cache": "",
     "paths.cuda": "",
 }
-AUTOTUNE_EFFORTS = ("off", "default", "audit")
 _SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|B)?)?", re.IGNORECASE)
 
 
@@ -57,6 +61,35 @@ def parse_size(text: str, what: str = "memory size") -> int:
     if match is None:
         raise UsageError(f'{what} {text!r} must be a number with an optional K, M, G, or T suffix, such as "16G"')
     return int(float(match[1]) * (1 << 10 * " KMGT".index((match[2] or " ").upper())))
+
+
+def _validate_pool_memory_limit(text: str, what: str) -> None:
+    """Validate a `[memory] pool_vram` or `pool_ram` limit matching `PoolMemoryLimit`."""
+    value = text.strip()
+    if not value or value == "0":
+        return
+    message = (
+        f"{what} {text!r} must be a nonnegative size (0, 12G), a reserve (-8G), "
+        "or a fraction in [0, 1] (0.25)"
+    )
+    reserve = value.startswith("-")
+    number = value[1:] if reserve else value
+    if any(ch.isascii() and ch.isalpha() for ch in number):
+        try:
+            nbytes = parse_size(number, what)
+        except (UsageError, OverflowError) as error:
+            raise UsageError(message) from error
+        if nbytes >= (1 << 64):
+            raise UsageError(message)
+        return
+    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+        raise UsageError(message)
+    try:
+        fraction = float(number)
+    except ValueError as error:
+        raise UsageError(message) from error
+    if not (math.isfinite(fraction) and 0.0 <= fraction <= 1.0):
+        raise UsageError(message)
 
 
 @dataclass(frozen=True)
@@ -96,6 +129,10 @@ class Configuration:
                 raise UsageError(f"{resolved}: unknown section [{section}]")
         configuration = cls(resolved, values, True)
         parse_size(configuration.get("memory.reserve").value)
+        for key in ("memory.pool_vram", "memory.pool_ram"):
+            value = configuration.get(key).value
+            if value.strip():
+                _validate_pool_memory_limit(value, key.replace(".", " "))
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
             if configuration.get(key).value:
                 parse_size(configuration.get(key).value, key.replace(".", " "))
@@ -108,8 +145,12 @@ class Configuration:
         for key, value in table.items():
             if key not in schema:
                 raise UsageError(f"{path}: unknown key {key} in [{section}]")
-            if type(value) is not schema[key]:
-                raise UsageError(f"{path}: {key} in [{section}] must be {schema[key].__name__}")
+            expected = schema[key]
+            if type(value) not in (expected if isinstance(expected, tuple) else (expected,)):
+                name = "a number" if isinstance(expected, tuple) else expected.__name__
+                raise UsageError(f"{path}: {key} in [{section}] must be {name}")
+            if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
+                raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
             if key in ("drain_on_shutdown", "max_age"):
                 text = value.strip()
                 if text in (("", "on", "off", "0") if key == "drain_on_shutdown" else ("", "off")):
@@ -121,16 +162,15 @@ class Configuration:
                     seconds = 0
                 if not 0.5e-9 < seconds < 2**63:
                     raise UsageError(f'prefix_cache {key} {text!r} must be {"on, " if key == "drain_on_shutdown" else ""}off, or a positive duration such as 90s or 2m')
+            if key == "compression" and value.strip() not in ("", "off", "cpu", "gpu"):
+                raise UsageError(f"{path}: compression in [{section}] must be off, cpu, or gpu")
             if key == "autotune_effort" and value not in AUTOTUNE_EFFORTS:
                 raise UsageError(f"{path}: autotune_effort must be one of {', '.join(AUTOTUNE_EFFORTS)}")
-            if key == "collective_tuning" and value not in ("static", "runtime"):
-                raise UsageError(f"{path}: collective_tuning must be static or runtime")
             if key == "port" and not 1 <= value <= 65535:
                 raise UsageError(f"{path}: port in [{section}] must be 1 through 65535")
             if key == "thinking_token_budget" and not 1 <= value <= 2**32 - 1:
                 raise UsageError(f"{path}: thinking_token_budget in [{section}] must be a positive 32-bit integer")
-            if key in ("max_concurrency", "image_concurrency", "speculative_token_capacity",
-                       "speculative_graph_budget", "compile_workers") and value < 1:
+            if key in ("max_concurrency", "compile_workers") and value < 1:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
 
     def get(self, key: str, flag=None) -> Setting:
@@ -152,15 +192,12 @@ class Configuration:
         return self.values.get("defaults", {}).get("model")
 
     def max_concurrency(self, alias: str, recipe_default: int, flag: int | None = None) -> Setting:
-        return self.model_setting(alias, "max_concurrency", recipe_default, flag)
-
-    def model_setting(self, alias: str, key: str, recipe_default, flag=None) -> Setting:
         if flag is not None:
             return Setting(flag, "flag")
         for section, table in ((f'[models."{alias}"]', self.values.get("models", {}).get(alias, {})),
                                ("[defaults]", self.values.get("defaults", {}))):
-            if key in table:
-                return Setting(table[key], section)
+            if "max_concurrency" in table:
+                return Setting(table["max_concurrency"], section)
         return Setting(recipe_default, "recipe")
 
     @property
@@ -185,15 +222,9 @@ class Configuration:
             "", "[defaults]",
             f'# model = "{model}"',
             f"# max_concurrency = {max_concurrency}",
-            '# image_concurrency = 4          # active image requests; bounded by max_concurrency',
-            '# speculative_method = "mtp"    # proposal method; Qwen Flash also supports dflash2',
-            '# speculative_token_capacity = 8  # wider target graphs require batch * width within this limit',
-            '# speculative_graph_budget = 64  # packed round graphs; excludes width-one and ordinary graphs',
             "", "[preparation]",
             '# compile_workers = 24           # CPU processes per host; default: automatic, bounded by memory',
-            '# force_moe_decode_a16 = false   # Qwen Flash NVFP4 decode/verify A16, calibrated A4 prefill',
             '# autotune_effort = "default"    # off, default, audit',
-            '# collective_tuning = "static"  # static, runtime; omitted uses recipe default',
             "", "[memory]",
             f'# reserve = "{self.get("memory.reserve").value}"'
             "                   # GPU memory left untouched for processes that start later",

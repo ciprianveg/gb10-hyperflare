@@ -204,8 +204,18 @@ def test_concurrent_decode_variants_cover_low_and_heterogeneous_acceptance_with_
         (acceptance,) * 7 for acceptance in (0., .3, .8, 1.)]
     assert not any(graph.prefill_capacity and graph.decode_capacity for graph in low.graphs)
     assert any(graph.prefill_capacity and graph.decode_capacity for graph in heterogeneous.graphs)
-    assert len(cases) == 62
-    assert sum(case.group == "core" for case in cases.values()) == 35
+    packed_core = cases["packed-4-prefills-cv0.2"]
+    packed_poison = cases["poisoned-first-10x-packed-prefill"]
+    assert packed_core.group == "core" and packed_core.execution == {"cv": .2}
+    assert packed_poison.group == "stress"
+    assert packed_poison.execution["poison_graphs"] == (
+        "packed-prefill-b4-w1024-p4096", "packed-prefill-b2-w1024-p2048")
+    for case in (packed_core, packed_poison):
+        assert len(case.requests) == 4
+        assert any(graph.prefill_batch_capacity >= 2 and graph.packed_token_capacity > 0
+                   for graph in case.graphs)
+    assert len(cases) == 64
+    assert sum(case.group == "core" for case in cases.values()) == 36
 
 
 def test_mature_recovery_retains_one_thousand_observations_before_unused_winner_changes():
@@ -489,24 +499,26 @@ def test_soft_peer_credit_and_estimation_options_are_independent():
             "--policies", "targeted", "--harm-alpha", "0.002", "--probe-harm-ms", "5"]), PolicyConfig)
 
 
-def test_partial_block_uncertainty_is_explicit_and_keeps_default_ids():
+@pytest.mark.parametrize("flag,field", [("--partial-blocks", "partial_blocks"),
+                                        ("--retain-idle-credit", "retain_idle_credit")])
+def test_boolean_cli_options_are_explicit_and_keep_default_ids(flag, field):
     from scripts.scheduling_sim.learning import build_configurations, parser
     from scripts.scheduling_sim.learning_policy import PolicyConfig
 
     defaults = build_configurations(parser().parse_args(["--policies", "targeted"]), PolicyConfig)
-    assert defaults[-1].config.partial_blocks is False
+    assert getattr(defaults[-1].config, field) is False
     assert defaults[-1].id == "targeted:funded:cumulative"
     enabled = build_configurations(parser().parse_args([
-        "--policies", "targeted,softmax", "--partial-blocks"]), PolicyConfig)
-    assert all(c.config.partial_blocks is False for c in enabled if c.id in ("known", "ttl"))
-    assert all(c.config.partial_blocks is True and c.id.endswith(":partial_blocks=True")
+        "--policies", "targeted,softmax", flag]), PolicyConfig)
+    assert all(getattr(c.config, field) is False for c in enabled if c.id in ("known", "ttl"))
+    assert all(getattr(c.config, field) is True and c.id.endswith(f":{field}=True")
                for c in enabled if c.config.policy in ("targeted", "softmax"))
     with pytest.raises(ValueError, match="sweeps are numeric"):
         build_configurations(parser().parse_args([
-            "--policies", "targeted", "--partial-blocks", "--sweep", "partial_blocks=0,1"]), PolicyConfig)
+            "--policies", "targeted", flag, "--sweep", f"{field}=0,1"]), PolicyConfig)
     for value in (None, 0, 1, "true"):
         with pytest.raises(ValueError, match="boolean"):
-            PolicyConfig(partial_blocks=value)
+            PolicyConfig(**{field: value})
 
 
 def test_partial_block_configuration_reaches_runtime_estimates_and_json(tmp_path):
@@ -741,3 +753,36 @@ def test_accepted_winner_uses_geomean_then_worst_decode_tail_then_probe_expense(
                                          ["higher-tail", "lower-tail", "lower-cost", "throughput"])
     assert [row["config_id"] for row in ranked] == ["throughput", "lower-cost", "lower-tail", "higher-tail"]
     assert rank_accepted_configurations(rows, gates, []) == []
+
+
+def test_retained_refresh_defaults_to_retaining_idle_credit_and_validate_rejects_cli_override(tmp_path):
+    from scripts.scheduling_sim.learning import build_configurations, configuration_id, main, parser
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+
+    retained = build_configurations(parser().parse_args(["--policies", "retained-refresh"]), PolicyConfig)[-1]
+    assert retained.config.retain_idle_credit is True
+    assert retained.id == "retained-refresh:funded:cumulative"
+    discarding = PolicyConfig(policy="retained-refresh", retain_idle_credit=False)
+    assert discarding.retain_idle_credit is False
+    assert configuration_id(discarding) == "retained-refresh:funded:cumulative:retain_idle_credit=False"
+    with pytest.raises(SystemExit) as error:
+        main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"), "--retain-idle-credit"])
+    assert error.value.code == 2
+
+
+def test_interpolated_initial_discovery_cli_and_validate_rejection(tmp_path):
+    from scripts.scheduling_sim.learning import build_configurations, configuration_id, main, parser
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+
+    cfg = build_configurations(parser().parse_args([
+        "--policies", "retained-refresh", "--alpha", "0.002", "--initial-discovery", "interpolated",
+    ]), PolicyConfig)[-1]
+    assert cfg.config.initial_discovery == "interpolated"
+    assert cfg.id == "retained-refresh:funded:cumulative:alpha=0.002:initial_discovery=interpolated"
+    assert configuration_id(PolicyConfig(policy="retained-refresh", alpha=0.002)) == (
+        "retained-refresh:funded:cumulative:alpha=0.002"
+    )
+    with pytest.raises(SystemExit) as error:
+        main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
+              "--initial-discovery", "interpolated"])
+    assert error.value.code == 2

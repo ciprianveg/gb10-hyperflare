@@ -41,7 +41,7 @@ pub fn inspect(
     options: &TrustOptions,
     id: String,
     name: String,
-    gpus: &[GpuInfo],
+    gpu: Option<&GpuInfo>,
 ) -> crate::application::Result<ModelDetailView> {
     let resolved = store.resolve(source)?;
     let mut detail=ModelDetailView { id,name,path:resolved.path.display().to_string(),
@@ -104,11 +104,11 @@ pub fn inspect(
             }
         }
     }
-    populate(&mut detail, &document, gpus);
+    populate(&mut detail, &document, gpu);
     Ok(detail)
 }
 
-fn populate(detail: &mut ModelDetailView, document: &Value, gpus: &[GpuInfo]) {
+fn populate(detail: &mut ModelDetailView, document: &Value, gpu: Option<&GpuInfo>) {
     detail.context_tokens = document["model"]["max_sequence_tokens"]
         .as_u64()
         .filter(|value| *value > 0);
@@ -116,13 +116,19 @@ fn populate(detail: &mut ModelDetailView, document: &Value, gpus: &[GpuInfo]) {
         .as_u64()
         .filter(|value| *value > 0);
     let deployments = document["deployments"].as_array();
-    let ambiguous = deployments.is_some_and(|values| values.len() > 1)
+    let distinct_tps: BTreeSet<u64> = deployments
+        .into_iter()
+        .flatten()
+        .filter_map(|deployment| deployment["tensor_parallel"].as_u64())
+        .collect();
+    let ambiguous = distinct_tps.len() > 1
         && document["core"]["tensor_parallel"].is_null()
         && document["selected_tensor_parallel"].is_null();
     if !ambiguous {
-        detail.rank_count = document["rank_count"]
+        detail.rank_count = document["core"]["ranks"]
             .as_u64()
-            .or_else(|| document["core"]["ranks"].as_u64())
+            .or_else(|| (distinct_tps.len() == 1).then(|| *distinct_tps.iter().next().unwrap()))
+            .or_else(|| document["rank_count"].as_u64())
             .or_else(|| document["ranks"].as_array().map(|ranks| ranks.len() as u64))
             .and_then(|value| u32::try_from(value).ok())
             .filter(|value| *value > 0);
@@ -175,7 +181,7 @@ fn populate(detail: &mut ModelDetailView, document: &Value, gpus: &[GpuInfo]) {
         detail.compatibility = Compatibility::Incompatible;
         detail.compatibility_reason =
             "The desktop runtime requires a core prepared for one local GPU.".into();
-    } else if let Some(gpu) = gpus.iter().find(|gpu| gpu.visible_ordinal == Some(0)) {
+    } else if let Some(gpu) = gpu {
         if let Some(actual) = gpu.architecture {
             if !architectures.is_empty() && !architectures.contains(&actual) {
                 detail.compatibility = Compatibility::Incompatible;
@@ -212,12 +218,12 @@ mod tests {
             &mut detail,
             &json!({"model":{"max_sequence_tokens":8192,"max_active":4},"rank_count":1,
             "ranks":[{"architecture":[12,0],"allocations":[{"nbytes":1024}]}]}),
-            &[GpuInfo {
+            Some(&GpuInfo {
                 visible_ordinal: Some(0),
                 architecture: Some([12, 0]),
                 total_memory_bytes: Some(2048),
                 ..Default::default()
-            }],
+            }),
         );
         assert_eq!(detail.context_tokens, Some(8192));
         assert_eq!(detail.prepared_memory_bytes, Some(1024));
@@ -233,11 +239,11 @@ mod tests {
         populate(
             &mut detail,
             &json!({"rank_count":1,"ranks":[{"architecture":[12,0]}]}),
-            &[GpuInfo {
-                visible_ordinal: Some(0),
+            Some(&GpuInfo {
+                visible_ordinal: Some(1),
                 architecture: Some([10, 3]),
                 ..Default::default()
-            }],
+            }),
         );
         assert_eq!(detail.compatibility, Compatibility::Incompatible);
         assert!(detail.compatibility_reason.contains("SM103"));
@@ -263,7 +269,7 @@ mod tests {
             },
             "fixture".into(),
             "Fixture".into(),
-            &[],
+            None,
         )
         .unwrap();
         assert!(result.signatures_verified);

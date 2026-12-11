@@ -1,55 +1,68 @@
-[ ] Expose the selected deployment's rebuild metadata in flare inspect --json.
-    Payload cores report rebuild: null even when DeploymentBody.rebuild is present.
+[ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
+    A/B startup timing checks against `main` under Linux THP `enabled=madvise,
+    defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
+    `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
+    for `eos::map_host` (#616).
 
-[ ] Preserve explicit A16 activation arithmetic in SM103 MXFP8 projections.
-    QuantizedProjection does not pass activation_mode to sm103_projection.query_for;
-    PackedProjectionQuery.mode chooses quantized activations from output width.
-    Trace affected recipes and validate on SM103 before changing the shared path.
+[ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
+    glm53 recipe in local-inference-lab/hyperflare-recipes (which declares
+    brandonmusic/glm-5.3-flash-tr3-fp8 and
+    brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) end to end through
+    resolution, export, and `flare run` serving; remove when two distinct
+    recipes have qualified overlay checkpoints.
 
-[ ] Preflight file-descriptor capacity before TP core assembly opens every
-    payload file and cache lease. Report the required limit before partially
-    assembling ranks; see heliopause/src/export/core.rs and model-preparation.md.
+[ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
+    after server drain with Inkling 2 cores. Reproduces with compiled and
+    uncompiled graphs; preserve the successful request drain and GPU release.
+
+[ ] Qualify `strict: true` function tools on a TMLv0 core (ToolParserKind::TmlJson,
+    e.g. Inkling 2) served by `flare run`. Check Chat Completions and Responses,
+    buffered and streamed, including max_tokens and max_output_tokens truncation.
+    Close when a served TMLv0 core passes those checks and the result is recorded.
+
+[ ] Finish remaining GPU qualification of core-declared FP32 `core_parameters`:
+    run a fresh in-tree `ignition export`, verify joint per-row output parity
+    inside a proven co-batched `batch >= 2` native `flare run` wave, and
+    verify full-recipe `--direct` GPU execution. Pre-exported SM120 `flare run`
+    serving (declaring core + pre-existing declaration-free core) and
+    fixture-based `DirectServer` CUDA-graph / `--eager` GPU runs are covered in
+    tests/server/test_core_parameters.py and
+    tests/direct/test_core_parameters_cuda.py. Close when the remaining GPU
+    runs pass and the notes in docs/api.md and docs/direct-execution.md are
+    updated.
+
+[ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
+    host memory admission. Its nine-worker assertion requires 296 GiB available
+    under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
 
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
     helios/proto/runtime_core.proto. Validate their original captured graphs
     through native serving without re-export or re-signing.
 
-[ ] After merging dev/qwen27b in Flare and FlashInfer, evaluate combined MXFP8
-    GDN QKV/Z/B/A projections for Qwen3.8 Flash Next through shared loading and
-    execution components. Preserve TP partitioning and compare complete graph
-    latency against the separate QKV/Z and B/A projections with stream overlap.
+[ ] Verify threaded-rank agreement/timing rejection after pop_completed_front
+    and poison teardown through poll_ranks, rank_loop, and close in
+    helios/src/execution/threaded.rs against real multi-GPU CUDA executors
+    (beyond the bounded TLA+ models and CPU coordinator tests).
 
-[ ] After merging dev/qwen27b in Flare and FlashInfer, integrate shared fused
-    head normalization/RoPE and output gating into Qwen3.8 Flash Next's QSA
-    wrapper where arithmetic and layouts match. Preserve sparse selection,
-    cache-only execution, and TP behavior; validate replay and graph latency.
-
-[ ] Review threaded-rank rejection state in helios/src/execution/threaded.rs
-    and helios/src/execution/threaded/protocol.rs. Duplicate rank-zero completions
-    overwrite stored payloads before rejection; frames leave the queue before
-    agreement and timing validation. Verify ownership and poison handling through
-    poll_ranks and close, beyond the existing bookkeeping-helper tests.
-
-[ ] Qualify actual threaded executor completion and shutdown on assigned CUDA
-    devices after partial Prepare/Commit dispatch, failure after local enqueue,
-    cancellation, and poison. Verify completion/drain signals cover every
-    participating rank and protect graph/cache/input-frame storage through its
-    final use. Extend helios/src/execution/threaded/cuda_tests.rs; see
+[ ] Qualify threaded executor multi-GPU collective, failure-after-local-enqueue,
+    and graph/cache/input-frame storage-lifetime protection on a real exported
+    TP core via FLARE_THREADED_TEST_CORE in
+    helios/src/execution/threaded/cuda_tests.rs (synthetic 4-GPU CUDA tests
+    now cover pipelining, barrier/window backpressure, coordinate_step
+    cancel, peer-validation failure, failure at local_submit after commit,
+    in-flight drain, poison, and repeated checked teardown). See
     verification/helios-lifecycle/README.md#assumptions-and-limits.
 
-[ ] Check socket rank coordination in helios/src/execution/parallel.rs against
-    readiness, completion identity/order, partial dispatch, and drain/release
-    invariants. TLA+ correspondence covers the threaded helpers; extend coverage
-    to the socket coordinator and peer control loop.
+[ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
+    extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
+    control loop against readiness, completion identity/order, partial dispatch,
+    and drain/release invariants.
 
-[ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
-    reductions, and MoE calibration. These paths narrow IDs before range
-    checks; add captured replay coverage for IDs outside the INT32 range.
-
-[ ] Exercise per-message checkpoint restore and prefill graph selection through
-    Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services. See
-    core-design.md#exact-endpoint-capture and scheduling-runtime-design.md.
+[ ] Qualify measured-work checkpoint selection and history-rewrite reuse through
+    Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
+    catalogs, host copy-out pressure, and tensor-parallel execution. See
+    gpu-prefix-cache.md#exact-endpoint-capture and scheduling-runtime-design.md.
 
 [ ] Validate multi-window image prefill, prefix skipping, and CPU record reuse
     through DeepSeek, MiMo, Kimi, and Nemotron services. Extend Step TP4 coverage
@@ -60,80 +73,28 @@
     reclamation under growable admission. Large output limits alone do not
     reserve their full page extent; the resident-prompts case exercises pressure.
 
-[ ] Investigate Step 5 seeded request repeatability: repeated completions with
-    seeds 119 or 1234 and unchanged sampling defaults produce different text using
-    step5-tp4-mtp3-c16-fp8kv-signed.safetensors, including prompt-cache hits.
+[ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
+    with a loaded core on Linux, and through `flare run` and the desktop
+    application on Windows, where flare/src/mdns.rs is type-checked only. See
+    api.md#mdns-advertisement.
 
-[ ] Orbit: mDNS discovery, the fabric check with a ring-order proposal,
+[ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
-    reconciliation (`flare orbit apply`). See orbit-proposals.md.
-
-[ ] Restore preparation/serving RoCE proxy parity once FlashInfer main includes
-    the sequence-limit guard and protocol verification additions.
-    See roce-ring.md#protocol-model-and-runtime-checks.
+    reconciliation (`flare orbit apply`).
 
 [ ] Validate the unbuffered Windows core guard and parallel disk workers with
-    complete DeepSeek Engram serving; Qwen PLE is exercised. See
-    windows.md#serve-a-prepared-core and cli-design.md.
+    complete DeepSeek Engram serving and with complete Qwen PLE serving;
+    fixture tests cover row delivery only. See windows.md#serve-a-prepared-core
+    and cli-design.md.
 
 [ ] Validate Windows prefix-cache offload across the other recipes and TP ranks;
-    Qwen Flash TP1 disk-only and RAM/disk round trips pass. See
-    windows.md#serve-a-prepared-core.
+    Qwen3.8 Flash TP1 disk-only and RAM/disk round trips are the only validated
+    configurations. See windows.md#serve-a-prepared-core.
 
 [ ] Validate numeric weight metadata in complete model exports across packed
     formats and TP ranks, including a fresh Nemotron Bolt Spark export and
     Windows text/image/speculative replay. SM103 execution and CSF repacking
     need GPU validation beyond metadata tests. See windows.md#serve-a-prepared-core.
-
-[ ] Review scratch-memory lifetimes and sharing across every supported recipe
-    and shared component, including Qwen, GLM, DeepSeek, MiMo, Kimi, Step, and
-    Nemotron. Review contiguous-buffer placement within typed pools and weight
-    allocation padding; nonoverlapping lifetimes alone do not eliminate gaps.
-    See performance-work.md#cross-model-scratch-planning for scope and checks.
-
-[ ] Size DeepSeek V4 and MiMo one-shot all-reduce channels from their actual
-    callers; prefills of at least 1024 rows use separate DMA channels. Preserve
-    MiMo's full-prefill context-gather capacity when separating those bounds.
-
-[ ] Scope TP4 Simple peer-push all-reduce in FlashInfer/b12x: four-rank payload
-    ownership, publication ordering, scratch/epoch reuse, and preparation-time
-    autotuning against existing collectives. Cover graph replay, concurrent
-    channels, rollover, and complete-collective latency on the target topology.
-
-[ ] Review fusion of pooled DeepSeek V4.1 indexer lengths: captured graphs split
-    clamp from amax and retain explicit copy kernels. Measure complete GPU steps
-    before changing shared storage lowering.
-
-[ ] Measure direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE;
-    pooled add-then-copy expressions can retain an extra device copy. Check
-    Step 5 separately because its expert sum uses FP32 intermediates.
-
-[ ] Validate pooled vision and speculative scratch in complete exported cores
-    across Qwen, GLM, DeepSeek V4, MiMo, Step, and Nemotron. Measure
-    fixed memory and KV capacity with full catalogs and tensor parallelism;
-    exercise alternating text/image graphs, proposal/verification, and rollback.
-    See performance-work.md#cross-model-scratch-planning.
-
-[ ] Validate cooperative Inductor reductions in full vision-enabled exports of
-    kimi-k3-mxfp4-csf, step5-preview-nvfp4, mimo-v2.6-pro-mopd, glm-5.3-flash,
-    and nemotron-bolt-24gb. Exercise every vision capacity, TP kernel agreement,
-    frozen preparation-cache reload, and native image replay. RADIO validation
-    passes single-rank and TP2 tests; full Qwen3.8 export passes. The five listed
-    full-model vision paths remain untested. See model-preparation.md#environment-setup.
-
-[ ] Investigate Qwen vision's canonical-reference accuracy failure in
-    test_actual_vision_encoder_native_replay: relative L2 0.078 exceeds 0.03
-    with standalone scratch. Pooled and standalone native replay are exact.
-
-[ ] Check DeepSeek V4/V4.1 continuation-row requirements during speculation.
-    parallel_draft.py consumes request_state_rows[:, 0], while their graph
-    contracts reserve one row per verification token. Validate native proposal,
-    verification, and rollback before reducing the declared execution rows.
-
-[ ] Add Nemotron Bolt video preprocessing, timestamps, and frame-feature pruning.
-
-[ ] Measure DeepSeek V4's sharded Markov projection against replicated weights;
-    DeepSeek V4.1 uses replication to remove per-draft vocabulary gathers.
 
 [ ] Validate native runtime-core export on Windows, including unbuffered
     bulk I/O, positioned tails, and cache reuse.
@@ -153,64 +114,31 @@
     device-owned continuation positions and fenced cache reservations.
 
 [ ] Qualify prompt scoring on remaining recipes and cache lifecycles;
-    see docs/logprobs-design.md for TP4 costs and numerical limits.
-
-[ ] Validate embedding readiness timestamps in full Qwen3.8 PLE serving and
-    cross-node RoCEnante TP cores for Qwen3.8 and DeepSeek V4.1.
+    see docs/logprobs-design.md#prompt-scoring for contract and numerical limits.
 
 [ ] Measure cross-host rank handoff polling and completion yielding: CPU time,
     request p99, and complete-round latency under active and idle workloads.
     See helios/src/execution/parallel.rs and performance-work.md.
 
-[ ] Profile cached CSF FC1 metadata in FlashInfer for register pressure, spills,
-    occupancy, and complete DeepSeek V4.1 graph latency.
-
-[ ] Investigate DeepSeek V4.1 grouped MoE CSF plan selection with representative
-    routes: compare inline reconstruction and separate expansion in complete
-    graphs before adding a preparation override. See performance-work.md.
-
-[ ] Run DeepSeek V4 packed-context native replay with its checkpoint and measure
-    exported V4/V4.1 cores with packed context projections. Compare GLM's
-    shared-expert launch order when the configured checkpoint shards are available.
-
-[ ] TP resharding is not qualified for full-model use. Export compressed Qwen
-    TP1 and native TP2 cores, complete combine and clean-cache acquisition,
-    compare materialized weights byte-for-byte against native TP2, and validate
-    native replay. Resolve the observed combine derivation-cycle failure.
-    Measure complete combine and acquisition costs against a successful baseline;
-    the required 10x speed improvement has not been demonstrated. Fixture tests
-    cover derivation replay and signed multi-host distribution, but do not
-    establish full-model TP2 correctness or performance. See core-format-design.md.
-
-[ ] Invalidate b12x preparation discovery's cached compiler context when
-    Inductor selects a different libdevice in the same process. Repeated GPU
-    test preparation can restore program keys for the preceding library.
-
-[ ] Investigate Nemotron repeated-image prefix reuse in
-    tests/server/test_nemotron.py::test_image_cache_identity: native serving of
-    NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB reports 281 cached tokens for a repeated
-    287-token prompt; image answers and token identity assertions pass.
-
-[ ] Validate native debug-serve asset descriptors for Step-5, MiniMax M3,
-    MiMo V2, Qwen3.8 dense, and DeepSeek V4.1. Their tokenizer descriptors omit
-    sha256 before PreparedModel.start_server; launches remain untested.
+[ ] Qualify TP resharding for full-model use. Export compressed Qwen TP1 and
+    native TP2 cores, complete combine and clean-cache acquisition, compare
+    materialized weights byte-for-byte against native TP2, and validate native
+    replay. Combine fails on these cores with a derivation cycle. Measure
+    complete combine and acquisition costs against a successful baseline; the
+    required 10x speed improvement is unmeasured. Fixture tests cover
+    derivation replay and signed multi-host distribution only. See
+    core-format-design.md.
 
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
-    Raw width comparisons: ~/benchmarks/gather-byte-ladder/width-*.jsonl.
 
-[ ] Validate the shared MXFP8 projection FP32 split-reduction default on Qwen3.8
-    MoE, GLM KDA/MLA, and other attention consumers with their checkpoints.
-    Qwen3.8 dense layer1 output exposed BF16 atomic replay errors beyond the
-    shared operator bounds. Checkpoint coverage for these other consumers remains pending.
+[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
+    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
+    emitted package contains every helios/licenses/*.txt file.
 
-[ ] Validate complete RadixArk/Kimi-K3.1-Dflash2-Preview speculative rounds,
-    acceptance quality, and native core serving. Component and draft-body
-    checks do not cover proposal sampling, verification, and acceptance together.
-
-[ ] Compare Kimi K3.1 output-sharded latent prefill and staged history gathers
-    against selected-record prefill. Validate dynamic KV peer mappings through
-    fresh core export and native loading. See model-preparation.md.
+[ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
+    description in ignition/cli/__init__.py and ignition/cli/help.py reads
+    "package requires speculation at runtime".
 
 [ ] Reduce export memory with deferred graph executables and packed sparse
     initializers. Preflight aggregate metadata bounds before payload publication.
@@ -219,7 +147,176 @@
 [ ] Extend cached-weight reuse to retained tensor ranges when allocations
     disappear or compatible views move independently. See preparation-development.md.
 
-[ ] Diagnose the TP16 eager-versus-compiled serial output mismatch in
-    tests/recipes/test_kimi31_query_overlap_tp16_cuda.py at 8192-token history.
-    Both candidate exchanges differ in nine output bytes on the repeated
-    17-token context; cache contents, query bytes, and selected IDs match exactly.
+[ ] Measure the serving cost of the 258-field completion_logprobs output and of
+    width-masked mixed-graph merges on an exported core against a core whose
+    last extent is 42. Close when the cost is measured and accepted or reduced.
+    See docs/logprobs-design.md.
+
+[ ] Re-measure scored-prefill throughput for DeepSeek V4.1 Flash TP4 with
+    requests that do not set echo. The measured 0.50x (K=0) and 0.37x (K=20)
+    ratios include Completions echo-array formatting.
+
+[ ] Decide whether default request parameters (thinking, reasoning effort,
+    sampling, output limit) get a configuration mechanism beyond
+    [server] thinking_token_budget. Close when cli-design.md specifies the keys
+    and precedence or states that none exist.
+
+[ ] Qualify one-process multi-context process images beyond two GPUs: four
+    ranks, graphs containing b12x spin-barrier collectives, and fixed-address
+    import of a shareable handle in a second process. See same-process-tp.md.
+
+[ ] Verify the gb202_pcie_tp4.json profile menus by independent replay on each
+    PCIe topology class, and add a procedure that regenerates the ladder files
+    in ignition/preparation/ladders/; the repository has none.
+
+[ ] Budget the SM120 TMA tile path's device reservation, about 3.6 GiB per
+    context when loaded, in the Helios memory plan, or establish that no
+    prepared b12x kernel loads that path. See runtime-core-design.md.
+
+[x] Deduplicate received CX7 peer rank companions into the shared model cache
+    blob store (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`).
+    Remaining Orbit pre-staging unification: allow peer serving receivers to
+    read rank data staged by `flare orbit push` through `helios/src/core/cache.rs`
+    instead of `flare-cli/src/core_cache.rs`. See core-format-design.md and orbit.md.
+
+[ ] Implement the recipe importer that validates a prepared-weight catalog and
+    the core rebuild command designed in runtime-core-design.md.
+
+[ ] Run the host offload isolation measurements for the memory tier and the
+    composite store with qualify/host_cache_isolation.py in
+    local-inference-lab/hyperflare-recipes. Every threshold in
+    prefix-cache-offload.md section 4 must hold before derived host-store
+    defaults are implemented.
+
+[ ] Qualify two Flare instances sharing a compressed pool namespace across
+    heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
+    instance and restore it through the other after arena release, comparing
+    with a raw restore.
+
+[ ] Qualify multi-host `--rank` local-disk compression (`--prefix-cache-disk`
+    + `--lossless-kv-compression cpu|gpu`) on a multi-host cluster; unit tests
+    cover sharded v4 store/fetch/truncate/agreement and mismatch rejection.
+
+[ ] Support `--lossless-kv-compression cpu|gpu` with multi-host `--rank` +
+    `--prefix-cache-pool` by building world-wide packed offers and teaching
+    `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
+    (currently rejected at startup in `selene/src/offload.rs`).
+
+[ ] Qualify pool-only host retention for ranks on separate hosts on live
+    multi-host GPUs. ModelRuntime::start and selene/src/offload/sharded.rs
+    now accept joined pool-only rank processes (covered by CPU tests); close
+    when a live multi-host pool-only launch serves and restores checkpoints.
+
+[ ] Decide whether durable Selene manager records are isolated by pool name. A
+    manager started with a different --name on the same --root recovers the
+    records under its own name (selene-manager/src/disk.rs). Close when the
+    name is bound into the stored scope with a recovery test, or the behavior
+    is specified as intended.
+
+[ ] Add a two-host data-channel procedure over TCP and TLS, with pass
+    conditions, to selene-manager/README.md; the suites in
+    selene-manager/tests/ use loopback only.
+
+[ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
+    Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
+    other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
+    Close each when preparation, export, native serving, signed-core
+    verification, and coordinated shutdown complete on that configuration.
+    See multi-host.md#roce-ring-and-chain-transport.
+
+[ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
+    and MTU 9000 on direct and switched DGX Spark fabrics before preferring
+    an MTU in flare doctor. Run the local preflight on Linux RTX Spark N1X
+    hardware and verify that hosts without a ConnectX-7 adapter skip it.
+    See cli-design.md#54-flare-doctor.
+
+[ ] Qualify x86_64 RoCE serving on RDMA hardware; its coverage is functional,
+    over Soft-RoCE. See multi-host.md.
+
+[ ] Decide whether flare orbit run passes the operator's --transfer-streams to
+    serving ranks. It passes 1 unless prestaging or fetching from a node other
+    than rank zero (flare-cli/src/orbit/controller.rs), while orbit.md gives a
+    default of 8.
+
+[ ] Decide whether the container runs under a UID absent from its user
+    database. Flare exits when the home directory cannot be resolved
+    (home_directory in flare/src/environment.rs), and the image defines only
+    UID 10001. See packaging-and-release.md#serving-container.
+
+[ ] Qualify the remaining Windows serving configurations on RTX Spark N1X:
+    concurrent generation, where Qwen3.8 27B requests can emit EOS early and
+    tests/server/test_scheduler.py does not pass in full; repeatable loading
+    of Linux-prepared cores, whose device reservations can fail with an
+    address collision; and format-4 and format-6 container loading. See
+    windows.md#serve-a-prepared-core.
+
+[ ] Qualify the selene test suite on Windows (cargo test --locked --release
+    --manifest-path selene/Cargo.toml) and investigate the cache read-ahead
+    test stalls on ARM64. See windows.md.
+
+[ ] Run the Helios release tests on Windows (cargo test --locked --release
+    --manifest-path helios/Cargo.toml --features runtime-core,server) to
+    qualify the full test suite on a Windows host.
+
+[ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
+    inference, flare-app.exe on a machine without the development environment,
+    transfer interruption, switching under load, accessibility, and recovery
+    from sleep or GPU reset. See flare-winui/README.md.
+
+[ ] Qualify WinUI Serving GPU selection on a host with two CUDA GPUs. Load a
+    single-GPU core on GPU 1, save a different selection while serving, reload,
+    and verify that execution and dashboard memory move to the selected GPU.
+    Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
+    to check device numbering, download selection, and compatibility filtering.
+
+[ ] Run .github/workflows/release.yml on GitHub-hosted runners through
+    workflow_dispatch; it has never run there. The run must establish that
+    ubuntu-24.04-arm provides Docker for the clean-container check, that both
+    Windows images provide the Visual Studio components, Windows SDK
+    10.0.26100.0, Clang, and winget that scripts/setup_windows.ps1 and
+    flare-winui/build.ps1 expect, that the x64 desktop links, and that a hosted
+    Windows session can open the desktop window. Close when one dispatched run
+    passes on all four runners. See packaging-and-release.md#binary-releases.
+
+[ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
+    Windows desktop archive redistributes the Windows App SDK and Visual C++
+    runtime files. Close when the project owner has approved the wording.
+
+[ ] Publish Debian packages with releases and update the APT repository from
+    them. release.yml builds no .deb, and no tracked tool builds or signs an
+    APT index. See packaging-and-release.md#debian-package.
+
+[ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
+    whose Jinja prompt skips a marker spelled by request text, with the gated
+    checkpoint tokenizer and prepared chat template; Muse Spark remains
+    inaccessible in this test environment. Close when Muse Spark has a
+    generation-prompt case and a continued-message case.
+
+[ ] Measure the latency and peak host memory of the extra encoding pass over a
+    prompt region that spells a control, on a GB10 (DGX Spark) host. Close when
+    a committed harness measures both against the headroom described at
+    Frontend::push_segment (helios/src/frontend/mod.rs) and the cost is accepted
+    or reduced.
+
+[ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
+    and read its pre-tokenizer for prefix-prepending Metaspace (see the test
+    header). Close when Muse Spark passes and does not use prefix-prepending
+    Metaspace, or loading rejects it.
+
+[ ] Qualify --row-shard-prefill on SM103 GPUs and remove the SM103 planning
+    refusal in ignition/planning.py once tensor-parallel export and native
+    serving pass on SM103.
+
+[ ] Qualify --row-shard-attention on SM121 and multi-host RoCE topologies, and
+    on SM103 GPUs alongside --row-shard-prefill. Close each target when
+    tensor-parallel export with replicated attention weights and native flare
+    run serving pass on that hardware and transport.
+
+[ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
+    in ignition/components/state.py row kernels.
+
+[ ] Measure the unresolved kernel-argument diagnostic on a four-GPU DeepSeek
+    V4.1 export (issue #266) and an eight-GPU W4A8 MoE export, recording
+    per-rank aligned occurrence and distinct-address counts. Close when both
+    exports have run on four-GPU and eight-GPU hardware and the per-rank
+    counts and printed per-kernel examples have been reviewed.

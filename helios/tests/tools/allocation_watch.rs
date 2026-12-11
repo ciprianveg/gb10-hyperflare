@@ -7,7 +7,7 @@
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
-    sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 type Handle = *mut c_void;
@@ -47,7 +47,7 @@ pub struct AllocationWatch {
     _library: libloading::Library,
     subscriber: Handle,
     unsubscribe: unsafe extern "C" fn(Handle) -> c_int,
-    calls: Arc<AtomicUsize>,
+    calls: Box<AtomicUsize>,
 }
 
 impl AllocationWatch {
@@ -62,7 +62,7 @@ impl AllocationWatch {
                 .get::<unsafe extern "C" fn(u32, Handle, c_int) -> c_int>(b"cuptiEnableDomain\0")?;
             let unsubscribe =
                 *library.get::<unsafe extern "C" fn(Handle) -> c_int>(b"cuptiUnsubscribe\0")?;
-            let calls = Arc::new(AtomicUsize::new(0));
+            let calls = Box::new(AtomicUsize::new(0));
             let mut subscriber = std::ptr::null_mut();
             assert_eq!(
                 subscribe(
@@ -84,10 +84,6 @@ impl AllocationWatch {
 
     pub fn count(&self) -> usize {
         self.calls.load(Ordering::Relaxed)
-    }
-
-    pub fn counter(&self) -> Arc<AtomicUsize> {
-        self.calls.clone()
     }
 }
 
