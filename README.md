@@ -23,10 +23,44 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 
 ~750 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
 
-**Context**: 2.1M tokens total KV capacity — 512K (524,288) tokens per request.
+**Context**: **4 concurrent streams x 524,288 tokens** (~2.1M aggregate KV capacity); a single
+stream may use the full 524,288. (v7 advertised 1,048,576 tokens per request at one stream's
+expense — see "What changed in v3".)
 
 **Long-context verification**: needle-in-a-haystack retrieval passed with a 386K-token
 prompt at 50% and 90% needle depth (unique passcode, greedy decoding, single request).
+
+## What changed in v3
+
+Serving-engine and core changes relative to v2 (v7 core, fixed NST3):
+
+1. **Packed prefill.** Compatible requests' prefill is packed into one execution; the core ships
+   packed-prefill graphs. This is what makes 524,288-token requests practical at four streams.
+2. **Prefill pipeline.** Compatible non-terminal prefill chunks pipeline across two execution
+   frames (on by default), improving TTFT under continuous load.
+3. **Acceptance calibration.** Global per-depth calibration (realized/predicted factor, clamp 4x,
+   weight cap 64), per-request calibration with a 128-token half-life shrunk to the global prior,
+   cross-lane order-statistic surplus estimation, and a curve cache. Verify width adapts to the
+   measured acceptance instead of a fixed geometric prior.
+4. **Lossless KV compression** (`ZKV1` CPU / `GKV1` GPU) available for prefix checkpoints at the
+   VRAM<->DRAM boundary (optional; off by default).
+5. **Prestaged rank cores** (`--prestaged`). Rank-local cores are verified instead of distributed,
+   which is what makes a 58-second restart possible on a 16-node cluster.
+6. **History drafts removed** (v7's `--history-drafts` policy is gone); one fewer draft source.
+7. **Graph catalog 84 vs 74** captured shapes (packed prefill plus the adaptive set).
+
+Measured against v7 with the same client, interleaved, per request:
+
+| dimension | v9 | v7 | delta |
+|---|---:|---:|---:|
+| prefill 8k (us/token, GPU) | 1430 | 1544 | -7.4% |
+| prefill 16k (us/token, GPU) | 1343 | 1452 | -7.4% |
+| decode, generic continuation 8k | 33.75 t/s | 31.45 t/s | +7.3% |
+| decode, code content (content2000) | 51 tok/s | 37.2 t/s | +38% |
+
+**Context trade, stated explicitly:** v7 advertised **1,048,576** tokens for a single request;
+v9 advertises **524,288** per request while serving **4 concurrent streams** (~2.1M aggregate).
+v3 is faster per token but halves single-stream context versus v7.
 
 ## Runtime binary
 
