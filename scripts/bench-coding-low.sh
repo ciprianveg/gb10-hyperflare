@@ -13,7 +13,7 @@
 # Usage:
 #   FLARE_BASE_URL=http://HEAD:8000/v1 FLARE_API_KEY=... ./scripts/bench-coding-low.sh
 #
-# Optional: FLARE_MODEL (default Kimi-K3.1-Pro), MAX_TOKENS (default 8000).
+# Optional: FLARE_MODEL (default Kimi-K3.1-Pro), MAX_TOKENS (default 12000).
 set -euo pipefail
 
 BASE_URL="${FLARE_BASE_URL:-http://127.0.0.1:8000/v1}"
