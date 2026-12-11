@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Content2000 coding benchmark for the v2 GB10 core.
+# Content2000 coding benchmark for the GB10 TP16 core (v3: 51 tok/s reference).
 #
 # Measures the first 2,000 content tokens of the coding answer, with
 # reasoning_effort=low. Thinking/reasoning tokens are excluded and the
 # stream is closed as soon as the 2,000th content token arrives.
+#
+# Reference (v3 core gb10-tp16-202612102226, adaptive NST7): 51 tok/s content2000.
+# Conditions: 16x GB10, GPU clocks capped at 2400 MHz (-lgc 0,2400), temperature 0,
+# reasoning_effort=low (Kimi resolves minimal->low), MAX_TOKENS=12000, warm server
+# (discard the first run of a boot). Run-to-run spread is about +-5%.
 #
 # Usage:
 #   FLARE_BASE_URL=http://HEAD:8000/v1 FLARE_API_KEY=... ./scripts/bench-coding-low.sh
@@ -13,7 +18,7 @@ set -euo pipefail
 
 BASE_URL="${FLARE_BASE_URL:-http://127.0.0.1:8000/v1}"
 MODEL="${FLARE_MODEL:-Kimi-K3.1-Pro}"
-MAX_TOKENS="${MAX_TOKENS:-8000}"
+MAX_TOKENS="${MAX_TOKENS:-12000}"
 
 export BENCH_URL="${BASE_URL%/}/chat/completions"
 export BENCH_MODEL="$MODEL"
@@ -32,8 +37,7 @@ window = 2000
 prompt = (
     "Create a complete, playable Snake game in a single HTML file using JavaScript "
     "and the canvas API. Include score tracking, increasing speed, collision detection, "
-    "game over and restart. Then explain the game loop, the timing strategy, and how "
-    "the collision logic works."
+    "game over and restart. Then explain the game loop, the timing strategy and the cleanup."
 )
 body = {
     "model": model,

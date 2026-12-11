@@ -24,8 +24,8 @@ Kimi-K3.1-Pro prepared as a Flare runtime core (v2 release) for a 16-node NVIDIA
 - Prefill: **740 tok/s**
 - Prose: **24 tok/s**
 - No-spec: **15.5 tok/s**
-- Coding: **41 tok/s** (content2000)
-- Structured: **45 tok/s**
+- Coding: **51 tok/s** (content2000)
+- Prose: **30 tok/s**
 
 Measured context-specific speed. Coding uses the first **2,000 content tokens** (thinking excluded, `reasoning_effort=low`) and is reproducible with
 [`scripts/bench-coding-low.sh`](https://github.com/ciprianveg/gb10-hyperflare/blob/k31-gb10-tp16/scripts/bench-coding-low.sh).

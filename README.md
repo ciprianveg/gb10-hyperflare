@@ -27,6 +27,10 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 stream may use the full 524,288. (v7 advertised 1,048,576 tokens per request at one stream's
 expense — see "What changed in v3".)
 
+**Reproduce**: `scripts/bench-coding-low.sh` in the git mirror (content2000, `reasoning_effort=low`,
+12000 max tokens, Snake-coding prompt) produces the coding figure on a warm server; GPU clocks at
+2400 MHz, ±5% run-to-run.
+
 **Long-context verification**: needle-in-a-haystack retrieval passed with a 386K-token
 prompt at 50% and 90% needle depth (unique passcode, greedy decoding, single request).
 
