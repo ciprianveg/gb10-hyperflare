@@ -55,8 +55,9 @@ llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-toke
 
 ## Concurrency (prose decode)
 
-llama-benchy 0.4.0, latency mode, four concurrent streams, adaptive NST7, 1,500-token
-generations, `pp=0` (decode-only; first-token latency 2.26 s):
+llama-benchy 0.4.0, latency mode, four concurrent streams, 1,500-token generations,
+`pp=0` (decode-only; first-token latency 2.26 s). Measured with adaptive NST7, i.e. before the
+adaptive NST6 default documented above:
 
 | C | aggregate tg t/s | per stream | peak |
 |---:|---:|---:|---:|
