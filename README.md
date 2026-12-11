@@ -105,7 +105,7 @@ HEAD node (the one others connect to), pick a rendezvous port (e.g. 29911):
 ```sh
 flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank 0 --rendezvous HEAD_IP:29911 --host 0.0.0.0 --port 8000 --gpus 0 --memory-limit=-2G \
-  --mtp-draft-tokens 7 --mtp-adaptive-verification
+  --mtp-draft-tokens 6 --mtp-adaptive-verification
 ```
 
 On each of the 15 PEER nodes (HEAD_IP = the head node's IP):
@@ -113,7 +113,7 @@ On each of the 15 PEER nodes (HEAD_IP = the head node's IP):
 ```sh
 flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
-  --mtp-draft-tokens 7 --mtp-adaptive-verification
+  --mtp-draft-tokens 6 --mtp-adaptive-verification
 ```
 
 with `--rank` 1..15, one rank per node. Rank 0 serves the OpenAI-compatible API
@@ -129,7 +129,7 @@ key fingerprint for review on first load. Accept it once on each node.
 
 For a fixed-depth policy, replace the two adaptive flags above with
 `--mtp-draft-tokens 3 --no-mtp-adaptive-verification --no-history-drafts` on
-every node. Adaptive NST7 is the measured default.
+every node. Adaptive NST6 is the measured default: at identical conditions it completes coding content in fewer rounds than NST7 (3.98 vs 4.05 tokens/round, 1,183 vs 1,353 rounds) and measured 51.3 vs 48.4 tok/s content2000.
 
 ## Optional: local rank staging (faster restarts)
 
@@ -144,7 +144,7 @@ cp -a /models/flare-cores/models/Kimi-K3.1-Pro/<core>/weights/tp16/rank-N  /var/
 ```sh
 flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
-  --prestaged --mtp-draft-tokens 7 --mtp-adaptive-verification
+  --prestaged --mtp-draft-tokens 6 --mtp-adaptive-verification
 ```
 ## Credits
 
