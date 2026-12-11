@@ -25,6 +25,9 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 
 **Context**: 2.1M tokens total KV capacity — 512K (524,288) tokens per request.
 
+**Long-context verification**: needle-in-a-haystack retrieval passed with a 386K-token
+prompt at 50% and 90% needle depth (unique passcode, greedy decoding, single request).
+
 ## Runtime binary
 
 Download `flare-linux-aarch64` from this repository and install it as `flare` on
@@ -68,22 +71,9 @@ on `:8000`.
 
 ### Publisher acceptance (first load)
 
-This core is signed by the **development** signer, not the production key:
-
-- signer: `local-development`
-- key fingerprint: `9e5c7111094d757f0fcfeda4a879f69c7b1df23286db8349277845fc8e514ce7`
-- profile: `publisher.json` at this repository's root (`--publisher-keys`)
-
-Pass the key once on first load on every node:
-
-```sh
-  --publisher-keys publisher.json \
-  --dangerously-approve-key 9e5c7111094d757f0fcfeda4a879f69c7b1df23286db8349277845fc8e514ce7 \
-  --dangerously-accept-publisher local-development
-```
-
-Without those flags flare refuses the core ("core signer is not a configured
-publisher").
+This core is signed with the production key. The signer is `ciprianv`; its public
+profile ships as `publisher.json` at this repository's root, and flare displays the
+key fingerprint for review on first load. Accept it once on each node.
 
 ## Run — optional fixed-NST3 speculation
 
@@ -106,13 +96,6 @@ flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
   --prestaged --mtp-draft-tokens 7 --mtp-adaptive-verification
 ```
-
-`--prestaged` means "rank-local cores are already present; verify them instead
-of distributing other ranks' files". Without it, a locally staged (or
-bind-mounted) rank set can fail the rank handshake with
-`Distribute rank cores over CX7: failed to fill whole buffer`. Staged boot on
-this cluster measures ~59 s versus ~14 min from NFS.
-
 ## Credits
 
 - **Model**: [moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) (base model) and [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) (the DSpark draft/preview checkpoint the speculative preparation builds on).
