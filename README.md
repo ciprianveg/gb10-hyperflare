@@ -21,7 +21,7 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 
 ## Performance
 
-~750 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
+~760 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
 
 **Context**: **4 concurrent streams x 524,288 tokens** (~2.1M aggregate KV capacity); a single
 stream may use the full 524,288. (v7 advertised 1,048,576 tokens per request at one stream's
@@ -29,6 +29,18 @@ expense — see "What changed in v3".)
 
 **Long-context verification**: needle-in-a-haystack retrieval passed with a 386K-token
 prompt at 50% and 90% needle depth (unique passcode, greedy decoding, single request).
+
+## Context depth scaling
+
+llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-token generations:
+
+| prompt tokens | TTFT | pp t/s | tg t/s (prose) |
+|---:|---:|---:|---:|
+| 16,000 | 21.19 s | 755.1 | 29.41 |
+| 32,000 | 41.94 s | 763.1 | 30.29 |
+| 64,000 | 87.01 s | 735.6 | 32.04 |
+| 100,000 | 138.94 s | 719.7 | 28.22 |
+| 200,000 | 299.76 s | 667.2 | 28.33 |
 
 ## What changed in v3
 
