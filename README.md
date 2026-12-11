@@ -21,7 +21,7 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 
 ## Performance
 
-~750 tok/s prefill; 51 tok/s coding.
+~750 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
 
 **Context**: 2.1M tokens total KV capacity — 512K (524,288) tokens per request.
 
