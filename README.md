@@ -53,6 +53,18 @@ llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-toke
 | 100,000 | 138.94 s | 719.7 | 28.22 |
 | 200,000 | 299.76 s | 667.2 | 28.33 |
 
+## Concurrency (prose decode)
+
+llama-benchy 0.4.0, latency mode, four concurrent streams, adaptive NST7, 1,500-token
+generations, `pp=0` (decode-only; first-token latency 2.26 s):
+
+| C | aggregate tg t/s | per stream | peak |
+|---:|---:|---:|---:|
+| 4 | **59.35** | ~14.8 | 77.0 |
+
+Aggregate prose decode is about 2x the single-stream rate (29-32 t/s in the table above) at four
+streams, while each stream sees roughly half of it.
+
 ## What changed in v3
 
 Serving-engine and core changes relative to v2 (v7 core, fixed NST3):
