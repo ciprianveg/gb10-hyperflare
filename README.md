@@ -87,10 +87,8 @@ Serving-engine and core changes relative to v2 (v7 core, fixed NST3):
    weight cap 64), per-request calibration with a 128-token half-life shrunk to the global prior,
    cross-lane order-statistic surplus estimation, and a curve cache. Verify width adapts to the
    measured acceptance instead of a fixed geometric prior.
-4. **Lossless KV compression** (`ZKV1` CPU / `GKV1` GPU) available for prefix checkpoints at the
-   VRAM<->DRAM boundary (optional; off by default).
-5. **History drafts removed** (v7's `--history-drafts` policy is gone); one fewer draft source.
-6. **Graph catalog 84 vs 74** captured shapes (packed prefill plus the adaptive set).
+4. **History drafts removed** (v7's `--history-drafts` policy is gone); one fewer draft source.
+5. **Graph catalog 84 vs 74** captured shapes (packed prefill plus the adaptive set).
 
 Measured against v7 with the same client, interleaved, per request:
 
