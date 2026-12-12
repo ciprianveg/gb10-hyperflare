@@ -89,10 +89,8 @@ Serving-engine and core changes relative to v2 (v7 core, fixed NST3):
    measured acceptance instead of a fixed geometric prior.
 4. **Lossless KV compression** (`ZKV1` CPU / `GKV1` GPU) available for prefix checkpoints at the
    VRAM<->DRAM boundary (optional; off by default).
-5. **Prestaged rank cores** (`--prestaged`). Rank-local cores are verified instead of distributed,
-   which is what makes a 58-second restart possible on a 16-node cluster.
-6. **History drafts removed** (v7's `--history-drafts` policy is gone); one fewer draft source.
-7. **Graph catalog 84 vs 74** captured shapes (packed prefill plus the adaptive set).
+5. **History drafts removed** (v7's `--history-drafts` policy is gone); one fewer draft source.
+6. **Graph catalog 84 vs 74** captured shapes (packed prefill plus the adaptive set).
 
 Measured against v7 with the same client, interleaved, per request:
 
