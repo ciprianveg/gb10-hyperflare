@@ -43,7 +43,8 @@ prompt at 50% and 90% needle depth (unique passcode, greedy decoding, single req
 
 ## Context depth scaling
 
-llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-token generations:
+llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-token generations.
+The 200k row is a later run with depth 1 at the 2300 MHz cap; the rows above were taken at 2400 MHz:
 
 | prompt tokens | TTFT | pp t/s | tg t/s (prose) |
 |---:|---:|---:|---:|
@@ -51,7 +52,7 @@ llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-toke
 | 32,000 | 41.94 s | 763.1 | 30.29 |
 | 64,000 | 87.01 s | 735.6 | 32.04 |
 | 100,000 | 138.94 s | 719.7 | 28.22 |
-| 200,000 | 299.76 s | 667.2 | 28.33 |
+| 200,000 | 294.40 s | 679.4 | 29.93 |
 
 ## Concurrency at four streams
 
