@@ -31,11 +31,11 @@ round (3.98 vs 4.05 tokens/round) but 1,183 vs 1,353 rounds for the same content
 draft slot cost more than it accepted. Prefill and prose figures were taken at a 2400 MHz cap.
 
 **Context**: **4 concurrent streams x 524,288 tokens** (~2.1M aggregate KV capacity); a single
-stream may use the full 524,288. (v2 advertised 1,048,576 tokens per request at one stream's
+stream may use the full 524,288. Size KV deterministically with `--kv-cache-limit concurrency` (4 × 524,288 = 2,097,152 tokens, 2048 pages); without it the runtime fills whatever memory is free, so the budget — and idle host RAM — vary from boot to boot. (v2 advertised 1,048,576 tokens per request at one stream's
 expense — see "What changed in v3".)
 
 **Reproduce**: `scripts/bench-coding-low.sh` in the git mirror (content2000, `reasoning_effort=low`,
-12000 max tokens, Snake-coding prompt) with `--mtp-draft-tokens 6 --mtp-adaptive-verification` and
+12000 max tokens, Snake-coding prompt) with `--kv-cache-limit concurrency --mtp-draft-tokens 6 --mtp-adaptive-verification` and
 GPU clocks capped at 2300 MHz. Discard the first run of a boot; run-to-run spread is about ±5%.
 
 **Long-context verification**: needle-in-a-haystack retrieval passed with a 386K-token
@@ -130,7 +130,7 @@ HEAD node (the one others connect to), pick a rendezvous port (e.g. 29911):
 ```sh
 flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank 0 --rendezvous HEAD_IP:29911 --host 0.0.0.0 --port 8000 --gpus 0 --memory-limit=-2G \
-  --mtp-draft-tokens 6 --mtp-adaptive-verification
+  --kv-cache-limit concurrency --mtp-draft-tokens 6 --mtp-adaptive-verification
 ```
 
 On each of the 15 PEER nodes (HEAD_IP = the head node's IP):
@@ -138,7 +138,7 @@ On each of the 15 PEER nodes (HEAD_IP = the head node's IP):
 ```sh
 flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
-  --mtp-draft-tokens 6 --mtp-adaptive-verification
+  --kv-cache-limit concurrency --mtp-draft-tokens 6 --mtp-adaptive-verification
 ```
 
 with `--rank` 1..15, one rank per node. Rank 0 serves the OpenAI-compatible API
@@ -169,7 +169,7 @@ cp -a /models/flare-cores/models/Kimi-K3.1-Pro/<core>/weights/tp16/rank-N  /var/
 ```sh
 flare run ciprianv/kimi-k3.1-pro-dspark-flare-gb10-tp16 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
-  --prestaged --mtp-draft-tokens 6 --mtp-adaptive-verification
+  --prestaged --kv-cache-limit concurrency --mtp-draft-tokens 6 --mtp-adaptive-verification
 ```
 ## Credits
 
