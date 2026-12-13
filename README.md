@@ -16,6 +16,9 @@ pipeline_tag: text-generation
 
 # Kimi-K3.1-Pro — Flare runtime for 16x DGX Spark GB10 (TP16 over RoCE)
 
+> **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
+
+
 Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 (GB10 / SM121) cluster serving tensor-parallel 16 over the RoCE fabric.
 
