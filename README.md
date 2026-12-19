@@ -24,7 +24,7 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 
 ## Performance
 
-~800 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
+~890 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
 
 Measured configuration for the coding figure: **adaptive NST6** (`--mtp-draft-tokens 6
 --mtp-adaptive-verification`), GPU clocks capped at **2300 MHz** (`nvidia-smi -lgc 0,2300`),
