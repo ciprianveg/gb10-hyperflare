@@ -24,14 +24,14 @@ Kimi-K3.1-Pro prepared as a Flare runtime core for a 16-node NVIDIA DGX Spark
 
 ## Performance
 
-~760 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
+~800 tok/s prefill; 51 tok/s coding; 30 tok/s prose.
 
 Measured configuration for the coding figure: **adaptive NST6** (`--mtp-draft-tokens 6
 --mtp-adaptive-verification`), GPU clocks capped at **2300 MHz** (`nvidia-smi -lgc 0,2300`),
 `content-bench code 12000`, thinking excluded (content2000), warm server: **51.26 tok/s**.
 At the same cap the previous adaptive NST7 default measured 48.40 tok/s — same acceptance per
 round (3.98 vs 4.05 tokens/round) but 1,183 vs 1,353 rounds for the same content, i.e. the 7th
-draft slot cost more than it accepted. Prefill and prose figures were taken at a 2400 MHz cap.
+draft slot cost more than it accepted. Prefill and prose figures are in the v4 depth table below.
 
 **Context**: **4 concurrent streams x 524,288 tokens** (~2.1M aggregate KV capacity); a single
 stream may use the full 524,288. Size KV deterministically with `--kv-cache-limit concurrency` (4 × 524,288 = 2,097,152 tokens, 2048 pages); without it the runtime fills whatever memory is free, so the budget — and idle host RAM — vary from boot to boot. (v2 advertised 1,048,576 tokens per request at one stream's
@@ -46,16 +46,17 @@ prompt at 50% and 90% needle depth (unique passcode, greedy decoding, single req
 
 ## Context depth scaling
 
-llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-token generations.
-The 200k row is a later run with depth 1 at the 2300 MHz cap; the rows above were taken at 2400 MHz:
+llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-token prose generations, measured with the v4 binary:
 
 | prompt tokens | TTFT | pp t/s | tg t/s (prose) |
 |---:|---:|---:|---:|
-| 16,000 | 21.19 s | 755.1 | 29.41 |
-| 32,000 | 41.94 s | 763.1 | 30.29 |
-| 64,000 | 87.01 s | 735.6 | 32.04 |
-| 100,000 | 138.94 s | 719.7 | 28.22 |
-| 200,000 | 294.40 s | 679.4 | 29.93 |
+| 16,000 | 17.99 s | 889.6 | 34.53 |
+| 32,000 | 36.46 s | 877.7 | 31.68 |
+| 64,000 | 76.61 s | 835.4 | 30.76 |
+| 100,000 | 120.00 s | 833.4 | 32.24 |
+| 200,000 | 249.61 s | 801.3 | 29.19 |
+
+**Prefill at 200k: +17.9 % vs v3.**
 
 ## Concurrency at four streams
 
