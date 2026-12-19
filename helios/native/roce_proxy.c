@@ -240,6 +240,20 @@ typedef struct {
   uint64_t ns;
   uint64_t bytes;
 } roce_kind_stats_t;
+enum {
+  ROCE_WAIT_READY = 0,
+  ROCE_WAIT_PAIR_CONVOY,
+  ROCE_WAIT_OUTGOING,
+  ROCE_WAIT_INCOMING,
+  ROCE_WAIT_CHUNK_TAIL,
+  ROCE_WAIT_PIPE_RELEASE,
+  ROCE_WAIT_CREDIT,
+  ROCE_WAIT_SLOTS
+};
+typedef struct {
+  uint64_t calls;
+  uint64_t ns;
+} roce_wait_stats_t;
 // Keep the six established slots stable; append upstream control kinds 5-9.
 #define ROCE_KIND_SLOTS 11
 // Selected-records staging floor: index-history windows stay far below it.
@@ -409,6 +423,8 @@ typedef struct {
   uint64_t writes_completed;
   // Report-only per-op-kind accounting; see roce_kind_stats_t.
   roce_kind_stats_t kind_stats[ROCE_KIND_SLOTS];
+  int collect_wait_stats;
+  roce_wait_stats_t wait_stats[ROCE_WAIT_SLOTS];
   uint8_t* ring;
   int ring_open;  // the ring is a line: no link between rank 0 and rank world - 1
   struct ibv_mr* ring_mr[ROCE_MAX_HCAS];
@@ -437,6 +453,11 @@ typedef struct {
   uint8_t hairpin_peer[ROCE_MAX_PEERS];
   char err[512];
 } roce_ctx_t;
+
+static void roce_wait_note(roce_ctx_t* c, int kind, uint64_t ns) {
+  c->wait_stats[kind].calls += 1;
+  c->wait_stats[kind].ns += ns;
+}
 
 static int drain_all(roce_ctx_t* c);
 static int ring_complete(roce_ctx_t* c, int src, int rail, int slot);
@@ -2032,6 +2053,7 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
   uint32_t ag = (phases & PIPE_PHASE_AG) ? 0 : chunks;
   int peer_waves = phases == (PIPE_PHASE_RS | PIPE_PHASE_AG) &&
                    c->ring == NULL && !c->ring_open && !c->relay;
+  // Two entries select RS and AG phases; each phase has ROCE_PEER_WAVE_WIDTH independent slots.
   roce_peer_wave_t wave[2] = {{.wave = 1}, {.wave = 1}};
   uint32_t forwarded[ROCE_MAX_PEERS];
   int forwarding = 0;  // relayed sources with chunks still to forward
@@ -2045,6 +2067,10 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
   uint64_t idle = 0;
   while (rs < chunks || ag < chunks || forwarding > 0) {
     int posted = 0;
+    uint64_t wait_started = c->collect_wait_stats ? roce_now_ns() : 0;
+    int credit_waiting = credit != 0;
+    int wait_ready = 0, wait_pair_convoy = 0, wait_outgoing = 0, wait_incoming = 0;
+    int wait_chunk_tail = 0;
     if (peer_waves && drain_all(c) != 0) {
       return -1;
     }
@@ -2057,31 +2083,66 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
         if (cursor->chunk == chunks) {
           continue;
         }
-        int peer = roce_peer_wave_dest(c->rank, c->world, cursor->wave);
-        int source = roce_peer_wave_source(c->rank, c->world, cursor->wave);
-        int incoming = cursor->posted ?
-            pipe_peer_chunk_reached(c, seq, phase, source, cursor->chunk) : 0;
-        int completed = cursor->posted ?
-            pipe_peer_chunk_completed(c, peer, cursor->chunk) : 0;
+        int outstanding = roce_peer_wave_outstanding(cursor);
         uint32_t ready = __atomic_load_n(
             &ctrl[(phase == 0 ? CTRL_READY_RS : CTRL_READY_AG) + cursor->chunk], __ATOMIC_ACQUIRE);
-        int action = roce_peer_wave_step(cursor, c->world, seq, ready,
-            (credit & (phase == 0 ? CREDIT_RS : CREDIT_AG)) != 0, completed, incoming,
-            ctrl[CTRL_ERROR], atomic_load_explicit(&c->running, memory_order_relaxed));
-        if (action < 0) {
-          snprintf(c->err, sizeof(c->err),
-                   "two-shot peer wave op %u abandoned: action %d, kernel error %u",
-                   seq, action, ctrl[CTRL_ERROR]);
-          return -1;
+        if (cursor->wave < (uint32_t)c->world && outstanding < ROCE_PEER_WAVE_WIDTH &&
+            ready != seq) {
+          wait_ready = 1;
         }
-        if (action == ROCE_WAVE_POST) {
-          if (post_pipe_chunk_peer(c, seq, phase, cursor->chunk, total, chunk_packs, peer) != 0) {
+        if (cursor->wave == (uint32_t)c->world && cursor->posted != 0) {
+          wait_chunk_tail = 1;
+          if (outstanding < ROCE_PEER_WAVE_WIDTH) {
+            wait_pair_convoy = 1;
+          }
+        }
+        for (;;) {
+          int outgoing[ROCE_PEER_WAVE_WIDTH] = {0};
+          int incoming[ROCE_PEER_WAVE_WIDTH] = {0};
+          for (int slot = 0; slot < ROCE_PEER_WAVE_WIDTH; slot++) {
+            if ((cursor->posted & (1u << slot)) == 0) {
+              continue;
+            }
+            uint32_t peer_wave = cursor->slot_wave[slot];
+            int peer = roce_peer_wave_dest(c->rank, c->world, peer_wave);
+            int source = roce_peer_wave_source(c->rank, c->world, peer_wave);
+            incoming[slot] = pipe_peer_chunk_reached(c, seq, phase, source, cursor->chunk);
+            outgoing[slot] = pipe_peer_chunk_completed(c, peer, cursor->chunk);
+            if (!outgoing[slot]) {
+              wait_outgoing = 1;
+            } else if (incoming[slot] == 0) {
+              wait_incoming = 1;
+            }
+          }
+          ready = __atomic_load_n(
+              &ctrl[(phase == 0 ? CTRL_READY_RS : CTRL_READY_AG) + cursor->chunk], __ATOMIC_ACQUIRE);
+          int action = roce_peer_wave_step(cursor, c->world, seq, ready,
+              (credit & (phase == 0 ? CREDIT_RS : CREDIT_AG)) != 0, outgoing, incoming,
+              ctrl[CTRL_ERROR], atomic_load_explicit(&c->running, memory_order_relaxed));
+          if (action < 0) {
+            snprintf(c->err, sizeof(c->err),
+                     "two-shot peer wave op %u abandoned: action %d, kernel error %u",
+                     seq, action, ctrl[CTRL_ERROR]);
             return -1;
           }
-          cursor->posted = 1;
-          posted = 1;
-        } else if (action == ROCE_WAVE_ADVANCED) {
-          posted = 1;
+          if (action == ROCE_WAVE_POST) {
+            int slot = roce_peer_wave_next_slot(cursor);
+            int peer = roce_peer_wave_dest(c->rank, c->world, cursor->wave);
+            if (post_pipe_chunk_peer(c, seq, phase, cursor->chunk, total, chunk_packs, peer) != 0) {
+              return -1;
+            }
+            roce_peer_wave_mark_posted(cursor, slot);
+            posted = 1;
+            continue;
+          }
+          if (action == ROCE_WAVE_RETIRED || action == ROCE_WAVE_ADVANCED) {
+            posted = 1;
+            if (action == ROCE_WAVE_ADVANCED && cursor->chunk == chunks) {
+              break;
+            }
+            continue;
+          }
+          break;
         }
       }
       rs = wave[0].chunk;
@@ -2115,6 +2176,16 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
         posted = 1;
       }
     }
+    if (c->collect_wait_stats) {
+      uint64_t elapsed = roce_now_ns() - wait_started;
+      // Pass-level samples overlap and are not additive. Outgoing masks incoming per slot.
+      if (wait_ready) roce_wait_note(c, ROCE_WAIT_READY, elapsed);
+      if (wait_pair_convoy) roce_wait_note(c, ROCE_WAIT_PAIR_CONVOY, elapsed);
+      if (wait_outgoing) roce_wait_note(c, ROCE_WAIT_OUTGOING, elapsed);
+      if (wait_incoming) roce_wait_note(c, ROCE_WAIT_INCOMING, elapsed);
+      if (wait_chunk_tail) roce_wait_note(c, ROCE_WAIT_CHUNK_TAIL, elapsed);
+      if (credit_waiting) roce_wait_note(c, ROCE_WAIT_CREDIT, elapsed);
+    }
     if (posted) {
       if (c->ring != NULL && drain_all(c) != 0) {
         return -1;
@@ -2138,7 +2209,12 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
       }
     }
   }
-  return pipe_op_release(c, seq, "two-shot");
+  uint64_t release_started = c->collect_wait_stats ? roce_now_ns() : 0;
+  int rc = pipe_op_release(c, seq, "two-shot");
+  if (c->collect_wait_stats) {
+    roce_wait_note(c, ROCE_WAIT_PIPE_RELEASE, roce_now_ns() - release_started);
+  }
+  return rc;
 }
 
 static inline void ring_dir_shard_bounds(const roce_ctx_t* c, int dir, int shard, uint32_t total,
@@ -2483,6 +2559,9 @@ static int run_varlen_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t 
 static const char* roce_stat_names[ROCE_KIND_SLOTS] = {
     "oneshot", "twoshot", "reduce-scatter", "gather-shards", "varlen-records",
     "varlen-history", "ring2-step1", "ring2-step2", "ring-rs", "ring-ag", "ring-rsag"};
+static const char* roce_wait_names[ROCE_WAIT_SLOTS] = {
+    "ready-wait", "pair-convoy", "outgoing-wait", "incoming-wait", "chunk-tail",
+    "pipe-release", "credit-wait"};
 
 // Stall beacon (report-only): one line snapshotting the collective pipeline — doorbell vs last
 // posted sequence, every in-flight op's kind/size/wait-age/staged progress, the estimated
@@ -2592,7 +2671,9 @@ static void* proxy_main(void* arg) {
       report_interval_ns = (uint64_t)(seconds * 1e9);
     }
   }
+  c->collect_wait_stats = report_interval_ns != 0;
   uint64_t report_window[3 * ROCE_KIND_SLOTS] = {0};
+  uint64_t report_wait_window[2 * ROCE_WAIT_SLOTS] = {0};
   uint64_t report_started = roce_now_ns();
   uint64_t report_ticks = 0;
   // Beacon layer/part estimate: the selected-records exchanges run one per part per DSA
@@ -2642,6 +2723,16 @@ static void* proxy_main(void* arg) {
           report_window[3 * k] = c->kind_stats[k].ops;
           report_window[3 * k + 1] = c->kind_stats[k].ns;
           report_window[3 * k + 2] = c->kind_stats[k].bytes;
+        }
+        for (int k = 0; k < ROCE_WAIT_SLOTS; k++) {
+          uint64_t calls = c->wait_stats[k].calls - report_wait_window[2 * k];
+          uint64_t nanos = c->wait_stats[k].ns - report_wait_window[2 * k + 1];
+          if (calls != 0) {
+            fprintf(stderr, " %s %llu samples %.3fs", roce_wait_names[k],
+                    (unsigned long long)calls, (double)nanos / 1e9);
+          }
+          report_wait_window[2 * k] = c->wait_stats[k].calls;
+          report_wait_window[2 * k + 1] = c->wait_stats[k].ns;
         }
         fputc('\n', stderr);
         fflush(stderr);

@@ -78,6 +78,16 @@ four concurrent streams:
 At four streams the box delivers about 2x a single stream's prose rate and about 1.7x its coding
 rate, while each stream sees roughly half (prose) to 40 % (coding) of solo speed.
 
+## What changed in v4 (binary-only)
+
+v4 keeps the v3 core unchanged and updates only the serving binary. Against v3, the host-proxy transport adds three prefill scheduling wins at 200k context:
+
+1. **Bounded two-wave peer-wave admission** — **+12.5 % prefill at 200k**
+2. **Sliding two-wave admission** — **+3.3 % prefill at 200k**
+3. **Width-3 bounded sliding waves** — **+2.2 % prefill at 200k**
+
+No generation-speed claim. No core re-download is needed: install the updated `flare-linux-aarch64` on all 16 nodes and restart; existing v3 launch commands are unchanged.
+
 ## What changed in v3
 
 Serving-engine and core changes relative to the v2 core (fixed NST3):
@@ -108,13 +118,23 @@ v3 is faster per token but halves single-stream context versus v2.
 
 ## Runtime binary
 
-Download `flare-linux-aarch64` from this repository and install it as `flare` on
+Download `flare-linux-aarch64` (v4) from this repository and install it as `flare` on
 **every one of the 16 nodes** (`chmod +x flare-linux-aarch64 && sudo cp flare-linux-aarch64 /usr/local/bin/flare`).
 DGX Spark / GB10 is aarch64. It carries the GB10 TP16 transport customizations
 this core requires — upstream flare binaries fail trust verification or
 transport connection against this core. The exact serving source this binary was
 built from: `github.com/ciprianveg/gb10-hyperflare` branch `k31-gb10-tp16`
-(release commit for v3).
+(tag `v4`; v4 is a binary-only update over the v3 core).
+
+To build or use the new v4 binary from git:
+
+```sh
+git clone --branch k31-gb10-tp16 https://github.com/ciprianveg/gb10-hyperflare.git
+cd gb10-hyperflare
+git checkout v4
+cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --features roce --bin flare
+# install target/release/flare as /usr/local/bin/flare on all 16 nodes
+```
 
 ## Download
 
