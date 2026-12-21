@@ -137,6 +137,40 @@ cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --featur
 # install target/release/flare as /usr/local/bin/flare on all 16 nodes
 ```
 
+## RoCE rail requirement
+
+The published core in this repository was exported on a **dual-rail** RoCE
+fabric. The rail count is compiled into the core's captured RoCE flag indexing,
+so this core requires **two rails per peer** for both the TP16 and DCP8
+communicators. Do not deploy it on a single-rail cluster and do not try to force
+it to one rail with `B12X_ROCE_MAX_RAILS=1`: the core and native topology will
+disagree (transport failures such as `ROCE_WAVE_POISONED`, collective timeouts,
+or `/health` returning 200 while the prepared model runtime is unavailable).
+
+### Single-rail clusters
+
+Single rail is supported by the runtime, but only with a **single-rail-exported
+core** (`rails=1` captured at preparation):
+
+1. Re-run the preparation/export on a one-rail topology, exposing exactly one
+   active HCA/rail on every rank during preparation (in our preparation stack,
+   set `B12X_ROCE_HCA=<single-active-hca>`), and confirm the export logs report
+   one rail. Sign and publish that core with your own release keys; do not reuse
+   this dual-rail core.
+2. Serve that single-rail core with one-rail native topology on every rank. If
+   multiple RDMA devices are visible, cap the topology on every rank:
+   ```sh
+   B12X_ROCE_MAX_RAILS=1 flare run <your-single-rail-core> ...
+   ```
+   Confirm the boot logs report `rails=1` / `1 rails per peer`. Check readiness
+   with a successful 1-token completion, not only `/health`.
+3. Keep the core's captured rail count and the serving topology identical;
+   changing rail count requires recapturing the core.
+
+No second serving binary is required for this fork: the same binary supports
+both 1- and 2-rail topologies. A binary that predates
+`B12X_ROCE_MAX_RAILS`/one-rail topology support must be rebuilt.
+
 ## Download
 
 ```sh
