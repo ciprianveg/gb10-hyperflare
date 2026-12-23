@@ -615,13 +615,54 @@ def test_stop_sequence_and_observations(clients):
 
 def test_unsupported_features_and_error_shapes(clients):
     _, _, http = clients
-    for extra in [{"store": True}, {"previous_response_id": "r"}, {"tool_choice": {"type": "function", "name": "lookup"}}, {"tools": [{"type": "function", **FUNCTION, "strict": True}]}]:
+    for extra in [{"background": True}, {"previous_response_id": "r"}, {"tool_choice": {"type": "function", "name": "lookup"}}, {"tools": [{"type": "function", **FUNCTION, "strict": True}]}]:
         response = http.post("/v1/responses", json={"input": "x", **extra})
         assert response.status_code == 400 and response.json()["error"]["type"] == "invalid_request_error"
     response = http.post("/v1/messages", content=b"{", headers={"anthropic-version": "2023-06-01"})
     assert response.status_code == 400 and response.json()["type"] == "error"
     assert http.get("/v1/responses", headers={"Upgrade": "websocket", "Connection": "Upgrade"}).status_code == 400
     assert http.post("/v1/completions", json={"prompt": "x", "n": 100000}).status_code == 400
+
+
+def test_responses_agent_message(clients):
+    _, _, http = clients
+    response = http.post(
+        "/v1/responses",
+        json={
+            "model": "local",
+            "input": [{
+                "type": "agent_message",
+                "id": "amsg_1",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [{
+                    "type": "input_text",
+                    "text": "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nReply with OK.",
+                }],
+            }],
+            "max_output_tokens": 16,
+            **EXTRA,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] in {"completed", "incomplete"}
+    encrypted = http.post(
+        "/v1/responses",
+        json={
+            "model": "local",
+            "input": [{
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"},
+                ],
+            }],
+        },
+    )
+    assert encrypted.status_code == 400
+    assert encrypted.json()["error"]["code"] == "unsupported_feature"
 
 
 @pytest.mark.parametrize("temperature", [0., -0.])

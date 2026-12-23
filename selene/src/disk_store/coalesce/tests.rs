@@ -304,18 +304,18 @@ fn write_record_for_layout(
     header: &mut Header,
     seed: u8,
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let page_bytes = header.page_record_bytes() as usize;
-    let row_bytes = header.row_record_bytes() as usize;
+    let page_bytes = header.stored_page_bytes() as usize;
+    let row_bytes = header.stored_row_bytes() as usize;
     let tail = header.tail_pages as usize;
     let pages: Vec<Vec<u8>> = (0..tail)
         .map(|p| {
             (0..page_bytes)
-                .map(|i| (i * 3 + p + seed as usize) as u8)
+                .map(|i| (i * 3 + (i >> 12) + p + seed as usize) as u8)
                 .collect()
         })
         .collect();
     let row: Vec<u8> = (0..row_bytes)
-        .map(|i| (i + seed as usize) as u8)
+        .map(|i| (i + (i >> 12) + seed as usize) as u8)
         .collect();
     header.row_checksum = record::checksum(&row);
     let mut file = vec![0u8; header.length_with_row() as usize];
@@ -671,6 +671,185 @@ fn aligned_windows_align_to_window_boundaries_for_device_coalescing() {
     );
     assert!(plan_windows([], true).is_empty());
     assert!(plan_windows([(0, 0, false)], true).is_empty());
+}
+
+#[test]
+fn raw_fetch_rejects_incompatible_destinations_before_open() {
+    let geometry = vec![rank(PAGE_TOKENS, &[("kv", 4096)], 4096); 2];
+    let layout = Layout::new(&geometry).unwrap();
+    let mut root = header(&geometry, &history(128), 128, None);
+    let replication = record::Replication {
+        pages: true,
+        row: true,
+    };
+    root.set_replication(replication).unwrap();
+    let ticket = InboundTicket {
+        key: root.key,
+        pages: pages(0..2),
+        slot: StateSlotId(1),
+    };
+    let mut empty = root.clone();
+    empty.ranks.clear();
+    let mut wide = root.clone();
+    for rank in &mut wide.ranks {
+        rank.planes[0] *= 2;
+    }
+    wide.set_replication(replication).unwrap();
+    let mut long_row = root.clone();
+    for rank in &mut long_row.ranks {
+        rank.row_bytes *= 3;
+    }
+    let bytes = layout.page_record_bytes;
+    for (bad, slot_bytes, reason) in [
+        (empty, bytes, "raw fetch geometry"),
+        (wide, bytes, "raw fetch geometry"),
+        (long_row, bytes, "raw fetch geometry"),
+        (root.clone(), bytes / 2, "slot sizes"),
+    ] {
+        let pool = SlabPool::new(slot_bytes, 4, 4).unwrap();
+        let (copier, _) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let mut staged = Staged::new(
+            Some(pool.clone()),
+            copier,
+            DiskThread::start("reject-raw").unwrap(),
+        );
+        let segment = |header, row| FetchSegment {
+            path: record::file_name(&root.key).into(),
+            header,
+            first_page: u32::from(row),
+            pages: 1,
+            row,
+        };
+        let plan = vec![segment(root.clone(), false), segment(bad, true)];
+        let err = staged.fetch(JobId(1), plan, &ticket).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(staged.disk_opens(), 0);
+        assert_eq!(pool.free_slots(), 4);
+        assert!(settled(&staged));
+        staged.close().unwrap();
+    }
+}
+
+#[test]
+fn replicated_restores_prefetch_four_suffixes_in_fragmented_intake() {
+    // Each suffix has 61 pages and a row of nine page shares. Compare the
+    // physical occupancy before polling, so disk speed cannot affect the count.
+    for (pages, row, slots_per_window, queued) in [
+        (true, true, 19, 4),
+        (true, false, 25, 3),
+        (false, true, 64, 1),
+        (false, false, 70, 1),
+    ] {
+        check_intake(record::Replication { pages, row }, slots_per_window, queued);
+    }
+}
+
+fn check_intake(replication: record::Replication, slots_per_window: usize, queued: usize) {
+    let Some(directory) = test_directory("disk-store", "replica-intake") else {
+        return;
+    };
+    const RANKS: usize = 4;
+    const SKIP: usize = 3;
+    const REQUESTS: usize = 4;
+    const ROW_BLOCKS: usize = 9;
+    let geometry = vec![rank(PAGE_TOKENS, &[("kv", 4096)], ROW_BLOCKS as u64 * 4096); RANKS];
+    let layout = Layout::new(&geometry).unwrap();
+    let mut inputs = Vec::new();
+    for seed in 1..=REQUESTS {
+        let mut h = PrefixHistory::new(IDENTITY);
+        h.append(
+            &vec![seed as u32; WINDOW_PAGES * PAGE_TOKENS as usize + 1],
+            &[],
+        )
+        .unwrap();
+        let mut root = header(&geometry, &h, h.token_count(), None);
+        root.set_replication(replication).unwrap();
+        let (stored, row) = write_record_for_layout(&directory, &mut root, seed as u8);
+        inputs.push((h, stored, row));
+    }
+    let guard = record::DirectoryLock::acquire(&directory).unwrap();
+    let records = record::scan(
+        &guard,
+        &IDENTITY,
+        &FINGERPRINT,
+        PAGE_TOKENS,
+        &record::rank_sizes(&geometry),
+    )
+    .unwrap();
+    // Alternate occupied and free slots so crossing a slot boundary cannot
+    // rely on the next allocation being physically adjacent.
+    let budget = 76;
+    let pool = SlabPool::new(layout.page_record_bytes, 2 * budget, budget).unwrap();
+    let slots = pool.allocate(2 * budget).unwrap();
+    pool.release(slots.iter().step_by(2).copied());
+    let (inner, gpu) = SimulatedGpu::shared_mapped(&geometry).unwrap();
+    let gates = GatedCopier::wrap(inner, layout, true);
+    let mut store = DiskStore::new(
+        guard,
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geometry,
+        records,
+        Box::new(Staged::new(
+            Some(pool.clone()),
+            gates.copier,
+            DiskThread::start("replica-intake").unwrap(),
+        )),
+    )
+    .unwrap();
+    for (i, (h, _, _)) in inputs.iter().enumerate() {
+        let hit = store
+            .lookup(h, SKIP as u64 * PAGE_TOKENS, u64::MAX)
+            .unwrap();
+        let base = (i * WINDOW_PAGES) as u32;
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: pages(base + SKIP as u32..base + WINDOW_PAGES as u32),
+            slot: StateSlotId(i as u32 + 1),
+        };
+        store.fetch(hit, ticket).unwrap();
+    }
+    let reads = store.transport_mut().staged().unwrap().disk_window_reads();
+    let used = budget - pool.free_slots();
+    eprintln!("raw restore {replication:?}: {reads} windows, {used}/{budget} staging slots");
+    assert_eq!((reads, used), (queued as u64, queued * slots_per_window));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut events = Vec::new();
+    while gates.held_in.lock().unwrap().len() < queued {
+        assert!(Instant::now() < deadline);
+        store.poll(&mut events).unwrap();
+        assert!(events.is_empty(), "{events:?}");
+        std::thread::yield_now();
+    }
+    assert_eq!(pool.free_slots(), budget - used);
+    assert!(store.index().nodes().all(|node| node.pinned()));
+    *gates.hold_in.lock().unwrap() = false;
+    let (_, pages, row) = &inputs[0];
+    let payload = ((pages.len() - SKIP) * pages[0].len() + row.len()) as u64;
+    for event in poll_all_fetches(&mut store, REQUESTS, deadline) {
+        assert!(matches!(event, StoreEvent::Fetched { result: Ok(n), .. } if n == payload));
+    }
+    assert_eq!(pool.free_slots(), budget);
+    assert!(store.index().nodes().all(|node| !node.pinned()));
+    assert!(settled(store.transport_mut().staged().unwrap()));
+    let check = |actual: &[u8], stored: &[u8], replicated: bool| {
+        let copies = if replicated { RANKS } else { 1 };
+        assert_eq!(actual.len(), stored.len() * copies);
+        assert!(actual.chunks_exact(stored.len()).all(|part| part == stored));
+    };
+    for (i, (_, stored, row)) in inputs.iter().enumerate() {
+        for (p, expected) in stored.iter().enumerate().skip(SKIP) {
+            let id = (i * WINDOW_PAGES + p) as u32;
+            check(&gpu.pages.lock().unwrap()[&id], expected, replication.pages);
+        }
+        let slot = i as u32 + 1;
+        check(&gpu.rows.lock().unwrap()[&slot], row, replication.row);
+    }
+    pool.release(slots.into_iter().skip(1).step_by(2));
+    store.close().unwrap();
+    drop(store);
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1753,7 +1932,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     let req3_started = Instant::now();
     let key3 = submit_branch(&mut store, 2, 3);
     assert!(store.inbound[&JobId(3)].rode_preexisting);
-    store.inbound_rate.age(Duration::from_secs(100));
+    store.inbound_rate.age(Duration::from_secs(300));
     assert_eq!(store.stats().inbound_rate, INITIAL_STAGED_DISK_RATE);
 
     wait_until(req2_started, slow_hold);
@@ -1766,9 +1945,15 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     );
 
     // 3. Mid-stream slowdown during the unbroken overlapping stream: Req 3 and
-    //    Req 4 (both rode_preexisting = true) slow down to >= 200 ms, pushing the
-    //    3-sample median down so worth_fetching rejects against a 100 ms prefill.
-    let slower_hold = Duration::from_millis(200);
+    //    Req 4 (both rode_preexisting = true) slow down to >= slower_hold, pushing
+    //    the 3-sample median down so worth_fetching rejects against a 100 ms prefill.
+    //    Windows uses a wider hold so an unheld branch read stays strictly faster
+    //    than the 2x recovered rate on network-attached block storage.
+    let slower_hold = if cfg!(windows) {
+        Duration::from_millis(800)
+    } else {
+        Duration::from_millis(200)
+    };
     wait_until(req3_started, slower_hold);
     let req4_started = Instant::now();
     let key4 = submit_branch(&mut store, 3, 4);
@@ -1840,6 +2025,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1975,6 +2161,7 @@ fn leader_private_failure_with_slow_follower_updates_inbound_rate_and_rejects() 
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -3214,5 +3401,326 @@ fn concurrent_packed_fetches_coalesce_opens_and_read_packed_windows() {
         store.close().unwrap();
     }
 
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
+    use std::sync::{Arc, Mutex};
+
+    struct BackpressuredActiveCopier {
+        inner: SharedCopier,
+        layout: Layout,
+        blocked: bool,
+        in_flight: Vec<copier::Job>,
+        active_elapsed: Duration,
+    }
+
+    impl PageCopier for BackpressuredActiveCopier {
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn submit(&mut self, job: copier::Job) -> crate::Result<()> {
+            if self.in_flight.len() >= copier::QUEUE_DEPTH {
+                return Err(crate::Error::from("copier queue full"));
+            }
+            self.in_flight.push(job);
+            Ok(())
+        }
+        fn poll(&mut self, out: &mut Vec<copier::Reply>) {
+            if self.blocked {
+                return;
+            }
+            let mut inner = self.inner.lock().unwrap();
+            for job in self.in_flight.drain(..) {
+                inner.submit(job).unwrap();
+            }
+            let mut replies = Vec::new();
+            inner.poll(&mut replies);
+            for mut reply in replies {
+                reply.active_elapsed = Some(self.active_elapsed);
+                out.push(reply);
+            }
+        }
+        fn in_flight(&self) -> usize {
+            self.in_flight.len()
+        }
+        fn close(&mut self) -> crate::Result<()> {
+            self.inner.lock().unwrap().close()
+        }
+    }
+
+    let Some(directory) = test_directory("disk-store", "coalesce-copier-backpressure") else {
+        return;
+    };
+    const OUTBOUND_RECORDS: usize = 7; // 7 * 2 = 14 outbound jobs occupy 14 of QUEUE_DEPTH (16)
+    const OUTBOUND_PAGES: usize = WINDOW_PAGES + 1;
+    // Two single-page segments per inbound record exercise two upload windows per record
+    // while keeping direct-I/O read volume small enough for slow direct-I/O storage.
+    const INBOUND_WINDOWS_PER_RECORD: usize = 2;
+    const INBOUND_PAGES: usize = 2;
+    let geom = geometry();
+    let layout = Layout::new(&geom).unwrap();
+    let mut records = Vec::new();
+    let mut scanned_records = Vec::new();
+    for idx in 0..RECORDS_IN_FLIGHT {
+        let mut h = PrefixHistory::new(IDENTITY);
+        let tokens: Vec<u32> = (0..(INBOUND_PAGES as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t + (idx as u32 + 1) * 1_000_000)
+            .collect();
+        h.append(&tokens, &[]).unwrap();
+        let mut root = header(&geom, &h, PAGE_TOKENS, None);
+        write_record(&directory, &mut root, (idx as u8) + 1);
+        scanned_records.push(scanned(&directory, root, 0, true));
+        let mut child = header(
+            &geom,
+            &h,
+            INBOUND_PAGES as u64 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+        );
+        write_record(&directory, &mut child, (idx as u8) + 0x21);
+        scanned_records.push(scanned(&directory, child.clone(), 1, true));
+        records.push((h, child));
+    }
+
+    let intake = crate::offload::intake_slots(&layout, RECORDS_IN_FLIGHT + OUTBOUND_RECORDS)
+        .max((RECORDS_IN_FLIGHT + OUTBOUND_RECORDS) * (2 * WINDOW_PAGES + layout.row_slots()));
+    let pool = SlabPool::new(layout.page_record_bytes, intake, intake).unwrap();
+    let (inner, gpu) = SimulatedGpu::shared_mapped(&geom).unwrap();
+    let mut ids = crate::testing::Ids::new();
+    let mut outbound_checkpoints = Vec::new();
+    for idx in 0..OUTBOUND_RECORDS {
+        let mut h = PrefixHistory::new(IDENTITY);
+        let tokens: Vec<u32> = (0..(OUTBOUND_PAGES as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t + (idx as u32 + 100) * 1_000_000)
+            .collect();
+        h.append(&tokens, &[]).unwrap();
+        let page_base = 50_000 + (idx as u32) * 1_000;
+        let slot_id = 500 + idx as u32;
+        for p in 0..OUTBOUND_PAGES as u32 {
+            gpu.pages
+                .lock()
+                .unwrap()
+                .insert(page_base + p, vec![(idx as u8).wrapping_add(0x40); PAGE_RECORD as usize]);
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(slot_id, vec![(idx as u8).wrapping_add(0x80); ROW_RECORD as usize]);
+        outbound_checkpoints.push(crate::testing::checkpoint(
+            &mut ids,
+            &h,
+            h.token_count(),
+            None,
+            pages(page_base..page_base + OUTBOUND_PAGES as u32),
+            OUTBOUND_PAGES,
+            StateSlotId(slot_id),
+        ));
+    }
+
+    let copier = Arc::new(Mutex::new(BackpressuredActiveCopier {
+        inner,
+        layout: layout.clone(),
+        blocked: true,
+        in_flight: Vec::new(),
+        active_elapsed: Duration::from_micros(200),
+    }));
+    let mut store = DiskStore::new(
+        record::DirectoryLock::acquire(&directory).unwrap(),
+        IDENTITY,
+        FINGERPRINT,
+        1 << 30,
+        geom,
+        scanned_records,
+        Box::new(Staged::new(
+            Some(pool),
+            copier.clone(),
+            DiskThread::start("burst-backpressure").unwrap(),
+        )),
+    )
+    .unwrap();
+
+    // First occupy 14 of copier::QUEUE_DEPTH (16) slots with concurrent outbound writes so
+    // only 2 inbound upload jobs can submit while the remaining >=6 inbound records hit
+    // `!resources.transfer_space()` with `upload_submitted == false` after disk reads finish.
+    for cp in &outbound_checkpoints {
+        assert_eq!(store.store(cp).unwrap(), crate::StoreOutcome::Queued);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut events = Vec::new();
+    let expected_outbound_jobs = OUTBOUND_RECORDS * 2;
+    while copier
+        .lock()
+        .unwrap()
+        .in_flight
+        .iter()
+        .filter(|job| job.direction == Direction::Out)
+        .count()
+        < expected_outbound_jobs
+    {
+        assert!(Instant::now() < deadline, "outbound copier jobs never filled queue");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Wait until every outbound `Create` and any initial parent-row thinning finishes so
+    // the inbound disk-read phase starts against an idle disk thread.
+    while !store.transport_mut().staged().unwrap().resources.disk.is_idle() {
+        assert!(Instant::now() < deadline, "disk thread never settled before inbound burst");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let fetch_started = Instant::now();
+    for (idx, (h, hdr)) in records.iter().enumerate() {
+        let hit = store.lookup(h, 0, u64::MAX).unwrap();
+        let base = (idx as u32 + 1) * 1000;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: hdr.key,
+                    pages: pages(base..base + INBOUND_PAGES as u32),
+                    slot: StateSlotId(idx as u32 + 1),
+                },
+            )
+            .unwrap();
+    }
+
+    // Pump until copier hits QUEUE_DEPTH (14 outbound + 2 inbound) and remaining >=6 inbound
+    // records sit in SharedWindowPhase::Read waiting on `!resources.transfer_space()`.
+    while copier.lock().unwrap().in_flight.len() < copier::QUEUE_DEPTH {
+        assert!(Instant::now() < deadline, "copier queue never saturated");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    {
+        let guard = copier.lock().unwrap();
+        let out_jobs = guard
+            .in_flight
+            .iter()
+            .filter(|job| job.direction == Direction::Out)
+            .count();
+        let in_jobs: Vec<JobId> = guard
+            .in_flight
+            .iter()
+            .filter(|job| job.direction == Direction::In)
+            .map(|job| job.id)
+            .collect();
+        let distinct_in_records: HashSet<JobId> = in_jobs.iter().copied().collect();
+        assert_eq!(out_jobs, expected_outbound_jobs);
+        assert_eq!(in_jobs.len(), copier::QUEUE_DEPTH - expected_outbound_jobs);
+        assert!(
+            distinct_in_records.len() <= 2,
+            "at least 6 of {RECORDS_IN_FLIGHT} inbound records must remain completely unsubmitted during backpressure, got {} submitted records",
+            distinct_in_records.len()
+        );
+    }
+    // Wait until every inbound window finishes reading into `SharedWindowPhase::Read`
+    // and its segment file settles before starting the backpressure hold so slow disks
+    // cannot leave trailing records reading past the hold window or queue their `Close`
+    // behind outbound writes after the copier unblocks.
+    let expected_inbound_windows = RECORDS_IN_FLIGHT * INBOUND_WINDOWS_PER_RECORD;
+    while {
+        let staged = store.transport_mut().staged().unwrap();
+        let ready_windows = staged
+            .device
+            .shared_windows
+            .values()
+            .filter(|win| win.phase == SharedWindowPhase::Read)
+            .count();
+        let segments_settled = staged
+            .device
+            .shared_segments
+            .values()
+            .all(SharedSegment::disk_settled);
+        ready_windows < expected_inbound_windows || !segments_settled
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "inbound windows never finished disk reads before backpressure hold"
+        );
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_elapsed = fetch_started.elapsed();
+    assert!(
+        store
+            .transport_mut()
+            .staged()
+            .unwrap()
+            .device
+            .device_inbound
+            .values()
+            .all(|record| {
+                record.active.len() == INBOUND_WINDOWS_PER_RECORD
+                    && record.active.iter().all(|active| active.copier_wait_started)
+            }),
+        "every ready inbound window must start copier_wait while the copier queue is saturated"
+    );
+
+    // Hold for at least 180 ms and 5x the observed disk-read time so excluded copier-queue
+    // backpressure dominates real disk latency on slow storage volumes.
+    let hold = Duration::from_millis(180).max(read_elapsed * 5);
+    let prefill_saved = hold.as_secs_f64() * 1.1;
+    let hold_end = Instant::now() + hold;
+    while Instant::now() < hold_end {
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    copier.lock().unwrap().blocked = false;
+
+    let complete_deadline = Instant::now() + Duration::from_secs(30);
+    let mut stored_ok = 0usize;
+    let mut fetched_ok = 0usize;
+    while stored_ok < OUTBOUND_RECORDS || fetched_ok < RECORDS_IN_FLIGHT {
+        assert!(
+            Instant::now() < complete_deadline,
+            "timed out waiting for burst completion (stored_ok={stored_ok}/{OUTBOUND_RECORDS}, fetched_ok={fetched_ok}/{RECORDS_IN_FLIGHT})"
+        );
+        events.clear();
+        store.poll(&mut events).unwrap();
+        for event in &events {
+            match event {
+                StoreEvent::Stored { result: Ok(_), .. } => stored_ok += 1,
+                StoreEvent::Fetched { result: Ok(_), .. } => fetched_ok += 1,
+                other => panic!("unexpected burst event: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(stored_ok, OUTBOUND_RECORDS);
+    assert_eq!(fetched_ok, RECORDS_IN_FLIGHT);
+
+    let stats = store.stats();
+    let sample_hit = store.lookup(&records[0].0, 0, u64::MAX).unwrap();
+    let wall_seconds = sample_hit.bytes as f64 / stats.inbound_rate.max(1.0);
+    let min_wall_seconds = hold.as_secs_f64() * 0.75;
+    assert!(
+        wall_seconds >= min_wall_seconds,
+        "expected wall-clock inbound_rate to reflect >={:.0} ms backpressure, got {wall_seconds:.4}s (inbound_rate={})",
+        min_wall_seconds * 1_000.0,
+        stats.inbound_rate
+    );
+    assert!(
+        !crate::worth_restore(wall_seconds, prefill_saved),
+        "wall-clock inbound estimate must exceed worth_restore threshold during backpressure: wall={wall_seconds:.4}s, prefill_saved={prefill_saved:.4}s"
+    );
+    assert!(
+        crate::worth_restore(sample_hit.estimated_seconds, prefill_saved),
+        "backpressured concurrent burst must keep active restore estimate affordable: estimated={:.4}s (prefill_saved={prefill_saved:.4}s, active_rate={}, wall_rate={})",
+        sample_hit.estimated_seconds,
+        stats.active_inbound_rate,
+        stats.inbound_rate
+    );
+    assert!(
+        stats.active_inbound_rate > stats.inbound_rate * 3.0,
+        "active_inbound_rate ({}) should exclude copier-queue backpressure relative to wall inbound_rate ({})",
+        stats.active_inbound_rate,
+        stats.inbound_rate
+    );
+
+    store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }

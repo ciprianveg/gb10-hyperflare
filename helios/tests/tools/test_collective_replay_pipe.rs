@@ -10,8 +10,9 @@ mod collective_replay_guard;
 use collective_replay_guard::{Step, schedule, finish_transfer};
 
 use flare_helios::{
-    execution::{self, BufferDescriptor, CollectiveHealth, ExecutionManifest, ExecutionWorker,
-        GraphKind, RankStream, rendezvous, roce::{RoceTransport, PROXY_ABI}, roce_fabric},
+    execution::{self, BufferDescriptor, CollectiveHandle, CollectiveTransport, ExecutionManifest,
+        ExecutionWorker, RankStream, rendezvous, roce::RoceTransport, roce_fabric,
+        roce_proxy::RoceSeqAbi},
     runtime_core::{KvCacheLimit, LoadOptions, NativeModel, VerifiedCore, core_cluster, test_support},
     startup::StartupProgress,
 };
@@ -26,6 +27,42 @@ const IMAGE: &str = "sha256:4d668f11127fe0f245b23bb26737951d6cbbcb0ca2ec6f17b33e
 
 fn failure(message: impl Into<String>) -> flare_helios::Error {
     flare_helios::Error::execution(flare_helios::ExecutionError::Worker, message.into())
+}
+
+struct FixtureCollective {
+    transport: Arc<RoceTransport>,
+    after_health: Arc<dyn Fn() -> flare_helios::Result<()> + Send + Sync>,
+}
+
+impl CollectiveTransport for FixtureCollective {
+    fn check_running(&self) -> flare_helios::Result<()> {
+        self.transport.check_running()
+    }
+
+    fn health(&self) -> flare_helios::Result<()> {
+        self.transport.health()?;
+        (self.after_health)()
+    }
+
+    fn needs_rollover(&self) -> bool {
+        self.transport.needs_rollover()
+    }
+
+    fn counters_region(&self) -> Option<(u64, usize)> {
+        self.transport.counters_region()
+    }
+
+    fn counters_regions(&self) -> Vec<(String, u64, usize)> {
+        self.transport.counters_regions()
+    }
+
+    fn pause_and_drain(&self) -> flare_helios::Result<()> {
+        self.transport.pause_and_drain()
+    }
+
+    fn reset_and_resume(&self) -> flare_helios::Result<()> {
+        self.transport.reset_and_resume()
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -182,7 +219,7 @@ fn checks(manifest: &ExecutionManifest, ops: &[Operation], rank: usize) -> Resul
 
 fn nic_snapshot() -> Value {
     let mut counters = serde_json::Map::new();
-    for hca in ["roceP2p1s0f1", "rocep1s0f1"] {
+    for hca in ["roceP2p1s0f0", "roceP2p1s0f1", "rocep1s0f0", "rocep1s0f1"] {
         for directory in ["counters", "hw_counters"] {
             let path = format!("/sys/class/infiniband/{hca}/ports/1/{directory}");
             match fs::read_dir(&path) {
@@ -257,22 +294,35 @@ fn run(args: &[String]) -> Result<()> {
     let mut manifests = owner.manifests()?;
     if manifests.len() != 1 { return Err("expected one local rank".into()); }
     let mut manifest = manifests.remove(0);
-    let spec = owner.roce(0).ok_or("core has no RoCE region")?;
-    if spec.world != 16 || spec.rank != rank || spec.region_bytes != 5_583_155_200
+    let communicators = owner.roce_communicators(0).ok_or("core has no RoCE communicators")?;
+    let mut full_cluster = communicators.iter().filter(|comm| comm.transport.world == 16);
+    let selected = full_cluster.next().ok_or("core has no full-cluster TP16 communicator")?;
+    if full_cluster.next().is_some() {
+        return Err("core has multiple full-cluster TP16 communicators".into());
+    }
+    let spec = &selected.transport;
+    if spec.rank != rank || spec.region_bytes != 5_583_155_200
         || spec.varlen_bytes != 150_994_944 || spec.pipe_bytes != 58_720_256
         || spec.slot_bytes != 16_777_216 {
         return Err(format!("production transport reservation mismatch: {spec:?}").into());
     }
-    let fabric = roce_fabric::discover()?;
+    let fabric = roce_fabric::discover(&roce_fabric::Selection::default())?;
     let endpoints = members.exchange(roce_fabric::encode(&fabric.endpoints))?;
     let endpoints = endpoints.iter().map(|b| roce_fabric::decode(b)).collect::<flare_helios::Result<Vec<_>>>()?;
-    let topology = fabric.topology(&endpoints, rank, roce_fabric::Shape::Mesh)?;
+    let topology = fabric.topology(&endpoints, rank, roce_fabric::Shape::Mesh, roce_fabric::Links::All)?;
     if topology.rails != 2 { return Err("fixture requires two rails".into()); }
     // open performs the existing ABI9/10/11/14 and exact region-layout checks.
+    let core_proxy_abi = spec.proxy_abi;
+    let wire_abi = RoceSeqAbi::from_core_abi(core_proxy_abi)
+        .ok_or("fixture core has an unsupported proxy ABI")?
+        .wire_abi();
+    if wire_abi != 14 {
+        return Err(format!("fixture requires normalized ABI14 wire records, got ABI{wire_abi}").into());
+    }
     let mut transport = unsafe { RoceTransport::open(spec, &topology)? };
     let records = members.exchange(transport.local_record()?)?;
-    if records.iter().any(|r| r.get(..4) != Some(PROXY_ABI.to_le_bytes().as_slice())) {
-        return Err("every native peer must advertise ABI14".into());
+    if records.iter().any(|r| r.get(..4) != Some(wire_abi.to_le_bytes().as_slice())) {
+        return Err(format!("every native peer must advertise normalized wire ABI{wire_abi}").into());
     }
     transport.connect(&records)?;
     let mut guard = collective_replay_guard::Guard::default();
@@ -281,7 +331,6 @@ fn run(args: &[String]) -> Result<()> {
         Members::Zero(peers) => rendezvous::await_connected(peers)?,
         Members::Peer(peer) => rendezvous::report_connected(peer)?,
     }
-    let core_proxy_abi = spec.proxy_abi;
     // From the first upload onward, every error path retains native resources,
     // including startup failures before an ExecutionWorker exists. Only the
     // successful coordinated-drain path below explicitly releases these owners.
@@ -302,19 +351,9 @@ fn run(args: &[String]) -> Result<()> {
     let health = Arc::clone(&transport);
     let allocation_counter = allocations.counter();
     let allocation_baseline = Mutex::new(None);
-    manifest.collectives = Some(CollectiveHealth(Arc::new(move |kind| {
-        health.health()?;
-        let Some(kind) = kind else { return Ok(()); };
+    let after_health = Arc::new(move || {
         let mut completed = observed.lock().map_err(|_| failure("phase counter poisoned"))?;
         let step = *callback_steps.get(*completed).ok_or_else(|| failure("unexpected extra completion"))?;
-        let expected_kind = match step.graph() {
-            "init" => GraphKind::Init,
-            "decode" => GraphKind::Decode,
-            "restore" => GraphKind::Restore,
-            "snapshot" => GraphKind::Snapshot,
-            _ => unreachable!(),
-        };
-        if kind != expected_kind { return Err(failure("fixture completion phase mismatch")); }
         if step.readback() {
             // Rank zero submitted this Restore only after all preceding graph
             // completions. No rank can still be executing a measured decode.
@@ -338,7 +377,7 @@ fn run(args: &[String]) -> Result<()> {
         if matches!(step, Step::Begin | Step::End) {
             let started = timestamp_ns().map_err(|e| failure(e.to_string()))?;
             let nic = nic_snapshot();
-            let proxy = format!("{:?}", health.kind_stats());
+            let proxy = "health ok";
             let finished = timestamp_ns().map_err(|e| failure(e.to_string()))?;
             println!("{}", json!({"kind":"measurement_boundary", "phase":format!("{step:?}"),
                 "rank":rank, "snapshot_start_unix_ns":started, "snapshot_end_unix_ns":finished,
@@ -346,9 +385,13 @@ fn run(args: &[String]) -> Result<()> {
         }
         *completed += 1;
         Ok(())
+    });
+    manifest.collectives = Some(CollectiveHandle::new(Arc::new(FixtureCollective {
+        transport: health,
+        after_health,
     })));
     println!("{}", json!({"kind":"connected", "rank":rank, "core_proxy_abi":core_proxy_abi,
-        "native_proxy_abi":PROXY_ABI, "image_asserted":IMAGE,
+        "native_proxy_abi":wire_abi, "image_asserted":IMAGE,
         "binary":"separate native test executable; source history corroborated, not cryptographically attested"}));
     let shutdown = match members {
         Members::Peer(peer) => {

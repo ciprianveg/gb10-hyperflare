@@ -11,9 +11,9 @@ version tag is pushed:
 
 | Asset | Runner | Executables |
 | --- | --- | --- |
-| `flare-linux-amd64.tgz` | `ubuntu-24.04` | `flare/flare` (CLI) |
-| `flare-linux-arm64.tgz` | `ubuntu-24.04-arm` | `flare/flare` (CLI with RoCE transport) |
-| `flare-windows-amd64.zip` | `windows-2025` | `flare/flare.exe` (CLI), `flare/flare-app.exe` ([desktop client](../flare-winui/README.md)) |
+| `flare-linux-amd64.tgz` | `linux-amd64-cpu32` | `flare/flare` (CLI) |
+| `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
+| `flare-windows-amd64.zip` | `windows-amd64-cpu16` (desktop launch verified on `windows-2025`) | `flare/flare.exe` (CLI), `flare/flare-app.exe` ([desktop client](../flare-winui/README.md)) |
 | `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI), `flare/flare-app.exe` (desktop client) |
 
 Unversioned archive names keep `releases/latest/download/<asset>` stable across
@@ -51,21 +51,22 @@ verify-asset`; delete a failed draft before rerunning.
 
 See `.github/workflows/release.yml` and `packaging/archive.py` for build and
 verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
-`DT_NEEDED`, notices, and CLI help in clean `ubuntu:22.04`/`24.04` containers
-without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
+and `libstdc++.so` `DT_NEEDED`, notices, and CLI help in clean
+`ubuntu:22.04`/`24.04` containers without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
 /dependents` without dynamic VC++ CRT, CLI help, non-zero `agent` exit) and
-isolated `flare-app.exe` launch staying alive for 15 seconds.
+isolated `flare-app.exe` launch staying alive for 15 seconds (x86_64 desktop
+launch runs in a separate `windows-2025` job because NVIDIA self-hosted Windows
+runners lack an interactive desktop session).
 
-Release runners have no NVIDIA GPU and run no crate test suites (`Native
-serving` runs crate tests on x86_64 Linux and x86_64 Windows only); serving
+Release runners have no NVIDIA GPU and run no crate test suites (`Rust CPU
+tests` in `.github/workflows/rust-cpu.yml` runs crate tests on Linux x86_64,
+Linux ARM64, and Windows x86_64, plus Linux RDMA feature compilation checks and
+Helios RoCE unit tests; GPU tests run in `.github/workflows/gpu-tests.yml` on
+SM120 Linux runners). All four binary release targets and desktop-launch
+verification steps pass in `.github/workflows/release.yml`; GPU serving
 qualification lives in [Windows serving](windows.md),
 [the desktop client](../flare-winui/README.md), and
-[model preparation and serving](model-preparation.md). Qualified on x86_64
-Linux outside GitHub Actions: `packaging/archive.py` archives (with placeholder
-executables and fixture NuGet notices for x64/ARM64) and the clean-container
-Linux check. Not qualified: Windows combined CLI/desktop builds and checks on
-`windows-2025` and `windows-11-arm` (including static-CRT `flare.exe` linking
-and `dumpbin` inspection).
+[model preparation and serving](model-preparation.md).
 
 ## Serving container
 
@@ -95,15 +96,23 @@ docker run --rm --name flare \
 
 - **User and mounts.** Runs as `10001:10001`; mounted files and parent
   directories must be readable by that UID/GID. Flare resolves its home
-  directory from `/etc/passwd` and exits with `cannot resolve home directory`
-  if `--user` picks an undefined UID. Mount runtime files and public keys only
+  directory from the system user database first and falls back to `HOME` only
+  when the running UID has no user-database entry and `HOME` is an absolute path
+  without `..` components. When `--user` picks an undefined UID, pass
+  `-e HOME=/path` pointing to an absolute, user-controlled directory (default
+  config, caches, and `~/.config/flare/trust.toml` resolve under `HOME`; pass
+  `--trust-store` and `--core-cache` when mounting those paths separately), or
+  Flare exits with `cannot resolve home directory`. Mount runtime files and
+  public keys only
   (never private signing keys). Use `-it` with a writable trust mount for
   first-use approval, or unattended flags
   ([signing and local development](cli-design.md#signing-and-local-development)).
 - **GPU mapping.** Docker `--gpus` selects host devices with
   `capabilities=compute` (no CUDA runtime, cuBLAS, or NCCL required in the
-  image); Flare `--gpus` indexes container-visible devices (host `device=4,5`
-  maps to Flare `--gpus 0,1`).
+  image); video-generation cores require `capabilities=compute,video` so the
+  NVIDIA container runtime exposes the host NVENC library
+  (`libnvidia-encode.so.1`). Flare `--gpus` indexes container-visible devices
+  (host `device=4,5` maps to Flare `--gpus 0,1`).
 - **Signals, auth, and mDNS.** `flare` runs as PID 1 and drains replay on
   `SIGTERM` within `--stop-timeout` (pass `--api-key-file` for auth). A
   `0.0.0.0` listener triggers [mDNS advertisement](api.md#mdns-advertisement),

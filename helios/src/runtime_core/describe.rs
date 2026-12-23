@@ -73,7 +73,7 @@ impl super::protection::LegacyVerified {
 struct DescribeSections<'a> {
     contract: &'a wire::ServingContract,
     frontend: &'a wire::FrontendSettings,
-    sampling: &'a wire::DefaultSamplingParameters,
+    sampling: Option<&'a wire::DefaultSamplingParameters>,
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
     first_rank_max_active: Option<u64>,
@@ -134,7 +134,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "fixed_width": contract.speculative_fixed_width,
             "token_capacity": contract.speculative_token_capacity,
         },
-        "sampling_defaults": {
+        "sampling_defaults": sampling.map(|sampling| json!({
             "seed": sampling.seed,
             "temperature": sampling.temperature,
             "top_k": sampling.top_k,
@@ -144,7 +144,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "presence_penalty": sampling.presence_penalty,
             "frequency_penalty": sampling.frequency_penalty,
             "ranges": sampling.ranges,
-        },
+        })),
         "frontend": frontend_json(frontend, model.frontend.as_ref()),
         "vision": vision_json(
             model.vision.as_ref(), frontend,
@@ -366,10 +366,15 @@ pub(super) fn describe_index(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = index
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match index.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -398,7 +403,14 @@ pub(super) fn describe_index(
         .ranks
         .iter()
         .enumerate()
-        .map(|(i, bundle)| rank_json(rank.unwrap_or(i), bundle, options))
+        .map(|(i, bundle)| {
+            let cluster = index.cluster.as_ref().map(|c| super::ClusterRank {
+                world: c.world as usize,
+                rank: rank.unwrap_or(i),
+                export_id: c.export_id.clone(),
+            });
+            rank_json(rank.unwrap_or(i), bundle, cluster.as_ref(), options)
+        })
         .collect::<Result<Vec<_>>>()?;
     #[allow(deprecated)]
     let rebuild = index.rebuild.as_ref();
@@ -457,10 +469,15 @@ pub(super) fn describe_payload(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = core
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match core.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -495,11 +512,17 @@ pub(super) fn describe_payload(
         .iter()
         .zip(cores)
         .map(|(body, rank_core)| {
+            let cluster = deployment.cluster.as_ref().map(|c| super::ClusterRank {
+                world: c.world as usize,
+                rank: body.rank as usize,
+                export_id: c.export_id.clone(),
+            });
             payload_rank_json(
                 &deployment.architecture,
                 body,
                 rank_core,
                 locations,
+                cluster.as_ref(),
                 options,
             )
         })
@@ -564,6 +587,12 @@ pub(super) fn frontend_json(
                 obj.insert("open".into(), json!(t.open));
                 obj.insert("close".into(), json!(t.close));
             }
+            if !t.args_marker.is_empty() {
+                obj.insert("args_marker".into(), json!(t.args_marker));
+            }
+            if !t.call_id_marker.is_empty() {
+                obj.insert("call_id_marker".into(), json!(t.call_id_marker));
+            }
             serde_json::Value::Object(obj)
         }),
         "reasoning": contract.and_then(|c| c.reasoning.as_ref()).map(|r| json!({
@@ -608,11 +637,15 @@ pub(super) fn vision_json(
             Profile::Radio(_) => json!({"profile": "radio"}),
             Profile::PatchMerge(c) => json!({"profile": "patch_merge", "patch_size": c.patch_size,
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
+            Profile::AreaBudget(c) => json!({"profile": "area_budget", "patch_size": c.patch_size,
+                "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
+            Profile::MaxSidePatchMerge(c) => json!({"profile": "max_side_patch_merge", "patch_size": c.patch_size,
+                "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
         }
     });
-    json!({
+    let mut value = json!({
         "feature_slots": vision.feature_slots,
         "max_image_tokens_per_prompt": context_tokens,
         "max_images": context_tokens,
@@ -620,7 +653,11 @@ pub(super) fn vision_json(
         "patches_per_feature": vision.patches_per_feature,
         "patch_capacities": vision.patch_capacities,
         "image": profile,
-    })
+    });
+    if vision.patch_features != 0 {
+        value["patch_features"] = json!(vision.patch_features);
+    }
+    value
 }
 
 fn engram_json(engram: &wire::Engram) -> Value {
@@ -643,7 +680,46 @@ fn engram_json(engram: &wire::Engram) -> Value {
     })
 }
 
-fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions) -> Result<Value> {
+fn roce_communicators_json(
+    legacy: Option<wire::RoceTransport>,
+    explicit: &[wire::RoceCommunicator],
+    cluster: Option<&super::ClusterRank>,
+) -> Result<Value> {
+    // Authenticated multi-rank cores have cluster identity, so expose exactly the normalized
+    // records used by replay, including the compatibility record for a legacy singular transport.
+    // Standalone metadata has no identity against which to validate that conversion; its explicit
+    // records are still preserved rather than dropped.
+    let normalized = if cluster.is_some() {
+        super::roce_communicators::normalize(legacy, explicit.to_vec(), cluster)?
+    } else {
+        explicit.to_vec()
+    };
+    Ok(json!(normalized.iter().map(|comm| {
+        let transport = comm.transport.as_ref();
+        json!({
+            "id": comm.id,
+            "members": comm.members,
+            "proxy_abi": transport.map(|t| t.proxy_abi),
+            "world": transport.map(|t| t.world),
+            "rank": transport.map(|t| t.rank),
+            "region_address": transport.map(|t| t.region_address),
+            "region_bytes": transport.map(|t| t.region_bytes),
+            "counters_address": transport.map(|t| t.counters_address),
+            "counters_bytes": transport.map(|t| t.counters_bytes),
+            "slot_bytes": transport.map(|t| t.slot_bytes),
+            "pipe_bytes": transport.map(|t| t.pipe_bytes),
+            "varlen_bytes": transport.map(|t| t.varlen_bytes),
+            "ctrl_offset": transport.map(|t| t.ctrl_offset),
+        })
+    }).collect::<Vec<_>>()))
+}
+
+fn rank_json(
+    rank: usize,
+    bundle: &wire::BundleIndex,
+    cluster: Option<&super::ClusterRank>,
+    options: InspectionOptions,
+) -> Result<Value> {
     let bytes = |memory: Memory| -> u64 {
         bundle
             .allocations
@@ -657,17 +733,26 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
                 "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": Memory::try_from(a.memory).map_or("UNKNOWN", |m| m.as_str_name()),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let execution = bundle.execution.as_ref();
+    let roce_communicators = roce_communicators_json(
+        bundle.roce.clone(),
+        &bundle.roce_communicators,
+        cluster,
+    )?;
     let mut value = json!({
         "rank": rank,
         "architecture": bundle.architecture,
@@ -704,6 +789,7 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
+        "roce_communicators": roce_communicators,
     });
     insert_rank_dynamic_metadata(
         &mut value,
@@ -768,10 +854,16 @@ fn allocation_json(a: &wire::Allocation, bundle: &wire::BundleIndex) -> Result<V
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(
-                json!({"capacity": capacity.as_str_name(), "unit_bytes": s.unit_bytes,
-            "minimum": s.minimum, "maximum": s.maximum}),
-            )
+            let mut entry = json!({
+                "capacity": capacity.as_str_name(),
+                "unit_bytes": s.unit_bytes,
+                "minimum": s.minimum,
+                "maximum": s.maximum,
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -975,6 +1067,7 @@ fn payload_rank_json(
     body: &pwire::RankBody,
     core: &Core,
     locations: &pwire::LocationSet,
+    cluster: Option<&super::ClusterRank>,
     options: InspectionOptions,
 ) -> Result<Value> {
     let bytes = |memory: Memory| -> u64 {
@@ -989,18 +1082,24 @@ fn payload_rank_json(
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
                 "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": core_memory_wire(a.memory).as_str_name(),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let rebuild_weights = payload_rebuild_weights_json(body, options)?;
     let execution = core.execution.as_ref();
+    let roce_communicators =
+        roce_communicators_json(body.roce.clone(), &body.roce_communicators, cluster)?;
     let mut value = json!({
         "rank": body.rank,
         "architecture": architecture,
@@ -1037,6 +1136,7 @@ fn payload_rank_json(
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
+        "roce_communicators": roce_communicators,
         "rebuild_weights": rebuild_weights,
     });
     insert_rank_dynamic_metadata(
@@ -1124,12 +1224,16 @@ fn payload_allocation_json(
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(json!({
+            let mut entry = json!({
                 "capacity": capacity.as_str_name(),
                 "unit_bytes": s.unit_bytes,
                 "minimum": s.minimum,
                 "maximum": s.maximum,
-            }))
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -1342,6 +1446,7 @@ mod tests {
                         unit_bytes: 4096,
                         minimum: 0,
                         maximum: 1000,
+                        pin_in_device: false,
                     }),
                 ),
                 allocation("host", 1 << 10, Memory::MappedHost, None),
@@ -1355,6 +1460,7 @@ mod tests {
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
                 async_transfers: vec![],
+                grammar_delivery: None,
                 abi_version: 9,
                 completion_token_capacity: 0,
                 max_active: 32,
@@ -1376,6 +1482,8 @@ mod tests {
                     estimated_duration_ns: 0,
                     prefill_capacity: 0,
                     packed_token_capacity: 0,
+                    output_bindings: vec![],
+                    grammar_delivery: false,
                 }],
             }),
             context: None,
@@ -1388,6 +1496,7 @@ mod tests {
         let value = rank_json(
             2,
             &bundle,
+            None,
             InspectionOptions {
                 all: true,
                 ..Default::default()
@@ -1401,6 +1510,40 @@ mod tests {
         assert_eq!(value["peer_bytes"], 1 << 8);
         assert_eq!(value["capacity_allocations"][0]["capacity"], "KV_PAGES");
         assert_eq!(value["capacity_allocations"][0]["unit_bytes"], 4096);
+        assert!(value["capacity_allocations"][0].get("pin_in_device").is_none());
+        let kv_mm = value["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert!(kv_mm["sizing"].get("pin_in_device").is_none());
+
+        // When pin_in_device is true, both capacity_allocations and memory_map.allocations[].sizing emit it.
+        let mut pinned_bundle = bundle.clone();
+        pinned_bundle.allocations[1]
+            .sizing
+            .as_mut()
+            .unwrap()
+            .pin_in_device = true;
+        let pinned_val = rank_json(
+            2,
+            &pinned_bundle,
+            None,
+            InspectionOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned_val["capacity_allocations"][0]["pin_in_device"], true);
+        let pinned_mm = pinned_val["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert_eq!(pinned_mm["sizing"]["pin_in_device"], true);
         assert_eq!(value["execution_graphs"][0]["packed_tokens"], 32);
         assert_eq!(value["execution_graphs"][0]["draft_source"], "NO_DRAFT");
         assert_eq!(value["abi_version"], 9);
@@ -1424,6 +1567,7 @@ mod tests {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: vec![],
+            patch_features: 0,
         };
         assert_eq!(
             vision_json(Some(&disabled), &settings, Some(131072)),
@@ -1435,6 +1579,7 @@ mod tests {
             max_images: 4096,
             patches_per_feature: 9,
             patch_capacities: vec![3456],
+            patch_features: 0,
         };
         let value = vision_json(Some(&enabled), &settings, Some(131072));
         assert_eq!(value["max_image_tokens_per_prompt"], 131072);
@@ -1500,6 +1645,7 @@ mod tests {
                             unit_bytes: 2_752_512,
                             maximum: 24_576,
                             minimum: 0,
+                            pin_in_device: false,
                         }),
                     },
                     wire::Allocation {
@@ -1516,6 +1662,7 @@ mod tests {
                             unit_bytes: 1_048_576,
                             maximum: 1_024,
                             minimum: 0,
+                            pin_in_device: false,
                         }),
                     },
                 ],
@@ -1987,5 +2134,104 @@ mod tests {
             ext_repos[0]["commit_sha"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn payload_description_preserves_normalized_roce_communicators() {
+        let transport = |world, rank, region_address, counters_address, slot_bytes, pipe_bytes, varlen_bytes| {
+            wire::RoceTransport {
+                proxy_abi: 11,
+                world,
+                rank,
+                region_address,
+                region_bytes: 0x20_000,
+                counters_address,
+                counters_bytes: 0x1_000,
+                slot_bytes,
+                pipe_bytes,
+                ctrl_offset: 0x1_000,
+                varlen_bytes,
+            }
+        };
+        let tp16 = transport(16, 0, 0x10_000, 0x90_000, 4096, 8192, 0);
+        let dcp8 = transport(8, 0, 0x30_000, 0x91_000, 8192, 16_384, 4096);
+        let body = pwire::RankBody {
+            rank: 0,
+            deployment_id: "gb10-tp16".into(),
+            roce: None,
+            roce_communicators: vec![
+                wire::RoceCommunicator {
+                    id: "tp16".into(),
+                    members: (0..16).collect(),
+                    transport: Some(tp16.clone()),
+                },
+                wire::RoceCommunicator {
+                    id: "dcp8-0".into(),
+                    members: (0..8).collect(),
+                    transport: Some(dcp8),
+                },
+            ],
+            ..Default::default()
+        };
+        let core = Core {
+            resources: Default::default(),
+            architecture: [12, 1],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: crate::runtime_core::format::Context::default(),
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let cluster = super::super::ClusterRank {
+            world: 16,
+            rank: 0,
+            export_id: "test-cluster".into(),
+        };
+        let described = payload_rank_json(
+            &[12, 1],
+            &body,
+            &core,
+            &pwire::LocationSet::default(),
+            Some(&cluster),
+            InspectionOptions::default(),
+        )
+        .unwrap();
+        assert!(described["roce"].is_null());
+        let records = described["roce_communicators"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        let tp = records.iter().find(|record| record["id"] == "tp16").unwrap();
+        assert_eq!(tp["members"], json!((0..16).collect::<Vec<u32>>()));
+        assert_eq!(tp["proxy_abi"], 11);
+        assert_eq!(tp["world"], 16);
+        assert_eq!(tp["rank"], 0);
+        assert_eq!(tp["region_address"], 0x10_000);
+        assert_eq!(tp["region_bytes"], 0x20_000);
+        assert_eq!(tp["counters_address"], 0x90_000);
+        assert_eq!(tp["counters_bytes"], 0x1_000);
+        assert_eq!(tp["slot_bytes"], 4096);
+        assert_eq!(tp["pipe_bytes"], 8192);
+        assert_eq!(tp["varlen_bytes"], 0);
+        assert_eq!(tp["ctrl_offset"], 0x1_000);
+        let dcp = records.iter().find(|record| record["id"] == "dcp8-0").unwrap();
+        assert_eq!(dcp["members"], json!((0..8).collect::<Vec<u32>>()));
+        assert_eq!(dcp["proxy_abi"], 11);
+        assert_eq!(dcp["world"], 8);
+        assert_eq!(dcp["rank"], 0);
+        assert_eq!(dcp["region_address"], 0x30_000);
+        assert_eq!(dcp["counters_address"], 0x91_000);
+        assert_eq!(dcp["slot_bytes"], 8192);
+        assert_eq!(dcp["pipe_bytes"], 16_384);
+        assert_eq!(dcp["varlen_bytes"], 4096);
+
+        // The same authenticated view includes the normalized compatibility record for old cores.
+        let legacy = roce_communicators_json(Some(tp16), &[], Some(&cluster)).unwrap();
+        assert_eq!(legacy[0]["id"], "legacy-full-cluster");
+        assert_eq!(legacy[0]["world"], 16);
+        assert_eq!(legacy[0]["members"], json!((0..16).collect::<Vec<u32>>()));
     }
 }

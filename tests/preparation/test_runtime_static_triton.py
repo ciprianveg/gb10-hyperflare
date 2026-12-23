@@ -8,6 +8,8 @@ import ast
 import inspect
 import linecache
 import pickle
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from types import CodeType, FunctionType, SimpleNamespace
@@ -51,7 +53,7 @@ def _clean_source(monkeypatch):
     monkeypatch.setattr(static_triton, '_replace', original_source)
     originals = static_triton.replacements()
     monkeypatch.setattr(static_triton, '_replace', replace)
-    additions = {'_cooperative_launcher', '_run_cooperative', '__getstate__'}
+    additions = {'_attributes_launcher', '_run_launch_attributes', '__getstate__'}
     _install(monkeypatch, [(owner, name, replacement) for owner, name, replacement in originals
                            if not (owner is launcher.StaticallyLaunchedCudaKernel and name in additions)])
     for name in additions:
@@ -101,11 +103,42 @@ def test_constructor_preserves_abi_and_filters_all_constant_key_forms(patched, s
     assert base.runtime_signature == ('*fp32', 'i32')
 
 
+def test_constructor_retains_the_programmatic_serialization_request(patched):
+    result = launcher.StaticallyLaunchedCudaKernel(_kernel(cooperative=False, pdl=True))
+    assert result.launch_pdl and not result.launch_cooperative_grid
+    base = launcher.StaticallyLaunchedTritonKernel(_kernel(cooperative=False, pdl=True))
+    assert base.launch_pdl and not base.launch_cooperative_grid
+
+
+def test_pdl_run_requests_programmatic_stream_serialization(patched):
+    result = launcher.StaticallyLaunchedCudaKernel(_kernel(cooperative=False, pdl=True, constants={2: 16, 3: 1.0}))
+    calls = []
+    annotations, signature = object(), object()
+    result.__dict__['_attributes_launcher'] = (lambda *args: calls.append(args), annotations, signature)
+    result.function = 333
+    result.C_impl = SimpleNamespace(_launch_kernel=lambda *args: pytest.fail('PDL launch used static ABI'))
+    pointer = object()
+    result.run(2, 3, 5, 777, pointer, 19)
+    # Positions six and seven are the cooperative and PDL launch attributes.
+    assert calls == [(2, 3, 5, 777, 333, False, True, (4, 1, 256),
+                      None, None, None, None, None, annotations, signature, (pointer, 19))]
+
+
+def test_cooperative_and_pdl_requests_share_one_launch(patched):
+    result = launcher.StaticallyLaunchedCudaKernel(_kernel(cooperative=True, pdl=True, constants={2: 16, 3: 1.0}))
+    calls = []
+    result.__dict__['_attributes_launcher'] = (lambda *args: calls.append(args), None, None)
+    result.function = 333
+    result.C_impl = SimpleNamespace(_launch_kernel=lambda *args: pytest.fail('attributes launch used static ABI'))
+    result.run(1, 1, 1, 777, object(), 19)
+    assert calls[0][5:7] == (True, True)
+
+
 def test_cooperative_run_packs_exact_triton_abi_without_duplicate_scratch(patched):
     result = launcher.StaticallyLaunchedCudaKernel(_kernel(constants={2: 16, 3: 1.0}))
     calls = []
     annotations, signature = object(), object()
-    result.__dict__['_cooperative_launcher'] = (lambda *args: calls.append(args), annotations, signature)
+    result.__dict__['_attributes_launcher'] = (lambda *args: calls.append(args), annotations, signature)
     result.function = 333
     result.C_impl = SimpleNamespace(_launch_kernel=lambda *args: pytest.fail('cooperative launch used static ABI'))
     pointer = object()
@@ -124,7 +157,7 @@ def test_device_agnostic_cooperative_run_uses_current_device_function(patched):
     result.functions = {7: 555}
     result.C_impl = SimpleNamespace(_launch_kernel=lambda *args: pytest.fail('cooperative launch used static ABI'))
     calls = []
-    result.__dict__['_cooperative_launcher'] = (lambda *args: calls.append(args), None, None)
+    result.__dict__['_attributes_launcher'] = (lambda *args: calls.append(args), None, None)
     result.run(2, 1, 1, 777, object(), 19)
     assert calls[0][4] == 555
 
@@ -152,8 +185,8 @@ def test_pickle_drops_process_launcher_and_recreates_cached_property(patched, mo
     utils = SimpleNamespace(launch=lambda *args: launches.append(args),
         build_signature_metadata=lambda signature: metadata_calls.append(signature) or tuple(signature))
     monkeypatch.setattr(driver, '_active', SimpleNamespace(utils=utils))
-    first = result._cooperative_launcher
-    assert result._cooperative_launcher is first
+    first = result._attributes_launcher
+    assert result._attributes_launcher is first
     assert metadata_calls == [['*fp32', 'i32']]
     try:
         result.function, result.module = 333, 444
@@ -162,13 +195,13 @@ def test_pickle_drops_process_launcher_and_recreates_cached_property(patched, mo
     finally:
         result.module = None
         result.modules = {}
-    assert '_cooperative_launcher' not in restored.__dict__
+    assert '_attributes_launcher' not in restored.__dict__
     assert restored.function is None and restored.module is None
     assert restored.functions == {} and restored.modules == {}
     assert restored.cubin_path is None
     assert restored.cubin_raw == b'cubin'
-    second = restored._cooperative_launcher
-    assert second is restored._cooperative_launcher
+    second = restored._attributes_launcher
+    assert second is restored._attributes_launcher
     assert second is not first
     assert metadata_calls == [['*fp32', 'i32'], ['*fp32', 'i32']]
     restored.function = 888
@@ -208,14 +241,18 @@ def test_cache_filename_truncation_survives_static_selection_and_raw_reload(patc
     assert len(target.name) == 156
 
 
-@pytest.mark.parametrize('device_type,hip,pdl,error', [
-    ('cuda', None, True, 'launch_pdl'),
-    ('hip', None, False, 'static cooperative launch requires CUDA'),
-    ('xpu', None, False, 'static cooperative launch requires CUDA'),
-    ('cuda', '7.0', False, 'static cooperative launch requires CUDA'),
+@pytest.mark.parametrize('device_type,hip,cooperative,pdl,error', [
+    ('hip', None, True, False, 'static launch attributes require CUDA'),
+    ('hip', None, False, True, 'static launch attributes require CUDA'),
+    ('xpu', None, True, False, 'static launch attributes require CUDA'),
+    ('xpu', None, False, True, 'static launch attributes require CUDA'),
+    ('cuda', '7.0', True, False, 'static launch attributes require CUDA'),
+    ('cuda', '7.0', False, True, 'static launch attributes require CUDA'),
 ])
-def test_unsupported_launch_attributes_are_rejected(patched, monkeypatch, device_type, hip, pdl, error):
-    kernel = _kernel(pdl=pdl)
+def test_unsupported_launch_attributes_are_rejected(
+    patched, monkeypatch, device_type, hip, cooperative, pdl, error,
+):
+    kernel = _kernel(cooperative=cooperative, pdl=pdl)
     monkeypatch.setattr(torch.version, 'hip', hip)
     monkeypatch.setattr(heuristics, 'XPU_KERNEL_FORMAT', 'zebin')
     with torch._inductor.config.patch(use_static_triton_launcher=True, strict_static_triton_launcher=True):
@@ -225,7 +262,47 @@ def test_unsupported_launch_attributes_are_rejected(patched, monkeypatch, device
     assert kernel._cubin_path == '/tmp/kernel.cubin'
 
 
-def test_installation_does_not_write_dependency_sources(monkeypatch):
+def test_pdl_kernel_selects_the_static_launcher(patched, tmp_path, monkeypatch):
+    monkeypatch.setattr(heuristics, 'triton_cache_dir', lambda device: str(tmp_path))
+    monkeypatch.setattr(heuristics, 'triton_hash_to_path_key', lambda value: 'hash-key')
+    kernel = _kernel(cooperative=False, pdl=True)
+    target = tmp_path / 'hash-key' / 'kernel.cubin'
+    target.parent.mkdir()
+    target.write_bytes(b'compiled')
+    with torch._inductor.config.patch(use_static_triton_launcher=True, strict_static_triton_launcher=True):
+        result = heuristics.StaticTritonCompileResult.can_statically_launch(
+            kernel, {}, {'device_type': 'cuda', 'device': 0}, heuristics.HeuristicType.POINTWISE)
+    assert isinstance(result, launcher.StaticallyLaunchedCudaKernel)
+    assert result.launch_pdl and not result.launch_cooperative_grid
+
+
+def test_pdl_fast_launcher_is_rejected_before_function_binding(patched):
+    result = launcher.StaticallyLaunchedCudaKernel(_kernel(cooperative=False, pdl=True))
+    scope = {'runner': result.run}
+    exec('def run(*args):\n    runner(*args)\n', scope)
+    run = scope['run']
+    run._is_static = True
+    tuner = SimpleNamespace(inductor_meta={'use_fast_triton_launcher': True},
+                            device_props=SimpleNamespace(type='cuda'))
+    assert heuristics.CachingAutotuner._build_fast_launcher(tuner, run) is None
+
+
+def test_installation_does_not_write_dependency_sources():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.preparation.test_runtime_static_triton import "
+            "check_installation_does_not_write_dependency_sources; "
+            "check_installation_does_not_write_dependency_sources()",
+        ],
+        check=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+def check_installation_does_not_write_dependency_sources():
     import builtins
     import io
 
@@ -240,9 +317,10 @@ def test_installation_does_not_write_dependency_sources(monkeypatch):
             return opener(file, mode, *args, **kwargs)
         return open_file
 
-    monkeypatch.setattr(builtins, 'open', checked_open(original_open))
-    monkeypatch.setattr(io, 'open', checked_open(original_io_open))
-    _install(monkeypatch, static_triton.replacements())
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(builtins, 'open', checked_open(original_open))
+        monkeypatch.setattr(io, 'open', checked_open(original_io_open))
+        _install(monkeypatch, static_triton.replacements())
     assert not torch.cuda.is_initialized()
 
 
@@ -255,7 +333,7 @@ def test_clean_source_loses_cooperative_attributes_and_cannot_find_truncated_fil
     result.function = 333
     result.run(1, 1, 1, 777, object(), 19)
     assert len(calls) == 1
-    assert not hasattr(result, '_cooperative_launcher')
+    assert not hasattr(result, '_attributes_launcher')
     monkeypatch.setattr(heuristics, 'triton_cache_dir', lambda device: str(tmp_path))
     monkeypatch.setattr(heuristics, 'triton_hash_to_path_key', lambda value: 'hash-key')
     kernel = _kernel(name='generated_' + 'x' * 300, cooperative=False)
@@ -272,7 +350,7 @@ def test_cooperative_run_records_occupancy_min_compute_sms_and_fixed_policy(patc
     from b12x._lib.utils.device import track_capture_min_compute_sms
 
     result = launcher.StaticallyLaunchedCudaKernel(_kernel(constants={2: 16, 3: 1.0}))
-    result.__dict__['_cooperative_launcher'] = (lambda *args: None, None, None)
+    result.__dict__['_attributes_launcher'] = (lambda *args: None, None, None)
     result.function = 444
     queries = []
 
@@ -300,7 +378,7 @@ def test_cooperative_run_fails_closed_on_occupancy_query_failure_during_capture(
     from b12x._lib.utils.device import track_capture_min_compute_sms
 
     result = launcher.StaticallyLaunchedCudaKernel(_kernel(constants={2: 16, 3: 1.0}))
-    result.__dict__['_cooperative_launcher'] = (lambda *args: None, None, None)
+    result.__dict__['_attributes_launcher'] = (lambda *args: None, None, None)
     result.function = 555
 
     def failing_occupancy(function, block_threads, shared_bytes):
@@ -341,3 +419,43 @@ def test_cooperative_run_fails_closed_on_occupancy_query_failure_during_capture(
                 static_triton.record_cooperative_grid_policy(666, 'fixed')
                 static_triton.record_cooperative_grid_policy(555, 'clamp_largest_axis')
         assert outer == {555: 'fixed'}
+
+
+def test_raw_cubin_reloads_use_atomic_writes_instead_of_in_place_open(patched, tmp_path, monkeypatch):
+    import builtins
+
+    target = tmp_path / "hash-key" / "kernel.cubin"
+    direct_writes = []
+    atomic_calls = []
+    original_open = builtins.open
+    original_write_atomic = static_triton.write_cubin_atomic
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, Path)) and Path(file) == target and any(ch in mode for ch in "wax+"):
+            direct_writes.append((str(file), mode))
+        return original_open(file, mode, *args, **kwargs)
+
+    def tracked_write_atomic(path, data):
+        atomic_calls.append((str(path), data))
+        return original_write_atomic(path, data)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(static_triton, "write_cubin_atomic", tracked_write_atomic)
+
+    kernel = launcher.StaticallyLaunchedCudaKernel(_kernel())
+    kernel.cubin_path = None
+    reloaded = kernel.reload_cubin_from_raw(str(target))
+    assert reloaded == str(target)
+    assert kernel.cubin_path == str(target)
+    assert target.read_bytes() == b"cubin"
+    assert direct_writes == []
+    assert atomic_calls == [(str(target), b"cubin")]
+    assert list(target.parent.glob("*.tmp")) == []
+
+    target.unlink()
+    agnostic = kernel._agnostic_cubin_path()
+    assert agnostic == str(target)
+    assert target.read_bytes() == b"cubin"
+    assert direct_writes == []
+    assert atomic_calls == [(str(target), b"cubin"), (str(target), b"cubin")]
+    assert list(target.parent.glob("*.tmp")) == []
