@@ -18,17 +18,17 @@ pipeline_tag: text-generation
 
 > **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
 
-Kimi-K3.1-Pro prepared as a Flare runtime core (v6 release) for a 16-node NVIDIA DGX Spark
+Kimi-K3.1-Pro prepared as a Flare runtime core (v5 release) for a 16-node NVIDIA DGX Spark
 (GB10 / SM121) cluster serving tensor-parallel 16 over the RoCE fabric.
 
 ## Performance
 
-~1,050 tok/s prefill; 52 tok/s coding; 33 tok/s prose.
+~1,050 tok/s prefill; 51 tok/s coding; 33 tok/s prose.
 
 Measured configuration for the coding figure: **adaptive NST6** (`--mtp-draft-tokens 6
 --mtp-adaptive-verification`), GPU clocks capped at **2300 MHz** (`nvidia-smi -lgc 0,2300`),
 `content-bench code 12000`, thinking excluded (content2000), `--kv-cache-limit 1800000`, warm
-server: **51.98 tok/s** (v6 core C1 ABBA mean; paired +3.07% / +1.77% vs v5 core).
+server: **51.1 tok/s**.
 
 **Context & batch size**: max **500,736 tokens per stream**; max batch size / concurrency
 **4 concurrent streams**. Set the total KV capacity with `--kv-cache-limit 1800000`
@@ -40,9 +40,9 @@ RAM — vary from boot to boot.
 ## Context depth scaling
 
 llama-benchy 0.4.0, latency mode, C=1, `--no-cache` (unique prompts), 1,500-token prose
-generations, measured with the v5 core + v5 binary (v6 preserves the prefill-5120/NST6/500736 contract),
-`--kv-cache-limit 1800000`, adaptive NST6,
-GPU clocks capped at 2300 MHz:
+generations, measured with the v5 core + v5 binary, `--kv-cache-limit 1800000`, adaptive NST6,
+GPU clocks capped at 2300 MHz. Latest alpha125 binary check on the v5 core: 32k prefill
+**1041.3 t/s** (TTFR 30.7 s), code content2000 **50.85 t/s**.
 
 | prompt tokens | TTFT | pp t/s | tg t/s (prose) |
 |---:|---:|---:|---:|
@@ -62,19 +62,16 @@ The 200,000-token row is the mean of two runs.
 
 These are the versions used for the measurements in this card and are recommended for reproducing them.
 
-## What changed in v6
+## What changed in v5
 
-- **New production-signed core** (`gb10-tp16-202612271725`, publisher `ciprianv`, production
+- **New production-signed core** (`gb10-tp16-202612221517`, publisher `ciprianv`, production
   key): prefill chunk 5120, NST6 speculative catalog (widths 1..7, 86 graphs/rank), max context
-  **500,736 tokens per stream**. Activates the dual-TC fused route projection on the K3.1
-  remote decode path (canonical source-patch `_dual_tc.py` kernel; fixes the previous import
-  fallback to separate projections). C1 ABBA vs v5 core: **code content2000 50.75→51.98
-  (+2.41%; paired +3.07%/+1.77%)**, **prose content2000 23.82→24.11 (+1.20%; paired
-  +0.13%/+2.26%)**, overall flat.
-- **Updated serving binary:** Flare v0.7.11 lineage with GB10 TP16 RoCE compatibility,
-  width-3 sliding RoCE proxy, the P1 scheduler speculative SingleSample cost fix, and the B1
-  alpha125 adaptive throughput policy (batch-1 alpha 1.25, wider batches alpha 1.0);
-  sha256 `18ce3dd533e048dc244fb8b9bb44054145c870edfae445b4ba5992a35a1dc51c`,
+  **500,736 tokens per stream**.
+- **Updated serving binary (alpha125, tested with this v5 core):** Flare v0.7.11 lineage
+  with GB10 TP16 RoCE compatibility, width-3 sliding RoCE proxy, the P1 scheduler speculative
+  SingleSample cost fix, and the B1 alpha125 adaptive throughput policy (batch-1 alpha 1.25,
+  wider batches alpha 1.0); sha256
+  `18ce3dd533e048dc244fb8b9bb44054145c870edfae445b4ba5992a35a1dc51c`,
   md5 `495ffea43bfebedf56820556e10cc1e2`.
 - **KV pool sizing:** launch commands use `--kv-cache-limit 1800000` (increasable to 2,100,000
   tokens with free host memory).
@@ -83,21 +80,21 @@ These are the versions used for the measurements in this card and are recommende
 
 ## Runtime binary
 
-Download `flare-linux-aarch64` (v6) from this repository and install it as `flare` on
+Download `flare-linux-aarch64` (v5, alpha125 binary) from this repository and install it as `flare` on
 **every one of the 16 nodes** (`chmod +x flare-linux-aarch64 && sudo cp flare-linux-aarch64 /usr/local/bin/flare`).
 DGX Spark / GB10 is aarch64. The legacy `flare-linux-x86_64` filename is kept in sync for
 compatibility. The binary carries the GB10 TP16 transport customizations this core requires —
 upstream flare binaries fail trust verification or transport connection against this core.
 
 The exact serving source this binary was built from:
-`github.com/ciprianveg/gb10-hyperflare` branch `k31-gb10-tp16` (tag `v6`).
+`github.com/ciprianveg/gb10-hyperflare` branch `k31-gb10-tp16` (tag `v5`).
 
-To build or use the v6 binary from git:
+To build or use the v5 binary from git:
 
 ```sh
 git clone --branch k31-gb10-tp16 https://github.com/ciprianveg/gb10-hyperflare.git
 cd gb10-hyperflare
-git checkout v6
+git checkout v5
 cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --features roce --bin flare
 # install target/release/flare as /usr/local/bin/flare on all 16 nodes
 ```
@@ -148,9 +145,8 @@ every node. Adaptive NST6 is the measured default.
 ## RoCE rails and single-rail clusters
 
 The runtime discovers each host's RoCE fabric at serve time, but captured collective kernels
-are specialized with the preparation-time `hca_count`. The published v6 core was exported on a
-**dual-rail** fabric (`hca_count=2`) and requires two configured HCAs per host (same
-dual-rail contract as v5).
+are specialized with the preparation-time `hca_count`. The published v5 core was exported on a
+**dual-rail** fabric (`hca_count=2`) and requires two configured HCAs per host.
 
 ### Single-rail clusters
 
@@ -164,7 +160,7 @@ There are two cases:
   [roce]
   devices = ["rocep1s0f0", "roceP2p1s0f0"]   # both functions on the same physical rail
   ```
-  We tested this on 16 nodes with the published v5 core/binary (same dual-rail contract as v6): startup reported
+  We tested this on 16 nodes with the published v5 core/binary: startup reported
   `2 rails per peer: rocep1s0f0,roceP2p1s0f0`, completion checks passed, and a 40k-token
   warm single-stream run measured **pp 716.8 t/s, tg 29.33 t/s, TTFR 55.81 s** (both logical rails
   share the one physical rail's bandwidth; dual-rail reference is ~1,000 t/s pp).
@@ -176,7 +172,7 @@ There are two cases:
   report `rails=1`), then serve it with `[roce] devices = ["<one-HCA>"]` on every rank. The
   same v5 binary serves both rail counts.
 
-`B12X_ROCE_MAX_RAILS` is not used by the v6 runtime; use `[roce] devices` in each host's
+`B12X_ROCE_MAX_RAILS` is not used by the v5 runtime; use `[roce] devices` in each host's
 config. Device names are per-host; every rank must make the same rail-count choice. Changing
 device names within the same rail count only needs a restart; changing rail count requires
 re-exporting the core.
