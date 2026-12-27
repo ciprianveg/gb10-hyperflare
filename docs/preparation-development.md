@@ -25,7 +25,11 @@ serializes `PreparationManifest` exclusively from `plan.parameters` and
 checkpoint provenance
 ([preparation metadata](runtime-core-design.md#preparation-metadata)), and
 `BasePreparationConfig` (`ignition/preparation/bootstrap.py`) forwards universal
-and ABI fields via `common_preparation_kwargs`.
+and ABI fields via `common_preparation_kwargs`. Recipes that support rebuilding
+signed cores without re-reading source checkpoints bind an optional
+`Recipe.rebuild` (`ignition/declaration.py`) consuming `PreparedWeightImporter`
+(`ignition/preparation/prepared_weights.py`) with baseline parameters hydrated
+through `RecipeParameters.from_manifest`.
 
 ## Operator declaration, tuning, and binding
 
@@ -78,7 +82,14 @@ disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
 falling back to Inductor's allocator on symbolic, deferred, or degenerate
-live ranges. Entering `CoreStorage` binds
+live ranges. Under `"intermediates"` mode (used by carry-producing stages),
+`MemoryPlanner.plan` hoists large (`> 1 MiB`) isolated CUDA output pools ahead
+of overlapping transient work pools when static-shape, scope, transient-deallocation,
+and unplanned-allocation guards hold, recording `_flare_carry_prefix_bytes` on
+`CompiledFxGraph` so freed work pools coalesce into the free tail and
+`_composite_single_segment_bytes()` advances its running prefix by only the
+proved carry bytes (falling back conservatively to all large pools of the stage
+otherwise). Entering `CoreStorage` binds
 `b12x._lib.device_constants.persistent_constant_allocator` (when present) to
 route immutable b12x device constants into persistent VMM storage
 (`persistent_empty`), clearing the scope before unmapping in
@@ -90,6 +101,11 @@ wrap raw device byte buffers with `CudaByteBufferView`. Callers with asymmetric 
 a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.
+
+`capture_forwards(cycle_compiled_warmup=False)` shares transient backing across
+compiled warmups by default. With `warmup_storage` set, pass `True` to release
+backing after each pass, including before a staged binding retry. A retention
+scope held by the caller always controls its own lifetime.
 
 **Staged forward compilation.** A prepared forward may implement
 `compiled_stages()` returning `CompiledStage` entries
@@ -221,6 +237,22 @@ dependency before waiting for the auxiliary stream. `ScratchArena.register_paral
 sizes simultaneous preparation workspaces and enforces cooperative SM floors
 (`reserve_sms`) against plans registered with `register_cooperative_plan`.
 
+Cooperative kernels must remain portable across smaller-SM devices and CUDA
+Green Context partitions: derive persistent worker or producer-consumer
+partitions from runtime `gridDim` / `tl.num_programs` rather than compile-time
+CTA counts, and declare `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` with only
+the kernel's true minimum SM floor in `min_compute_sms`. In
+[`ignition/runtime_patches/static_triton.py`](../ignition/runtime_patches/static_triton.py),
+use `@declare_cooperative_grid_policy("clamp_largest_axis", min_compute_sms=...)`
+(or set plain `cooperative_grid_policy` / `cooperative_min_compute_sms`
+attributes on kernel objects or metadata) for Triton kernels launched through
+Inductor's static launcher, or call
+`record_cooperative_kernel_capture(function, policy=..., ...)` from custom-op
+launchers instead of reading private tracker thread-locals. Undeclared
+cooperative Triton kernels (such as Inductor reductions with compiled-in
+`RSPLIT`) default to `"fixed"` and occupancy-derived full-grid
+`min_compute_sms` so non-clampable kernels fail closed.
+
 Capture serialized variants (prefill, decode, speculative, maintenance, vision)
 in one shared CUDA graph pool via `capture_forwards`, warming and capturing
 compiled forwards in descending order of largest compiler-planned allocation
@@ -277,6 +309,16 @@ scratch) allocate inside `CoreStorage.retained_storage()`, which routes them to
 a distinct core-backed preparation pool registered with `CoreStorage`.
 
 For tight-VRAM exports where resident weights approach GPU capacity:
+- `CoreStorage.hibernate_persistent_tensors(tensors)` copies whole mappings to
+  host RAM and unmaps them without moving their virtual addresses. Supply only
+  dormant contiguous CUDA tensors. Only recorded padding and an adjoining unused
+  arena tail may extend their coverage. Budget host memory for the returned byte
+  count and do not access these tensors or aliases until
+  `restore_hibernated_persistent()` succeeds. A failed restore retains unfinished
+  backups for retry unless rollback fails, in which case close the storage.
+  `has_hibernated_persistent` reports outstanding backups. Use
+  `discard_hibernated_persistent()` only for teardown: it drops backups without
+  remapping. Export rejects `has_unmapped_persistent` even after discard.
 - `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
   device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
 - `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive

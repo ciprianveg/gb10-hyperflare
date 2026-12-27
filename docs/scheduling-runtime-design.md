@@ -189,7 +189,13 @@ clears `prefill_rate`, and leaves equal or downward transitions unchanged
 (later decode timing/acceptance updates leave physical prices intact until
 service occurs). Prefill normalizers read only the eligible prefill catalog
 (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`), excluding `MIXED` for
-`prompt_logprobs` and `deferred_prefill` requests.
+`prompt_logprobs` and `deferred_prefill` requests. Among capacities giving a
+request the same kind and prefill work, only the smallest measured capacity
+contributes. Among `MIXED` shapes giving it the same prefill work, a measured
+shape contributes only if no other measured shape with at most its rows,
+decode width, and prompt capacity does that work. `prune_padding` removes the
+other graphs for the request alone, so a dominated graph's duration estimate
+for that work never sets the normalizer.
 
 When active decoders are under-batched relative to the measured decode catalog
 and queued prefills can enter decode (`max_new_tokens > 1`, not
@@ -488,9 +494,15 @@ dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
 The transport has two frame slots. Ordinary decode and complete speculative
-rounds can fill both. While any decoder, resuming request, or terminal cleanup
-has a positive age price, every `PREFILL` chunk requires an empty queue and
-blocks following work until completion. A queued decode projects delivery at
+rounds can fill both. While any decoder, resuming request, or non-`prefill_only`
+terminal cleanup has a positive age price, every `PREFILL` chunk requires an
+empty queue and blocks following work until completion. `prefill_only` requests
+(`max_new_tokens == 0`, `!prompt_logprobs`) suppress sampling, transition
+directly from prompt completion or full-prompt `RESTORE` into `Finishing` (after
+any prompt-end `SNAPSHOT`), carry zero age and delivery-log prices, are excluded
+from `awaiting_first_token` / TTFT forcing and terminal-cleanup age pricing, and
+promote a fully cached prompt checkpoint to `Anchor` on admission. A queued
+decode projects delivery at
 its expected finish, so its projected age can be zero before it publishes
 output. If prefill wins at that projected time, the scheduler drains and
 replans using observed service rather than committing the chunk behind the
@@ -534,7 +546,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
+over rank-control protocol version 15's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (under a nonzero fraction, falling back to minimum padded
@@ -612,13 +624,33 @@ and `[device_pages, pages)` reside in host-backed CUDA VMM for unpinned
 true` stay in device VRAM across all `[0, pages)` and still participate in
 page-table remapping via D2D copies during page migration).
 Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
-device VRAM before overflowing into host VMM.
+device VRAM before overflowing into host VMM. When replicated KV planes share
+one physical host allocation across local ranks
+(`RequestScheduler::set_shared_host_kv`), peer ranks map the shared host pages
+read-only, so writable request and inbound-restore allocations stay within
+`[0, device_pages)`, and peer ranks skip migration copy bytes that land in
+shared host ranges, which local rank zero writes.
+Admission then rejects a request whose own page reservation exceeds
+`device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
+demand above it with `AdmissionError::Capacity`, before evicting any checkpoint.
 
-Inter-tier migration runs only on an idle scheduler (`active_request_count() == 0`,
-no pending submissions, `executor.outstanding() == 0`) inside planned admission
-after `can_admit_planned` succeeds, so synchronous plane copies never stall
-concurrent decoders or mutate VRAM for rejected requests:
+Inter-tier migration copies run while graph frames execute across local,
+threaded, and socket-coordinated multi-host (`Parallel`) executors. Each rank
+copies on a dedicated lowest-priority CUDA stream (`KvMigrationWorker`) in
+quanta of at most 8 MiB, each entered through the shared `CopyEngineGate`, and
+the runtime polls the batch without blocking graph submission. One batch is in
+flight at a time. A batch starts only after the last GPU fence that wrote or
+read each source checkpoint has completed; its source checkpoints stay pinned
+and its destination pages stay outside `free_pages` until the copy finishes.
+Migration starts only for admission candidates that `can_admit_planned`
+accepts, so rejected requests never mutate VRAM:
 
+- **Admission deferral:** `prepare_async_kv_migration_for_admission` computes
+  the candidate's device page demand, starts an urgent demotion or promotion
+  batch, and leaves the candidate pending with `AdmissionBlock::KvMigration`
+  until that batch finishes. A candidate that needs device pages waits behind
+  any in-flight batch, and a prefix hit waits behind an in-flight promotion of
+  its own ancestor chain; other candidates admit while the copy runs.
 - **Subtree-aware coalesced demotion:** `begin_device_demotion_batch_excluding`
   ranks all idle, unpinned, GPU-quiescent checkpoints holding device pages in a
   single bottom-up pass that propagates descendant reuse protection and access
@@ -627,15 +659,32 @@ concurrent decoders or mutate VRAM for rejected requests:
   ancestor while hot session leaves are not demoted ahead of dead sessions'
   interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
   The full admission demotion demand coalesces across cold checkpoints into one
-  synchronized plane-copy batch (chunked internally by
-  `GraphExecutor::migrate_kv_pages`) targeting unaliased host VMM pages.
+  copy batch targeting unaliased host VMM pages; with no unaliased free host
+  page, demotion returns before ranking.
 - **Selective promotion on hit:** decode-bound prefix hits
   (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
   where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
-  back into device VRAM while reserving VRAM for the request's private tail
-  pages, then refresh `AdmissionPlan` in place before commit. Short replies
-  (`max_new_tokens < 8`) and `prompt_logprobs` requests attend directly to host
-  VMM pages without bulk promotion.
+  back into device VRAM. One promotion batch coalesces every idle host-resident
+  checkpoint in the hit's ancestor chain, root first, up to 256 pages, so a
+  short budget makes shared ancestors device-resident first. Promotion leaves
+  free device pages for the request's own writable pages: its initial
+  reservation, or its full requested generation when writable pages are
+  restricted to device pages. Admission then refreshes `AdmissionPlan` in place
+  before commit. Short replies (`max_new_tokens < 8`) and `prompt_logprobs`
+  requests attend directly to host VMM pages without bulk promotion.
+- **Proactive demotion:** while no batch is in flight and free device pages
+  fall below 10 percent of `device_pages`, a background-priority batch demotes
+  up to 256 cold pages toward 20 percent free (`proactive_demotion_pages`).
+  An attempt that finds no idle unpinned device checkpoint or no unaliased free
+  host page is not repeated until the worker loop makes progress, handles an
+  admin command, or enters sleep, so waiting on in-flight frames does not rescan
+  the prefix tree.
+- **Lenient commit:** when a batch completes, each checkpoint is remapped
+  (`remap_tail_pages`) only if the batch holds its sole pin and every use
+  recorded on it has completed. A checkpoint that a reader still pins, or
+  whose use during the copy has not completed, keeps its source pages, and its
+  destination pages return to `free_pages`. A failed batch returns destination
+  pages only when the copy stream confirmed drain; otherwise they stay withheld.
 - **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
   and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
   ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
@@ -649,7 +698,8 @@ the page directly to `free_pages` without zeroing. Reclaimed pages therefore
 re-enter allocation carrying whatever prior row bytes (such as `0x7F`/`0xFF`
 FP8 E4M3FN NaN) occupy that backing storage, and are reused without pre-zeroing
 across GPU request allocations, `HostStore::fetch` prefix restores, and
-two-tier device↔host migrations (`GraphExecutor::migrate_kv_pages`).
+two-tier device↔host migrations (`KvMigrationWorker` across local, threaded,
+and multi-host `Parallel` executors).
 Complete-page transfers (published checkpoint migrations and full-page writes)
 overwrite all destination `plane.unit_bytes`, whereas partial GPU request
 allocations and any stored page carrying unwritten tail bytes retain prior

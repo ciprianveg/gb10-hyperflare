@@ -28,7 +28,7 @@ and mDNS records, see [native inference APIs](api.md).
   > recipe/core defaults. Flare reads environment variables only for:
   `CUDA_VISIBLE_DEVICES` (`--gpus` ordinals); `CUDA_DEVICE_MAX_CONNECTIONS`
   (preserved when set to a non-empty value; `flare` defaults it to `32` before
-  CUDA initialization when selecting more than one local GPU); non-Windows
+  CUDA initialization when selecting one or more local GPUs); non-Windows
   CUDA toolkit fallback
   when `[paths] cuda` is unset (`ignition/cli/environment.py`: non-empty
   `CUDA_HOME`, else `/usr/local/cuda`, unsetting blank `CUDA_HOME`; keeps
@@ -50,24 +50,51 @@ and mDNS records, see [native inference APIs](api.md).
 This repository installs recipe-free `ignition` and console script
 `ignition-core` (`python -m ignition`); `ignition` with bundled official
 recipes comes from [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
-Subcommands (`ignition/cli/__init__.py`): `export`, `debug-serve`, `bench`,
-`join`, `convert`, `edit`, `keygen`, `key-password`, `sign`, `relocate-weights`. `MODEL`
-is a recipe alias, Hub ID (`org/name[@revision]`), or local checkpoint
-directory; when omitted, `export`, `debug-serve`, and `bench` all call
-`resolve_model()` (`defaults.model`, else `UsageError`; `bench` has no
-hardcoded fallback). `MODEL --help` generates that recipe's `RecipeParameters`
-offline without importing PyTorch, probing GPUs, or reading `config.toml`.
+Subcommands (`ignition/cli/__init__.py`): `export`, `rebuild`, `debug-serve`,
+`bench`, `join`, `convert`, `edit`, `keygen`, `key-password`, `sign`,
+`relocate-weights`. `MODEL` is a recipe alias, Hub ID (`org/name[@revision]`),
+or local checkpoint directory; when omitted, `export`, `debug-serve`, and
+`bench` all call `resolve_model()` (`defaults.model`, else `UsageError`;
+`bench` has no hardcoded fallback). `MODEL --help` generates that recipe's
+`RecipeParameters` offline without importing PyTorch, probing GPUs, or reading
+`config.toml`. `ignition rebuild CORE [options]` authenticates a signed payload
+core (file, directory, or local cache entry), hydrates baseline preparation
+parameters from its `PreparationManifest`, overlays explicit CLI serving-profile
+overrides (`--max-concurrency`, `--prefill-chunk-size`, `--autotune-effort`,
+`--no-compile`, and recipe-declared parameters), validates compatibility against
+the source core's weight semantics, tensor-parallel size, and GPU architecture,
+and invokes `Recipe.rebuild(importer, plan, ...)` to export a new signed core
+without reading the original checkpoint.
 
 See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
-- Serving & diagnostics: `run`, `download`, `inspect`, `doctor`, `parallax`
+- Serving & diagnostics: `run`, `plan`, `download`, `inspect`, `doctor`, `parallax`
   (alias `worker`).
-- Trust & model cache: `trust revoke`, `models` (`list`, `inspect`, `download`
-  aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
+- Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
+  TUI) and `code exec` (single non-interactive turn). Requires unprivileged
+  user namespaces and `overlayfs`. Accepts `--url`, `--api-key`,
+  `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`,
+  `--reasoning-effort` (a level the connected server reports; the server default
+  applies when omitted), and on `exec` `--json`, `--output-schema`,
+  `--output-lark`. The TUI footer names the effort each turn is served, shows the
+  whole model id while the row has room for it, and elides the id only when the
+  row is full; the `/effort` command lists the reported levels or selects another
+  for the rest of the session, which is not written to `config.toml`. Discovers
+  Flare servers via `_ai-gateway._tcp.local.` mDNS unless `--url` is passed
+  (never probing a fixed localhost port), inherits `[server]` authentication
+  defaults (`api_key`, `api_key_file`) from `~/.config/flare/config.toml` or
+  `--config` through the shared Flare configuration loader, stores interactive
+  TUI preferences in
+  `~/.config/flare-code/config.toml`, and persists per-repository session
+  transcripts in `~/.local/share/flare-code/sessions/`.
+- Use `trust revoke` to manage publisher trust. The `models` commands are
+  `search` (alias `discover`), `list`, `inspect`, `download` (alias for
+  `flare download`), `downloads`, `select`, `remove`, and `gc`.
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
-- Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
+- Multi-host (Unix only; Windows rejects them): `agent` (`install` with
+  mutually exclusive `--join-code` / `--accept-first`, `pair [--accept-mdns]`,
   `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
-  (`discover`, `pair`, `controllers`, `check`, `prepare`, `apply`, `status`,
+  (`discover`, `pair [--accept-mdns]`, `controllers`, `check`, `prepare`, `apply`, `status`,
   `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`,
   `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
   [Orbit](orbit.md).
@@ -281,6 +308,43 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   uncached from disk. Low-level `--[no-]embedding-table-resident-scales`,
   `--no-embedding-table-prefetch`, and `--embedding-table-workers` stay hidden
   until auto-derivation is qualified across all hardware.
+  On Linux with discrete GPUs, `--embedding-table-share-directory PATH` with
+  `--embedding-table-storage ram` (or `embedding_table_storage = "ram"` in
+  `[defaults]` or `[models.<name>]`) shares immutable weight and scale planes
+  across serving processes that load the same signed core from the same
+  source inodes. The explicit flag is fail-closed: the load rejects it unless
+  the model has an embedding table catalog and storage is explicitly `ram` on
+  discrete GPUs. The host key `[paths] embedding_table_share` in `config.toml`
+  is advisory: loads that cannot share — catalog-less models, `disk`/`auto`
+  storage, integrated GPUs, non-Linux hosts, an unprovisioned directory — print one
+  startup note and use private tables, so a provisioned host key never breaks
+  unrelated models or per-invocation overrides; `--no-embedding-table-share-directory`
+  opts a single launch out. Use a node-local directory and mount it into participating
+  containers on that node. Multi-host launches and Orbit forward the path
+  verbatim to each rank and preserve it in saved groups. Provision the same
+  absolute path as a separate node-local directory on each rank host.
+  Use only with a serving UID trusted by all participants. The UID owns the
+  directory with mode `0700` and is checked on both ends of each Unix socket.
+  All processes running as that UID can publish descriptors. Use a short path
+  such as `/run/flare-tables` for Unix sockets. The canonical directory path
+  must fit the Linux Unix socket path budget, which also includes a
+  plane-specific subdirectory and socket filename: with the 108-byte
+  `sun_path`, 38 bytes remain for the directory itself.
+  One replica populates each sealed memory file. Every attached replica can
+  pass its descriptor to later starters, including after the first replica
+  exits. The final replica releases the memory. Inactive plane directories
+  and locks can be removed while all replicas are stopped. A loader waits up
+  to five minutes for another process to release a plane population lock.
+  During a mixed-version rollout with publishers that unlink their sockets
+  before releasing the table, keep a responsive publisher for both planes
+  throughout each replacement.
+  The publisher remaps the plane after sealing it against writes across
+  processes and populates page tables for its read-only view. Attached replicas
+  prepare their own page tables. For a core with multiple deployments, the
+  host RAM feasibility check budgets a full resident table per process. A
+  later replica can fail that check even when it would reuse a resident copy.
+  Allow the first loader's memory cgroup to hold the table.
+  A rolling change to a different core can temporarily hold both tables.
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
   recipe's canonical name; `--served-model-name` (`[models.<name>]
   served_model_name`) replaces advertised aliases while keeping the canonical ID
@@ -293,7 +357,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   resources (rejecting undeclared names and out-of-range values), and remain
   overridden by explicit per-request `core_parameters`. `--host` accepts numeric IPv4 or unbracketed
   IPv6 (`::1`). `--api-key-file` (`[server] api_key_file`, exclusive with
-  `[server] api_key`) loads the bearer key from a file. `--video-dir PATH` sets
+  `[server] api_key`) loads the bearer key from a file. `--allow-origin ORIGIN`
+  (repeatable; overrides `[server] allowed_origins`) permits exact
+  `http://host[:port]` or `https://host[:port]` browser origins for
+  cross-origin WebSocket upgrades and unauthenticated state-changing HTTP
+  requests (wildcards and `"null"` are rejected); `flare orbit run` forwards
+  `--allow-origin` to rank zero. `--video-dir PATH` sets
   the directory storing `/v1/videos` job records and completed MP4 files
   (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
   `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
@@ -304,17 +373,16 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
   (`[server] sleep_on_idle`, default `off`) accepts `off` or a positive
   whole-second duration of at least `1s` (for example `5m`, `300s`, `1h`) and
-  puts a VMM-sleep-capable server to sleep automatically after that idle
-  duration with no active HTTP or WebSocket generation requests.
+  puts a VMM-sleep-capable server (autoregressive, multimodal, or
+  pure-diffusion) to sleep automatically after that idle duration with no
+  active HTTP, WebSocket, or background video generation requests.
   `--sleep-on-idle-level 1|2|auto` (`[server] sleep_on_idle_level`, default
   `auto`) selects level 2 on integrated unified-memory GPUs and level 1 on
   discrete GPUs. Enabling `--sleep-on-idle` (or `[server] sleep_on_idle`)
   implies `wake_on_request = true` by default unless `--no-wake-on-request` or
   `[server] wake_on_request = false` is explicitly set (used by Orbit
-  multi-standby GPU sharing). Explicit CLI `--sleep-on-idle` /
-  `--wake-on-request` fails on pure-diffusion runtimes; host-configured
-  `[server] sleep_on_idle` warns and skips on pure-diffusion cores. `flare orbit
-  run` forwards these flags to rank zero.
+  multi-standby GPU sharing). `flare orbit run` forwards these flags to rank
+  zero.
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
@@ -332,11 +400,35 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 
 ### Runtime memory limits
 
-`--kv-cache-limit auto` (default, `[memory] kv_cache_limit`) resolves to
-`memory` on discrete GPUs, to a `concurrency` ceiling (`active *
-max_sequence_tokens + draft pages`) with the `8,192`-token/request automatic
-concurrency floor (clamped if `max_sequence_tokens < 8192`) on unified-memory
-GPUs, and to a clean no-op on `zero_kv` cores. `--kv-cache-limit memory` uses
+Hardware discovery classifies each visible GPU into one of three device memory
+classes outside the serving policy engine:
+
+- `discrete`: dedicated accelerator VRAM with separate host system RAM. Automatic
+  serving budgets all free VRAM after the `64 MiB` driver margin and core
+  `reserve_bytes`, allows automatic concurrency up to the core's prepared
+  `max_active`, and resolves `--kv-cache-limit auto` to `memory`.
+- `unified_dedicated`: dedicated unified-DRAM inference hosts (such as Linux
+  DGX Spark or Jetson). Automatic serving budgets available unified DRAM after
+  the `64 MiB` driver margin, core `reserve_bytes`, and scaled host service
+  reserve (`min(2 GiB, total / 32) + 5%` above `16 GiB`), caps automatic
+  concurrency at `min(max_active, 8)` (matching unified-DRAM bandwidth
+  saturation while bounding continuation state, uploaded batch graphs, and
+  unified Engram KV priority reservation), and resolves `--kv-cache-limit auto`
+  to `memory`.
+- `unified_shared`: unified-DRAM workstations shared with an interactive
+  desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
+  is omitted, automatic serving caps combined GPU and host serving allocations
+  at `min(50% of CUDA-visible total memory, available unified DRAM after
+  reserves, obtainable Windows commit)`, caps automatic concurrency at
+  `min(max_active, 4)`, and resolves `--kv-cache-limit auto` to `shared`
+  (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)`
+  tokens plus private draft pages) so small models do not pin the entire 50%
+  ceiling at startup. Passing `--memory-limit greedy` or a numeric
+  `--memory-limit` promotes concurrency and `--kv-cache-limit auto` resolution
+  to `unified_dedicated` (`min(max_active, 8)` and `memory`).
+
+`--kv-cache-limit auto` (default, `[memory] kv_cache_limit`) is a clean no-op
+on `zero_kv` cores. `--kv-cache-limit memory` uses
 remaining memory for KV; `context` caps useful
 KV history (prompt + generated tokens) at one prepared context; `concurrency`
 caps it at one context per selected active request (concurrency 3 uses three
@@ -344,7 +436,8 @@ contexts even on batch-4 graphs). Short requests share the pool in `context` mod
 to logical pages plus required private draft-page storage using the prepared
 ceiling before fitting physical memory, bounded by available memory and virtual
 extents. Minimum floors: one history page plus draft storage per active request
-in capped modes, and `8,192` tokens/request in `memory` mode; smaller pools
+in explicit capped modes, and `8,192` tokens/request (clamped to
+`max_sequence_tokens` in `shared` mode) in `memory` and `auto` modes; smaller pools
 fail startup. A positive integer, such as `--kv-cache-limit 262144`, targets
 that many total tokens across the shared physical KV pool, including private
 draft storage. It rounds down to complete logical pages and uses fewer pages
@@ -352,26 +445,51 @@ when memory or a prepared extent limits capacity. A value too small for the
 selected requests and their draft pages fails startup. A numeric limit below the
 prepared prefill chunk size is rejected before GPU allocation.
 
+When `--max-concurrency` is omitted, automatic concurrency fitting sheds
+concurrency from the device-class ceiling down to `min(2, ceiling)` before
+cutting sequence length: above concurrency 2, resident deployments require
+`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 8,192)` KV
+tokens (clamped to any active ceiling and virtual extent) and `DEVICE_POOL`
+deployments require `min(max_sequence_tokens, 131,072)` KV tokens (unless an
+explicit `--pool-vram` is set). At concurrency 2, Flare holds two slots while
+allowing KV capacity to shrink down to the `8,192`-token/slot floor (and
+engaging guarded `--kv-cache-extend auto` on discrete GPUs), dropping from 2 to
+1 only if two slots cannot fit their minimum state rows, pool minima, and KV
+floor. Multi-deployment selection likewise prefers a resident deployment that
+fits `min(max_sequence_tokens, 131,072)` KV tokens at concurrency `>= 2` over
+falling back to weight offloading (`DEVICE_POOL`, `AsyncTransfer`, or
+`MappedHost` weights), while ranking 1-slot survival retries behind multi-slot
+deployments.
+
 When sizing device pools automatically, Flare first budgets for 131,072 shared
-KV tokens (128K), up to the selected mode and prepared extent. Mandatory pool
+KV tokens (128 Ki), up to the selected mode and prepared extent. Mandatory pool
 staging and execution storage take precedence when VRAM is tight. Additional
 VRAM grows the device pools, and any remainder can grow KV up to its limit.
-An explicit token count replaces the 128K preference. With a numeric target,
+An explicit token count replaces the 128 Ki preference. With a numeric target,
 an explicit `--pool-vram` remains an upper bound on the device pool. With a
 named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
-When the full expert pool and 128K KV fit together, both retain their
-usual allocation and remaining space can grow KV. For a resident-only
-deployment, automatic concurrency uses the selected KV mode's normal minimum.
-A numeric KV target applies to both resident and pooled deployments.
-With automatic expert pools, Flare keeps the highest request count that
-fits the preferred KV target. If even one request falls short, it uses the
-available cache. CLI and configuration values for `max_concurrency` fix the
-count. With automatic device pools on a single discrete GPU, Flare can estimate
-the starting count from the core's graph records and compiled kernels, then
-verify the fit on the GPU. It reuses resident weights as it adds graph variants.
-A graph set that exceeds the available budget can require a cold retry.
-Prefix checkpoints borrow shared KV backing under shared eviction
+When the full expert pool and 128 Ki KV fit together, both retain their
+usual allocation and remaining space can grow KV. CLI and configuration values
+for `max_concurrency` fix the request count. On a single discrete GPU, Flare can
+estimate the starting count from the core's graph records and compiled kernels,
+then verify the fit on the GPU while reusing resident weights as it adds graph
+variants. A graph set that exceeds the available budget can require a cold
+retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
+
+On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
+Flare defaults to 50% of CUDA-visible unified memory. A GPU reporting 64 GiB
+gives Flare at most 32 GiB, whether other applications start before or after
+Flare. Available memory after the usual reserves and the Windows commit limit
+can reduce the budget further. The ceiling applies once across all integrated
+ranks on a host.
+
+`--memory-limit greedy` uses available memory after the usual reserves without
+the 50% shared-workstation ceiling and promotes automatic concurrency and KV
+policy to `unified_dedicated`. This is the default on discrete GPUs and
+dedicated Linux unified-memory hosts, including DGX Spark. Set
+`limit = "greedy"` under `[memory]` to persist that choice. The command line
+overrides both `[memory] limit` and `[memory] reserve`.
 
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,
 scratch, state, caches); `-30g` leaves `30 GiB` free at startup; `0.8` budgets
@@ -381,9 +499,11 @@ and `GiB`); occupied/reserve forms require a suffix, bare fractions must lie in
 `(0, 1]`, and zero/negative-fraction/nonfinite/overflow values are rejected.
 Both `--memory-limit -30g` and `--memory-limit=-30g` work.
 
-An explicit `--memory-limit` or configured `[memory] reserve` replaces default
-serving reserve, `64 MiB` driver margin, and integrated-GPU reserves with no
-hidden reserve subtracted on top. Integrated GPUs charge resident host tables,
+A numeric `--memory-limit`, numeric `[memory] limit`, or configured `[memory]
+reserve` replaces the workstation ceiling, default serving reserve, `64 MiB`
+driver margin, and integrated-GPU reserves. An explicit `0.5` therefore allows
+more memory under pressure than the automatic RTX Spark budget on Windows.
+Integrated GPUs charge resident host tables,
 embedding row caches, and prefix-cache host pools once per host against the
 same physical budget. Occupied caps below fixed resources fail pre-load; the
 loader reconciles observed footprint post-graph-upload (NVML on discrete GPUs;
@@ -396,6 +516,83 @@ hosts running with a nonzero embedding row cache, startup also warns on stderr
 when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
 TP ranks agree on a shared backable capacity. Runtime memory flags are absent
 from `ignition export` and `debug-serve`.
+
+### Searching for published cores
+
+```sh
+flare models search
+flare models search qwen --platform gb10
+flare models search --platform gb202 --tp 2
+flare models search --platform gb202 --tp 2 --topology multi-host
+flare models search --platform gb300 --tp 2 --topology single-host
+flare models search --gpus 1,2
+flare models search --platform gb10 --tensor-parallel 4
+flare models search qwen --all --json
+```
+
+`flare models search [QUERY]` (alias `flare models discover`) searches the
+public Hugging Face catalog used by the Windows app. The catalog searches
+repository names for `flare` and `hyperflare` and queries each
+[model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
+separately. Each search returns up to 500 repositories. Flare combines
+successful searches, removes duplicates and matches the query against any
+part of the repository ID, ignoring case. It keeps up to 50 matches ranked
+by downloads before filtering by GPU. Use `flare models list` for the local
+cache.
+
+By default, search uses the GPU platform detection from `flare download`
+and shows single-GPU deployments. Use `--platform` to choose a target
+without probing the host or `--gpus` to select visible GPU ordinals on one
+platform. If detection cannot select one platform, browsing shows all
+matches. An explicit TP request requires a detected or selected platform.
+
+`--tensor-parallel N` (alias `--tp N`) requests exactly N ranks. With
+`--gpus`, N defaults to the number of selected GPUs. An explicit N overrides
+that count. Selecting multiple local GPUs requests a single-host deployment.
+With one or no GPU indices and N greater than one, the platform sets the
+default layout. Use `--topology single-host` or `--topology multi-host` to
+choose a layout explicitly. Multi-host searches require at least two ranks
+and accept at most one local GPU index.
+
+| Selected platform | Default TP2 search target |
+|---|---|
+| `gb10`, `ga10b`, `gb10b` | Two hosts with one integrated GPU each |
+| `gb300` | Two hosts with one GB300 each, including DGX Station searches |
+| Other platforms, including `gb202` RTX cards | Two GPUs on one host |
+
+For example, on a DGX Station with GB300 at ordinal 0 and two GB202 cards
+at ordinals 1 and 2, `--gpus 1,2` searches for local TP2. `--gpus 0 --tp 2`
+searches for a two-host GB300 deployment. On a host with two GB300 GPUs,
+`--gpus 0,1` searches for local TP2. Search does not check peer
+availability, transport support, local capacity or memory fit.
+
+For TP1, search checks the platform revision or its `-tp1` fallback. For
+larger N, it checks the platform revision and, if no matching deployment
+is listed, the exact `<platform>-tp<N>` revision when present. To download
+a match on a separate revision, select it with `ORG/MODEL@REVISION`.
+Search checks each deployment's rank files against the
+[exporter's naming convention](signing.md#make-a-core-discoverable-on-hugging-face).
+Use `--all` to include other matches and see why they were excluded. If
+neither revision confirms a match, the CLI favors a revision listing the
+requested rank count with uncertain layout or platform. An unreadable
+revision leaves availability unknown even if the other revision lists
+only incompatible builds.
+
+`--json` reports `platform`, `tensor_parallel` and `topology` (null without a
+target), whether results are `filtered`, whether `single_gpu_only` is active,
+the number of matches `hidden` and a `models` array. Each entry gives the
+repository `id`, the target's `published_build` status (`single_gpu`,
+`single_host`, `multi_host`, `unavailable` or `unknown`), a `reason` and the
+`deployments` observed on the target revision. Each deployment lists
+its ID, rank count, platform and topology. An unknown platform or topology
+is null. A different platform's `revision` may supply display metadata.
+When the Hub reports an update time for the displayed revision, the terminal
+shows its UTC date as `Hub updated YYYY-MM-DD`. JSON preserves the full
+timestamp in `revision_updated_at` or an empty string if unavailable.
+`revision_bytes` sums the sizes of all files on that revision when available.
+Search reads unverified metadata only. It neither downloads core payloads
+nor grants publisher trust. Use [`flare plan`](#serving-plans) to estimate
+memory needs after downloading a core.
 
 ### Downloading published cores
 
@@ -438,8 +635,10 @@ download flags.
   redirects); tokens never go off-origin; SHA-256 ETags quarantine/retry bad
   bytes once, while opaque ETags leave signed core verification authoritative.
   Matching complete files in `[paths] hub_cache` (default
-  `~/.cache/huggingface/hub`) at the pinned commit (verified by size + LFS
-  SHA-256 or Git blob hash) copy read-only into transport without mutating or
+  `~/.cache/huggingface/hub`) at the pinned commit snapshot or the repository's
+  content-addressed `blobs/` store (verified by size + LFS SHA-256 or Git blob
+  hash) are adopted read-only into transport (via Linux `FICLONE` copy-on-write
+  reflink when supported, falling back to a streaming copy) without mutating or
   locking the user cache (`--offline` skips it).
 - **Updates and offline bound records.** Local exports have no Hub origin.
   Unqualified Hub-origin `MODEL` checks its recorded repo/revision on
@@ -515,13 +714,13 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
-| `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
+| `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
@@ -529,11 +728,12 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
-`audio_voices_dir`, read-only `hub_cache`), and `[roce]`, ignoring unused keys
+`audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), and `[roce]`, ignoring unused keys
 everywhere except `[prefix_cache]` and `[roce]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[memory]` and `[defaults] embedding_table_storage`, while desktop forwarding of
+`[memory]`, `[defaults] embedding_table_storage`, and the advisory
+`[paths] embedding_table_share` (attached only under the `ram` dropdown), while desktop forwarding of
 `[server] scheduler_policy`, `[models.<name>] served_model_name`, and
 `[models.<name>] embedding_table_storage` remains tracked in
 [TODO.txt](TODO.txt). `[roce]` applies to multi-host serving ranks, core
@@ -544,8 +744,9 @@ other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-tra
 filename or `--served-model-name` (conflicts error unless `--max-concurrency`
 overrides). On `orbit run`, host `[memory] limit` or `[memory] reserve` applies
 when neither flags nor a saved group set `--memory-limit` and never persists
-into saved group definitions. Sampling defaults and bounds come from core
-metadata (only `[server] thinking_token_budget` is configurable).
+into saved group definitions. Sampling defaults and bounds, and any declared
+reasoning-effort vocabulary with its served default, come from core metadata
+(only `[server] thinking_token_budget` is configurable).
 
 ### 3.4 Configuration boundaries
 
@@ -579,6 +780,80 @@ metadata (only `[server] thinking_token_budget` is configurable).
   and prefix-cache stages that run alongside mapped-host weight loading replay
   in canonical stage order after `Load weights` completes with a
   ` · overlapped` detail suffix and their original measured elapsed times.
+
+### Serving plans
+
+`flare plan CORE [--json]` previews a single-host launch on the visible GPUs.
+Use the same placement, memory and policy settings as `flare run` to compare
+automatic placement with an explicit choice. The parser rejects options for
+launching peers, granting trust, configuring API credentials or media directories,
+advertising the server and changing startup diagnostics.
+
+```sh
+flare plan model.safetensors
+flare plan model.safetensors --gpus 0,1 --max-concurrency 4 --json
+```
+
+The command accepts local paths, installed `MODEL[@VERSION]` names and cached
+Hub repositories. It keeps the installed version, checks signed metadata and
+uses the same isolated hardware probe and deployment selector as `flare run`.
+Use `--offline` to skip online publisher checks. By default, planning verifies
+signed metadata. `--verify-weights` also reads and hashes stored payload data.
+Planning never downloads a core, changes the default version, grants execution
+trust, creates serving contexts or starts a listener. Use `flare download` for
+a missing core and `flare orbit run CORE --dry-run` for multi-host placement.
+
+The report identifies the core, its publisher, and the cached Hub revision and
+commit when recorded. It describes the selected deployment, other deployments
+the selector considered, and why they ranked lower or failed a constraint.
+Pinning a deployment bypasses that comparison. GPU ordinals follow rank order.
+For automatic placement across multiple GPUs, `used_nvlink_clique` reports
+whether all selected GPUs have direct NVLink connections. The value is null
+when the planner did not make that choice.
+
+The serving section shows the scheduler, bind address, idle sleep level, wake
+policy and prefix-cache offload settings. The CLI and config lines list
+overrides. JSON includes the source of each reported option in
+`setting_sources`. Credentials, private directory names and pool addresses
+are omitted.
+
+For payload cores, the pre-context feasibility check estimates concurrency,
+speculative verification widths, embedding storage and cache capacity. Use
+`--json` to compare the following values across runs.
+
+- `deployment_candidates` gives the selector's outcome and reason for each
+  candidate it evaluated.
+- `memory_limit` records the requested setting or `null` for automatic sizing.
+  Each entry in `ranks` gives the memory snapshot, fixed weights, effective
+  `occupied_limit_bytes` and remaining cache and pool budget for that GPU.
+  Integrated ranks share the occupied limit. A free-memory reserve appears
+  as headroom and leaves `occupied_limit_bytes` null.
+  `estimates.memory` gives the reserves, host
+  allocations and embedding budget used in the calculation. Its
+  `embedding_promotion` field gives the number of complete tables in RAM and
+  the next cache budget that would allow another table to fit.
+- `estimates.cache` gives execution and snapshot rows, device pool bounds and
+  sizes per rank, and per-rank KV, state and transfer bytes. Snapshot rows
+  alias KV storage. On unified memory the async device reserve already
+  includes host pools and bounce buffers.
+- `estimates.device_kv_tokens` counts shared logical pages once across all
+  ranks, including draft storage. The KV preference guides device pool
+  sizing. The minimum takes precedence when it exceeds that preference.
+  `estimates.host_kv_tokens` estimates extra capacity assuming compatible
+  host-backed CUDA virtual memory. On discrete GPUs, the host budget reserves
+  prefix-cache and input storage, fixed mappings and mandatory embedding
+  allocations before sizing KV extension and transfer pools. An explicit row
+  cache size or a request to keep scales in RAM reserves that space even with
+  automatic table placement. If a smaller transfer pool frees GPU memory for
+  KV pages, the preview uses the revised page count to estimate host KV and
+  the remaining budget for embedding tables.
+
+Graph upload, host allocation limits, table promotion and memory use by other
+processes can change the final sizes. A failed pool or cache calculation
+stops the preview. Legacy cores report placement after basic option and device
+checks. They skip payload-specific cache, concurrency and speculative graph
+validation. Use `flare inspect` to read prepared limits on a machine without a
+compatible GPU.
 
 ### 5.3 `flare inspect`
 

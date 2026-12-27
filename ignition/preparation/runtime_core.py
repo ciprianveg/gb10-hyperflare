@@ -15,6 +15,19 @@ import json
 from pathlib import Path
 import weakref
 
+QUEUED_UPLOAD_CAPABILITIES = ((8, 0), (8, 6), (8, 9))
+_QUEUED_UPLOAD_SOURCE = Path(__file__).with_name("queued_upload.ptx")
+_QUEUED_UPLOAD_SM89_MODULE_NAME = "queued_upload_sm89"
+
+
+def queued_upload_module_name(capability: tuple[int, int]) -> str:
+    """Return the exported queued-upload module name for ``capability``.
+
+    SM89 keeps ``queued_upload_sm89`` so newly exported Ada cores remain
+    loadable by older Helios builds; Ampere targets emit ``queued_upload``.
+    """
+    return _QUEUED_UPLOAD_SM89_MODULE_NAME if capability == (8, 9) else _QUEUED_UPLOAD_SOURCE.stem
+
 
 @dataclass(frozen=True)
 class Reference:
@@ -472,6 +485,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         raise RuntimeError("native core allocator failed") from storage.error
     if prepared._consumed:
         raise RuntimeError("runtime core export requires an unused prepared model")
+    if getattr(storage, "has_unmapped_persistent", False):
+        raise RuntimeError("cannot export runtime core with hibernated or invalid persistent mappings")
     context, _ = flare_heliopause.current_context()
     flare_heliopause.export_synchronize(context, (prepared, storage, images))
     dynamic = tuple(storage.dynamic_regions)
@@ -531,7 +546,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(
-        numeric_bounds, storage.numeric_storage, prepared.buffers, zero_ranges=zero_ranges)
+        numeric_bounds, storage.numeric_storage, prepared.buffers,
+        zero_ranges=zero_ranges, rebuild_weights=getattr(prepared, "rebuild_weights", None))
     # Warmup/binding has finalized expert storage by export time.
     from . import provenance
     provenance.flush_finalizers()
@@ -539,12 +555,15 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
     extra_modules = {}
-    if getattr(prepared, "async_transfers", ()) and torch.cuda.get_device_capability(storage.device) == (8, 9):
-        from .cubin import compile_cubin
+    if getattr(prepared, "async_transfers", ()):
+        capability = tuple(int(x) for x in torch.cuda.get_device_capability(storage.device))
+        if capability in QUEUED_UPLOAD_CAPABILITIES:
+            from .cubin import compile_cubin
 
-        source = Path(__file__).with_name("queued_upload_sm89.ptx")
-        kernel_cache = None if cache is None else cache.kernel_cache
-        extra_modules[source.stem] = str(compile_cubin(source, (8, 9), kernel_cache, "queued_upload"))
+            kernel_cache = None if cache is None else cache.kernel_cache
+            extra_modules[queued_upload_module_name(capability)] = str(
+                compile_cubin(_QUEUED_UPLOAD_SOURCE, capability, kernel_cache, "queued_upload")
+            )
     server = None if bundle_only else {**prepared.server_config, **options}
     if server is not None and "sampling_defaults" in server and server["sampling_defaults"] is None:
         server = {key: value for key, value in server.items() if key != "sampling_defaults"}
@@ -555,7 +574,12 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         and bool(model_contract["cache"].get("codec_layout"))
     )
     if has_codec_layout:
-        from .kv_codec import GPU_CODEC_MODULE_NAME, compile_gpu_codec_cubin
+        from .kv_codec import (
+            GPU_CODEC_MODULE_NAME,
+            codec_sm_headroom_warning,
+            compile_gpu_codec_cubin,
+            query_codec_sm_partition_budget,
+        )
 
         cubin_path = compile_gpu_codec_cubin(
             device=storage.device,
@@ -570,6 +594,33 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             cache_copy["codec_layout"] = layout_copy
             contract_copy["cache"] = cache_copy
             server = {**server, "model_contract": contract_copy}
+        workers = getattr(prepared, "persistent_workers", ())
+        worker_sm_count = max((worker.worker_sm_count for worker in workers), default=0)
+        worker_names = frozenset(worker.name for worker in workers)
+        codec_budget = query_codec_sm_partition_budget(
+            storage.device,
+            worker_sm_count=worker_sm_count,
+        )
+        if codec_budget is None:
+            headroom_warning = (
+                f"could not query CUDA SM resource partition geometry for device {storage.device!r}; "
+                "bundled GPU KV codec min_compute_sms headroom was not verified"
+            )
+        else:
+            headroom_warning = codec_sm_headroom_warning(
+                prepared.graphs,
+                codec_budget,
+                worker_graphs=worker_names,
+            )
+        if headroom_warning is not None:
+            import warnings
+
+            warnings.warn(headroom_warning, RuntimeWarning, stacklevel=2)
+            console = getattr(progress, "console", None)
+            if console is not None:
+                console.print(f"Warning: {headroom_warning}", style="yellow", highlight=False)
+            elif progress is not None:
+                progress(f"warning: {headroom_warning}")
     execution_manifest = prepared.export_manifest()
     server = _populate_default_text_outputs(server, execution_manifest)
     request = dict(path=str(path), context=context, rank=storage.rank, granularity=storage.granularity,
@@ -583,6 +634,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         events=prepared.export_events, numeric=numeric, inactive=inactive,
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
+        device_window=getattr(storage, "device_window", None),
         execution=execution_manifest, server=server,
         external_extents=[
             {

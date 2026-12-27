@@ -38,6 +38,8 @@ pub struct Server {
     pub port: Option<std::num::NonZeroU16>,
     pub api_key: Option<String>,
     pub api_key_file: Option<String>,
+    /// Exact browser origins permitted for cross-origin requests and WebSocket upgrades.
+    pub allowed_origins: Vec<String>,
     /// Whether a non-loopback HTTP endpoint is advertised over mDNS. Unset, `flare run`
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
@@ -109,6 +111,8 @@ pub struct Paths {
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
     pub audio_voices_dir: Option<String>,
+    /// Private host directory through which local replicas share RAM-resident embedding tables.
+    pub embedding_table_share: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -148,6 +152,7 @@ impl Configuration {
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
+        configuration.allowed_origins()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
             parse_embedding_storage(value, "defaults.embedding_table_storage")?;
         }
@@ -255,6 +260,12 @@ impl Configuration {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+    /// Host directory through which local replicas share RAM-resident embedding tables
+    /// (`--embedding-table-share-directory`).
+    pub fn embedding_table_share(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.embedding_table_share.as_deref())
+            .map(|path| expand(home, Path::new(path)))
     }
 
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {
@@ -404,6 +415,18 @@ impl Configuration {
     pub fn wake_on_request(&self) -> bool {
         self.server.wake_on_request.unwrap_or(false)
     }
+
+    pub fn allowed_origins(&self) -> Result<Vec<String>, Failure> {
+        let mut normalized = Vec::with_capacity(self.server.allowed_origins.len());
+        for origin in &self.server.allowed_origins {
+            let canonical = flare_helios::server::normalize_browser_origin(origin)
+                .map_err(|error| format!("server.allowed_origins: {error}"))?;
+            if !normalized.contains(&canonical) {
+                normalized.push(canonical);
+            }
+        }
+        Ok(normalized)
+    }
 }
 
 pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>, Failure> {
@@ -463,7 +486,7 @@ checkout = "  ~/src/hyperflare-inference  "
             format!(
                 r#"
 [server]
-api_key_file = "{}"
+api_key_file = {}
 scheduler_policy = "throughput"
 
 [defaults]
@@ -481,7 +504,7 @@ pool_ca = "~/ca.pem"
 served_model_name = "demo-alias"
 embedding_table_storage = "disk"
 "#,
-                key_file.display()
+                toml::Value::String(key_file.display().to_string())
             ),
         )
         .unwrap();
@@ -489,6 +512,17 @@ embedding_table_storage = "disk"
         assert_eq!(
             cfg.api_key_with_home(None, Some(dir.path())).unwrap(),
             "file-secret"
+        );
+        // Backslash-separated Windows paths (e.g., `C:\Users\...`) must serialize as valid TOML.
+        let windows_path = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpTest\api.key";
+        let windows_cfg = Configuration::parse(&format!(
+            "[server]\napi_key_file = {}\n",
+            toml::Value::String(windows_path.to_owned())
+        ))
+        .unwrap();
+        assert_eq!(
+            windows_cfg.server.api_key_file.as_deref(),
+            Some(windows_path)
         );
         assert_eq!(cfg.scheduler_policy().unwrap(), Some("throughput"));
         assert_eq!(
@@ -532,6 +566,14 @@ embedding_table_storage = "disk"
                 "hybrid_embedding_storage.toml",
                 "[defaults]\nembedding_table_storage = \"hybrid\"\n",
             ),
+            (
+                "wildcard_allowed_origin.toml",
+                "[server]\nallowed_origins = [\"*\"]\n",
+            ),
+            (
+                "path_allowed_origin.toml",
+                "[server]\nallowed_origins = [\"http://localhost:3000/app\"]\n",
+            ),
         ] {
             let path = dir.path().join(name);
             std::fs::write(&path, text).unwrap();
@@ -540,6 +582,14 @@ embedding_table_storage = "disk"
                 "{name} should fail validation"
             );
         }
+        let origins_cfg = Configuration::parse(
+            "[server]\nallowed_origins = [\"HTTP://LOCALHOST:80\", \"http://localhost\", \"https://ui.example:443\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            origins_cfg.allowed_origins().unwrap(),
+            vec!["http://localhost", "https://ui.example"]
+        );
         // Empty `memory.limit = ""` matches Python Ignition's built-in unset default.
         let empty_limit = Configuration::parse("[memory]\nlimit = \"\"\n").unwrap();
         assert_eq!(empty_limit.memory_limit().unwrap(), None);

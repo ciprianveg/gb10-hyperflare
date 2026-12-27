@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -21,7 +22,7 @@ DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_ed
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
 CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
-          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 23),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 24),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -37,7 +38,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
-           "KV_MIGRATION_EDGE ", 10),
+           "KV_MIGRATION_EDGE ", 11),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
@@ -46,8 +47,21 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "DIFFUSION_LIFECYCLE_EDGE ", 37),
           ("GrammarDelivery",
            "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
-           "GRAMMAR_DELIVERY_EDGE ", 20)]
-MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
+           "GRAMMAR_DELIVERY_EDGE ", 20),
+          ("MultiRankGrammarDelivery",
+           "grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model",
+           "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
+          ("ParallelProtocol",
+           "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
+           "PARALLEL_PROTOCOL_EDGE ", 31)]
+SHARED_RESIDENT_CHECK = (
+    "SharedResident",
+    "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
+    "SHARED_RESIDENT_EDGE ", 4,
+)
+MODELS = [check[0] for check in CHECKS] + ["RankDispatch", SHARED_RESIDENT_CHECK[0]]
+if sys.platform == "linux":
+    CHECKS.append(SHARED_RESIDENT_CHECK)
 
 OBSERVED_BRIDGES = {
     "DiffusionLifecycle": (
@@ -435,6 +449,16 @@ def main():
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
         ]
+        if sys.platform == "linux":
+            aux_tests += [
+                "engram::reader::tests::shared_process::concurrent_cold_replicas_share_both_planes",
+                "engram::reader::tests::shared_process::stalled_peer_allows_reuse_but_never_a_duplicate_table",
+                "engram::reader::tests::shared_process::peer_exit_during_descriptor_exchange_allows_population",
+                "engram::reader::tests::shared_process::unsealed_published_plane_is_rejected",
+                "engram::reader::tests::shared_process::partially_sealed_published_plane_is_rejected",
+                "engram::reader::tests::shared_process::plane_failure_cancels_the_sibling_population_lock",
+                "engram::reader::tests::shared_process::shared_read_only_mappings_preserve_thp_advice",
+            ]
         def run_aux(test):
             output = run([str(test_bin), test, "--exact"])
             if "1 passed; 0 failed" not in output:
@@ -445,6 +469,7 @@ def main():
                 future.result()
         if args.mutations:
             model_mutations = [
+                ("SharedResident", "before.endpoints = {}", "TRUE", "SingleGeneration"),
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
                 ("Lifecycle",
@@ -571,12 +596,40 @@ def main():
                  "    /\\ before.coordPhase = \"Idle\"\n"
                  "    /\\ ~before.drain\n"
                  "    /\\ ~before.peerExited\n"
-                 "    /\\ before.pending = {}",
+                 "    /\\ ~before.coordMigration",
                  "CoordPublishMigration(before, after) ==\n"
                  "    /\\ before.coordPhase = \"Idle\"\n"
                  "    /\\ ~before.drain\n"
                  "    /\\ ~before.peerExited",
-                 "MigrationRequiresIdle"),
+                 "MigrationSerialized"),
+                ("DispatchRing",
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ \\A p \\in Peers : before.peerMigAck[p] = before.migrationEpoch\n"
+                 "    /\\ after = [before EXCEPT !.coordMigration = FALSE]",
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ after = [before EXCEPT !.coordMigration = FALSE]",
+                 "MigrationSerialized"),
+                ("DispatchRing",
+                 "        !.peerMigAck[p] = before.peerMigration[p] - 1,\n"
+                 "        !.peerExited = TRUE,\n"
+                 "        !.undrainedMigration = TRUE,",
+                 "        !.peerMigAck[p] = before.peerMigration[p] - 1,\n"
+                 "        !.undrainedMigration = TRUE,",
+                 "UndrainedMigrationStopsServing"),
+                ("DispatchRing",
+                 "    /\\ \\E p \\in Peers : before.peerMigAck[p] < before.migrationEpoch\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "        !.coordMigration = FALSE,\n"
+                 "        !.drain = TRUE,\n"
+                 "        !.coordPhase = \"Draining\"]",
+                 "    /\\ \\E p \\in Peers : before.peerMigAck[p] < before.migrationEpoch\n"
+                 "    /\\ after = [before EXCEPT !.coordMigration = FALSE]",
+                 "MigrationSerialized"),
+                ("DispatchRing",
+                 "    /\\ before.peerInFlight[p] = {}\n"
+                 "    /\\ ~PeerMigrating(before, p)\n",
+                 "    /\\ before.peerInFlight[p] = {}\n",
+                 "NoAbandonedInFlightWork"),
                 ("ReclaimedPageMasking",
                  "    /\\ readExtent \\in 1..before.reqValid",
                  "    /\\ readExtent \\in ValidCounts",
@@ -631,6 +684,21 @@ def main():
                  "    /\\ seq <= before.submitted\n"
                  "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
                  "CommitSeqMonotonic"),
+                ("MultiRankGrammarDelivery",
+                 "BeginRank(before, after, seq, r, constrained) ==\n"
+                 "    /\\ r \\in Ranks\n"
+                 "    /\\ constrained \\in BOOLEAN\n"
+                 "    /\\ seq \\in 1..MaxSeq\n"
+                 "    /\\ ~before.cancelled",
+                 "BeginRank(before, after, seq, r, constrained) ==\n"
+                 "    /\\ r \\in Ranks\n"
+                 "    /\\ constrained \\in BOOLEAN\n"
+                 "    /\\ seq \\in 1..MaxSeq",
+                 "NoLateActivationAfterCancelRelease"),
+                ("MultiRankGrammarDelivery",
+                 "           retired == (before.frameFinished[p] + aborted) = AllRanksMask",
+                 "           retired == before.frameFinished[p] = AllRanksMask",
+                 "DisjointFinishAbort"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -736,9 +804,50 @@ def main():
                  "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages",
                  "MigrationRequiresQuiescence"),
                 ("KvMigration",
+                 "CommitDemote(before, after) ==\n    /\\ before.migDir = 1\n    /\\ LET quiescent == before.cpPins = 1 /\\ before.lastUse <= before.done\n           unquiescent == before.cpPins # 1 \\/ before.lastUse > before.done\n       IN after = IF quiescent THEN [before EXCEPT",
+                 "CommitDemote(before, after) ==\n    /\\ before.migDir = 1\n    /\\ LET quiescent == TRUE\n           unquiescent == before.cpPins # 1 \\/ before.lastUse > before.done\n       IN after = IF quiescent THEN [before EXCEPT",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
+                ("KvMigration",
+                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in HostPages",
+                 "    /\\ TRUE\n    /\\ before.cpPage \\in HostPages",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "CommitPromote(before, after) ==\n    /\\ before.migDir = 2\n    /\\ LET quiescent == before.cpPins = 1 /\\ before.lastUse <= before.done\n",
+                 "CommitPromote(before, after) ==\n    /\\ before.migDir = 2\n    /\\ LET quiescent == TRUE\n",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
+                 "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
+                 "MigrationHoldsPinAndTier"),
+                ("ParallelProtocol",
+                 "    /\\ LET hasReadyFrame == before.peerPhase[p] = \"Serving\"\n"
+                 "                            /\\ before.peerPrepared[p] # 0\n"
+                 "                            /\\ before.peerReadySent[p]",
+                 "    /\\ LET hasReadyFrame == FALSE",
+                 "NoStrandedCollective"),
+                ("ParallelProtocol",
+                 "    /\\ \\A p \\in Peers : before.peerMigReplyPending[p] # \"UndrainedErr\"",
+                 "    /\\ TRUE",
+                 "UndrainedMigrationStopsServing"),
+                ("ParallelProtocol",
+                 "CoordPrepare(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.poisoned\n"
+                 "    /\\ before.sleepState = \"Awake\"",
+                 "CoordPrepare(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.poisoned",
+                 "WakeTuningRequiresPriorWake"),
+                ("ParallelProtocol",
+                 "        !.peerUndrainedTuning[p] = TRUE,\n"
+                 "        !.peerPhase[p] = \"Abandoned\",",
+                 "        !.peerUndrainedTuning[p] = TRUE,\n"
+                 "        !.peerPhase[p] = \"Serving\",",
+                 "UndrainedTuningAbandonsPeer"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -970,6 +1079,16 @@ def main():
                  "            .unwrap_or_else(|| invalid(\"rank streams did not drain\")));",
                  "        return Err(invalid(\"rank streams did not drain\"));",
                  "expected preserved drain error"),
+                ("undrained peer migration keeps serving",
+                 "        Err(error) if !outcome.drained => Some(error.clone()),",
+                 "        Err(error) if !outcome.drained && false => Some(error.clone()),",
+                 "peer kept serving after an undrained KV migration failure"),
+                ("close drops drained migration error",
+                 "                if shutdown.error.is_none() {\n"
+                 "                    shutdown.error = migration_error;\n"
+                 "                }",
+                 "                let _ = migration_error;",
+                 "close must report the drained KV migration error"),
             ])
             check_mutations(
                 cargo,
@@ -1015,7 +1134,30 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
+                ("evict_branch ignores retain_up_to_tokens boundary",
+                 "if node.prefix.consumed_tokens > retain_up_to_tokens",
+                 "if node.prefix.consumed_tokens >= retain_up_to_tokens",
+                 "evict_branch retired checkpoint at or below retain_up_to_tokens"),
+                ("evict_branch retires pinned ancestor",
+                 "if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {",
+                 "if !ready || child_count != 0 || !in_branch.contains(&id) {",
+                 "retired pinned checkpoint"),
+                ("evict_branch retires non-leaf ancestor",
+                 "if !ready || pins != 0 || child_count != 0 || !in_branch.contains(&id) {",
+                 "if !ready || pins != 0 || !in_branch.contains(&id) {",
+                 "evict_branch retired checkpoint with live children"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/cache.rs",
+                "cache::lifecycle_tests::evict_branch_reclaims_subtree_restores_only_child_and_preserves_siblings_pins_and_inflation",
+                [
+                    ("evict_branch advances GDSF inflation_l",
+                     "let retired = self.retire_leaf_inner(id, only_child, None, false);",
+                     "let retired = self.retire_leaf_inner(id, only_child, None, true);",
+                     "evict_branch must not advance GDSF inflation_l"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[10][1], [
                 ("remap_tail_pages ignores last_use quiescence",
                  "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",
@@ -1028,10 +1170,25 @@ def main():
                  "        if true {\n            self.release_unaliased_destinations(&plan.pairs);",
                  "unconfirmed-drain abort must not return destination page to free_pages"),
                 ("demotion leaves destination in free_pages",
-                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
-                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan {\n            checkpoint,\n            pairs,\n            required_fence,\n        }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan {\n            checkpoint,\n            pairs,\n            required_fence,\n        }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
                  "reserved destination still in free_pages"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load",
+                [
+                    ("proactive demotion ignores exhaustion",
+                     "            || self.proactive_demotion_exhausted\n",
+                     "",
+                     "proactive demotion rescanned the prefix tree without worker progress"),
+                    ("proactive demotion never records exhaustion",
+                     "            self.proactive_demotion_exhausted = true;\n",
+                     "",
+                     "proactive demotion rescanned the prefix tree without worker progress"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
                  """                        let cost_ns = if role_preserving
@@ -1163,12 +1320,12 @@ def main():
             # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
             bad_edge = (
                 "DISPATCH_RING_EDGE "
-                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0], "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0, 0], "
                 "[1, 3, 0], "
-                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0]]\n"
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0, 0]]\n"
             )
             try:
-                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 23)
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 24)
             except subprocess.CalledProcessError as failure:
                 if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
                     raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure
@@ -1384,6 +1541,18 @@ def main():
                         "--features", "runtime-core,server"]
             if args.target_dir:
                 cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            if sys.platform == "linux":
+                check_mutations(
+                    cargo_rc,
+                    ROOT / "helios/src/engram/reader.rs",
+                    "engram::reader::tests::shared_process::partially_sealed_published_plane_is_rejected",
+                    [
+                        ("resident descriptor seal check bypass",
+                         "        if seals < 0 || !sealed {",
+                         "        if false {",
+                         "partially sealed descriptor must be rejected by the seal-bit check"),
+                    ],
+                )
             check_mutations(
                 cargo_rc,
                 ROOT / "helios/src/async_transfer/worker.rs",
@@ -1562,7 +1731,9 @@ def main():
                      "                        && *slot\n"
                      "                    {\n"
                      "                        *slot = false;\n"
-                     "                        self.available_pages -= 1;\n"
+                     "                        if (page as usize) < self.scheduler.writable_page_limit() {\n"
+                     "                            self.available_pages -= 1;\n"
+                     "                        }\n"
                      "                    }",
                      "                    let _ = page;",
                      "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
@@ -1645,6 +1816,145 @@ def main():
                      "                continue;\n"
                      "            }",
                      "draining errored speculative lane must not pollute forecast population"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::peer_undrained_migration_failure_after_ready_resolves_commit_and_drains_without_stranding",
+                [
+                    ("peer exits on undrained migration without resolving READY frame",
+                     "            if let Some(error) = undrained {\n"
+                     "                if prepared.is_some() && !ready_pending {",
+                     "            if let Some(error) = undrained {\n"
+                     "                if false {",
+                     "peer must wait for COMMIT or DRAIN/EOF after sending READY before exiting"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::coordinator_undrained_migration_reply_poisons_before_committing_ready_frame",
+                [
+                    ("coordinator commits READY frame after undrained migration reply",
+                     "                        if let Err(error) = outcome.result {\n"
+                     "                            if !outcome.drained {\n"
+                     "                                // The peer's copy stream did not drain and the peer stops serving.\n"
+                     "                                // Fail immediately so `poll_ranks` poisons before committing any\n"
+                     "                                // READY frame and `poll_kv_migration` blocks further submissions.\n"
+                     "                                self.migration = None;\n"
+                     "                                return Err(error);\n"
+                     "                            }",
+                     "                        if let Err(error) = outcome.result {\n"
+                     "                            if false {\n"
+                     "                                self.migration = None;\n"
+                     "                                return Err(error);\n"
+                     "                            }",
+                     "coordinator must poison before committing READY frame after undrained migration reply"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::drain_peers_on_close_consumes_trailing_migrated_kv_before_drained",
+                [
+                    ("drain_peers_on_close aborts on trailing MIGRATED_KV before DRAINED",
+                     "                Ok((MIGRATED_KV, _)) if !saw_migrated_kv => {",
+                     "                Ok((MIGRATED_KV, _)) if false => {",
+                     "drain_peers_on_close must consume trailing MIGRATED_KV before DRAINED"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::submit_step_early_return_keeps_watchdog_busy_during_in_flight_migration",
+                [
+                    ("submit_step clears watchdog busy while migration is active",
+                     "        let mut wd_guard = WatchdogCallGuard::enter(\n"
+                     "            &self.watchdog_state,\n"
+                     "            !self.pending.is_empty() || self.migration.is_some(),\n"
+                     "        );\n"
+                     "        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {",
+                     "        let mut wd_guard = WatchdogCallGuard::enter(\n"
+                     "            &self.watchdog_state,\n"
+                     "            !self.pending.is_empty(),\n"
+                     "        );\n"
+                     "        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {",
+                     "submit_step early return must not clear watchdog busy while KV migration is active"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset",
+                [
+                    ("partial sleep on async_transfers rolls back instead of failing closed",
+                     "            if any_slept && allow_rollback {\n"
+                     "                if self.local.manifest().async_transfers.is_some() {",
+                     "            if any_slept && allow_rollback {\n"
+                     "                if false {",
+                     "partial sleep on Execution.async_transfers core must poison without waking subset"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune",
+                [
+                    ("peer accepts unsolicited TUNE without preceding WAKE",
+                     "                    let (deadline, next_pos) = match wake_tuning_state {\n"
+                     "                        WakeTuningState::Closed => {\n"
+                     "                            return Err(invalid(\n"
+                     "                                \"rank wake tuning arrived without a preceding successful WAKE\",\n"
+                     "                            ));\n"
+                     "                        }",
+                     "                    let (deadline, next_pos) = match wake_tuning_state {\n"
+                     "                        WakeTuningState::Closed => (Instant::now() + peer_budget, 0),",
+                     "peer must reject TUNE when WakeTuningState is Closed"),
+                    ("peer ignores manifest order during post-wake TUNE",
+                     "                    if order.get(next_pos) != Some(&index) {",
+                     "                    if false && order.get(next_pos) != Some(&index) {",
+                     "peer must reject out-of-order post-wake TUNE graphs"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective",
+                [
+                    ("replay_wake_tuning skips pre-broadcast local health checks",
+                     "                if let Some(collectives) = &self.local.manifest().collectives {\n"
+                     "                    collectives.check_running()?;\n"
+                     "                }\n"
+                     "                self.local.manifest().check_async_transfers()?;",
+                     "                let _ = &self.local.manifest().collectives;",
+                     "rank zero must check local collectives and async_transfers before broadcasting TUNE"),
+                    ("replay_wake_tuning skips local poison check before broadcast",
+                     "        if let Some(error) = self.local.poison_error() {\n"
+                     "            self.poison = Some(error.clone());\n"
+                     "            return Err(error);\n"
+                     "        }",
+                     "        let _ = self.local.poison_error();",
+                     "rank zero must reject local poison before broadcasting TUNE"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::multi_host_async_transfers_wake_tuning_failure_propagates_and_handles_drained_vs_undrained",
+                [
+                    ("peer stays in loop after undrained wake tuning failure",
+                     "                    if let Err(error) = tuning_result\n"
+                     "                        && executor.has_undrained_tuning()\n"
+                     "                    {\n"
+                     "                        return Err(error);\n"
+                     "                    }",
+                     "                    if let Err(error) = tuning_result\n"
+                     "                        && false\n"
+                     "                    {\n"
+                     "                        return Err(error);\n"
+                     "                    }",
+                     "peer must exit to abandon immediately when wake tuning fails undrained"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

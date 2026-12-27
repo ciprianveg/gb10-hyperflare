@@ -21,7 +21,7 @@ mod cost_cache;
 
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
-    cache::ConditioningEvent,
+    cache::{ConditioningEvent, PrefixCacheWritePolicy},
     execution::{ExecutionManifest, GraphKind, RankExecutor, SamplingMode},
     model::{ModelConfig, SamplingParameters},
     scheduler::{
@@ -51,9 +51,14 @@ pub struct Prompt {
     pub ignore_eos: bool,
     /// Optional namespace key isolating prefix-cache reuse between requests, as vLLM's `cache_salt`.
     pub cache_salt: Option<String>,
+    /// Per-request prefix-cache write ceiling derived from HTTP `Cache-Control`.
+    pub cache_write_policy: PrefixCacheWritePolicy,
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
+    /// Prefill the prompt and publish a prompt-end `Anchor` checkpoint without
+    /// generating output tokens (`max_new_tokens == 0`, zero age price).
+    pub prefill_only: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
@@ -100,6 +105,20 @@ fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     hasher.finish()
 }
 
+/// Escapes a caller-supplied prefix-cache salt when it collides with a reserved
+/// internal namespace prefix, matching `Prompt::derive_cache_salt` for text prompts.
+pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    let salt = salt.filter(|s| !s.is_empty())?;
+    if salt.starts_with(SPEECH_CACHE_SALT_PREFIX) || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+    {
+        Some(std::borrow::Cow::Owned(format!(
+            "{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"
+        )))
+    } else {
+        Some(std::borrow::Cow::Borrowed(salt))
+    }
+}
+
 impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
@@ -112,13 +131,10 @@ impl Prompt {
     /// without allocating.
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
         if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
-            return self
-                .cache_salt()
-                .filter(|salt| {
-                    salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
-                        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
-                })
-                .map(|salt| format!("{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"));
+            return match escape_raw_cache_salt(self.cache_salt()) {
+                Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
+                _ => None,
+            };
         }
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
@@ -688,26 +704,44 @@ struct Incoming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize, usize)),
+    Capacity((crate::cache::Fence, usize, usize, usize, usize, usize)),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
     /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
     /// and publish its prompt-end checkpoint before admitting into `Restore`.
     GroupLeader(u64),
+    /// Waiting on an asynchronous two-tier VMM KV migration ticket; wakes when the copy event completes.
+    KvMigration,
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize)) -> bool {
+    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound | Self::GroupLeader(_) => true,
+            Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
         }
     }
 
     fn is_resource_pressure(self) -> bool {
-        matches!(self, Self::Capacity(_) | Self::StoreInbound)
+        matches!(self, Self::Capacity(_) | Self::StoreInbound | Self::KvMigration)
     }
+}
+
+enum AsyncKvMigrationStep {
+    Proceed { moved: bool },
+    Deferred { moved: bool },
+}
+
+enum InFlightKvMigration {
+    Demotion {
+        batch: crate::scheduler::KvPageMigrationBatch,
+        priority: crate::offload::OffloadPriority,
+    },
+    Promotion {
+        batch: crate::scheduler::KvPageMigrationBatch,
+        hit_leaf: crate::cache::CheckpointId,
+    },
 }
 
 enum HostAdmission {
@@ -889,9 +923,15 @@ impl Incoming {
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
+            prefill_only: self.prompt.prefill_only,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
+            cache_write_policy: self.prompt.cache_write_policy,
         }
+    }
+
+    fn allows_host_lookup(&self) -> bool {
+        self.host_lookup && self.prompt.cache_write_policy.allows_gpu_checkpoints()
     }
 
     fn clear_pool_lookup(&mut self) {
@@ -1314,6 +1354,11 @@ pub struct WakeReport {
 
 enum AdminCommand {
     CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
+    EvictPrefixBranch {
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+        reply: Option<mpsc::SyncSender<Result<crate::execution::CacheEvictionReport>>>,
+    },
     Sleep {
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
@@ -1365,18 +1410,26 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn park(&self) -> bool;
     fn outstanding(&self) -> usize;
     fn has_copy_gate(&self) -> bool;
-    fn is_multi_host(&self) -> bool {
-        false
-    }
     fn set_offload_background_urgent(&self, urgent: bool);
     fn supports_kv_page_migration(&self) -> bool {
         false
     }
-    fn migrate_kv_pages(
+    /// Called only when `supports_kv_page_migration` is true.
+    fn start_kv_migration(
         &mut self,
         _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
-        Ok(())
+        _priority: crate::offload::OffloadPriority,
+        _required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        Err(crate::Error::execution(
+            crate::ExecutionError::State,
+            "executor does not support KV page migration",
+        ))
+    }
+    fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        Ok(None)
     }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
@@ -1403,6 +1456,12 @@ pub(crate) trait RuntimeExecutor: 'static {
         _timeout: std::time::Duration,
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         Ok(None)
+    }
+    fn coordinates_wake_tuning(&self) -> bool {
+        false
+    }
+    fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
     }
     fn close(&mut self) -> Shutdown;
 }
@@ -1443,20 +1502,24 @@ impl RuntimeExecutor for RankExecutor {
     fn has_copy_gate(&self) -> bool {
         RankExecutor::has_copy_gate(self)
     }
-    fn is_multi_host(&self) -> bool {
-        RankExecutor::is_multi_host(self)
-    }
     fn set_offload_background_urgent(&self, urgent: bool) {
         RankExecutor::set_offload_background_urgent(self, urgent)
     }
     fn supports_kv_page_migration(&self) -> bool {
         RankExecutor::supports_kv_page_migration(self)
     }
-    fn migrate_kv_pages(
+    fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
-        RankExecutor::migrate_kv_pages(self, pairs)
+        priority: crate::offload::OffloadPriority,
+        required_fence: crate::cache::Fence,
+    ) -> Result<crate::execution::kv_migration::KvMigrationStart> {
+        RankExecutor::start_kv_migration(self, pairs, priority, required_fence)
+    }
+    fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<crate::execution::kv_migration::KvMigrationOutcome>> {
+        RankExecutor::poll_kv_migration(self)
     }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
@@ -1484,6 +1547,12 @@ impl RuntimeExecutor for RankExecutor {
     ) -> Result<Option<crate::execution::WakeOutcome>> {
         RankExecutor::wake_peers(self, current_level, timeout)
     }
+    fn coordinates_wake_tuning(&self) -> bool {
+        RankExecutor::coordinates_wake_tuning(self)
+    }
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        RankExecutor::replay_wake_tuning(self, timeout)
+    }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
     }
@@ -1503,6 +1572,7 @@ pub struct ModelRuntime {
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
     input_store: Option<flare_selene::input::InputStore>,
+    has_grammar_delivery: bool,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     sleep_transitioning: Arc<AtomicBool>,
@@ -1554,6 +1624,18 @@ fn collect_async_transfer_health(
         }
     }
     checks
+}
+
+pub(super) fn apply_image_preparation_shutdown(
+    shutdown: &mut Shutdown,
+    image_shutdown: Shutdown,
+) {
+    if !image_shutdown.drained {
+        shutdown.drained = false;
+    }
+    if shutdown.error.is_none() {
+        shutdown.error = image_shutdown.error;
+    }
 }
 
 pub(super) fn apply_sleep_undrained_shutdown(
@@ -1883,6 +1965,16 @@ impl ModelRuntime {
         } else {
             None
         };
+        // Report in-graph grammar delivery only when the manifest satisfies full standard async
+        // grammar coverage and—for speculative cores—covers at least one multi-token speculative
+        // or mixed graph so enabling strict grammars does not disable speculative decoding.
+        let has_grammar_delivery = async_grammar_coverage(&manifest).0
+            && (config.speculative_widths.is_empty()
+                || manifest.graphs.iter().any(|g| {
+                    matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed)
+                        && g.token_capacity > 1
+                        && g.grammar_delivery
+                }));
         let worker_diffusion_catalog = diffusion_catalog.clone();
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -1890,7 +1982,7 @@ impl ModelRuntime {
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
-        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
@@ -1917,7 +2009,10 @@ impl ModelRuntime {
         metrics.engram = engram;
         metrics.async_transfer_health = async_transfer_health;
         metrics.persistent_worker = persistent_worker;
-        metrics.copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
+        metrics.copy_gate = manifest
+            .copy_gate
+            .clone()
+            .or_else(|| manifest.offload.as_ref().and_then(|b| b.copy_gate()));
         let metrics = Arc::new(metrics);
         metrics.scheduler_trace.configure(&manifest.graphs);
         let worker_metrics = metrics.clone();
@@ -1953,6 +2048,9 @@ impl ModelRuntime {
                         .effective_feature_slots(worker_config.limits.max_active);
                     if audio_slots > 0 {
                         scheduler.set_audio_input_slots(audio_slots);
+                    }
+                    if executor.manifest().shared_host_kv.is_some() {
+                        scheduler.set_shared_host_kv(true);
                     }
                     if let Some(catalog) = &worker_diffusion_catalog {
                         scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
@@ -2148,7 +2246,15 @@ impl ModelRuntime {
                     Error::execution(ExecutionError::Closed, "model runtime stopped")
                 });
                 worker.fail_all(&final_error);
+                let mut image_shutdown = Shutdown {
+                    drained: true,
+                    error: None,
+                };
+                if let Some(mut image_preparation) = worker.image_preparation.take() {
+                    image_preparation.close(&mut image_shutdown);
+                }
                 let mut shutdown = executor.close();
+                apply_image_preparation_shutdown(&mut shutdown, image_shutdown);
                 apply_sleep_undrained_shutdown(
                     &mut shutdown,
                     worker
@@ -2195,6 +2301,7 @@ impl ModelRuntime {
                 diffusion_catalog,
                 event_capacity,
                 input_store,
+                has_grammar_delivery,
                 capacity,
                 thread: Mutex::new(Some(thread)),
                 shutdown: Mutex::new(None),
@@ -2299,6 +2406,10 @@ impl ModelRuntime {
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         self.input_store.as_ref()
+    }
+
+    pub fn has_grammar_delivery(&self) -> bool {
+        self.has_grammar_delivery
     }
 
     pub(super) fn sleep_or_transitioning(&self) -> bool {
@@ -2426,6 +2537,34 @@ impl ModelRuntime {
     pub fn reset_cache(&self) -> Result<crate::execution::CacheResetReport> {
         self.admin_request(AdminCommand::CacheReset)
     }
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es) matching
+    /// `histories` strictly beyond `retain_up_to_tokens` and notify any attached host store.
+    pub fn evict_prefix_branch(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheEvictionReport> {
+        self.admin_request(|reply| AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: Some(reply),
+        })
+    }
+    /// Fire-and-forget variant of [`Self::evict_prefix_branch`] used by abort/cancel cleanup paths.
+    pub fn evict_prefix_branch_detached(
+        &self,
+        histories: Vec<crate::cache::PrefixHistory>,
+        retain_up_to_tokens: u64,
+    ) {
+        if !self.healthy() || histories.is_empty() {
+            return;
+        }
+        let _ = self.admin_tx.send(AdminCommand::EvictPrefixBranch {
+            histories,
+            retain_up_to_tokens,
+            reply: None,
+        });
+    }
     /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
     pub fn sleep(
         &self,
@@ -2452,6 +2591,23 @@ impl ModelRuntime {
     }
     pub fn generate(&self, prompt: Prompt) -> Result<Generation> {
         self.enqueue(prompt, None)
+    }
+
+    /// Prefill `prompt` without decoding tokens (`max_new_tokens = 0`, `prefill_only = true`,
+    /// `preserve_message_anchor = true`) so Helios publishes a prompt-end `Anchor` checkpoint.
+    pub fn prefill_anchor(&self, mut prompt: Prompt) -> Result<Generation> {
+        prompt.max_new_tokens = 0;
+        prompt.prefill_only = true;
+        prompt.preserve_message_anchor = true;
+        prompt.reasoning_cut = None;
+        prompt.grammar = None;
+        prompt.tml_guard = None;
+        prompt.stop_sequences.clear();
+        prompt.stop_strings.clear();
+        prompt.logprobs = false;
+        prompt.logprob_token_ids.clear();
+        prompt.prompt_logprobs = false;
+        self.generate(prompt)
     }
 
     #[cfg(test)]
@@ -2547,6 +2703,7 @@ impl ModelRuntime {
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let derived_cache_salt = prompt.derive_cache_salt();
+            let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -2565,7 +2722,7 @@ impl ModelRuntime {
                 observation,
                 timings: Default::default(),
                 record: Default::default(),
-                host_lookup: true,
+                host_lookup,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -2648,6 +2805,19 @@ impl Drop for ModelRuntime {
     }
 }
 
+pub(super) fn classify_image_preparation_error(error: Error) -> Error {
+    match error {
+        Error::Admission(_) => error,
+        Error::Execution(ExecutionError::Drain(_)) => {
+            error.admission_context(AdmissionError::Unavailable)
+        }
+        Error::Frontend(crate::FrontendError::ImageDecode(_)) => {
+            error.admission_context(AdmissionError::Image)
+        }
+        other => other,
+    }
+}
+
 pub(super) type ImagePreparationJob = (
     RequestHandle,
     crate::frontend::images::PreparedImageInput,
@@ -2662,6 +2832,7 @@ pub(super) struct ImagePreparation {
     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
     receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
+    undrained: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -2670,7 +2841,9 @@ impl ImagePreparation {
         let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (results, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let undrained = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_undrained = undrained.clone();
         let thread = thread::spawn(move || {
             while let Ok((handle, image, cancelled)) = jobs.recv() {
                 if worker_stop.load(Ordering::Acquire) {
@@ -2689,6 +2862,9 @@ impl ImagePreparation {
                         )),
                     }
                 };
+                if matches!(prepared, Err(Error::Execution(ExecutionError::Drain(_)))) {
+                    worker_undrained.store(true, Ordering::Release);
+                }
                 if results.send((handle, prepared)).is_err() {
                     break;
                 }
@@ -2698,6 +2874,7 @@ impl ImagePreparation {
             sender: Some(sender),
             receiver: Some(receiver),
             stop,
+            undrained,
             thread: Some(thread),
         }
     }
@@ -2714,6 +2891,43 @@ impl ImagePreparation {
     ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
         self.receiver.as_ref().unwrap().try_recv()
     }
+
+    pub(super) fn has_undrained_work(&self) -> bool {
+        self.undrained.load(Ordering::Acquire)
+    }
+
+    pub(super) fn note_drain_error(&self, error: &Error) {
+        if matches!(error, Error::Execution(ExecutionError::Drain(_))) {
+            self.undrained.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn close(&mut self, shutdown: &mut Shutdown) {
+        self.stop.store(true, Ordering::Release);
+        self.sender.take();
+        self.receiver.take();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Worker,
+                    "image preparation thread panicked during shutdown",
+                ));
+            }
+        }
+        if self.undrained.load(Ordering::Acquire) {
+            shutdown.drained = false;
+            if shutdown.error.is_none() {
+                shutdown.error = Some(Error::execution(
+                    ExecutionError::Drain,
+                    "image preparation left a CUDA stream undrained",
+                ));
+            }
+        }
+    }
 }
 
 impl Drop for ImagePreparation {
@@ -2721,8 +2935,10 @@ impl Drop for ImagePreparation {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
         self.receiver.take();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            self.undrained.store(true, Ordering::Release);
         }
     }
 }
@@ -2840,6 +3056,13 @@ struct Worker<'a> {
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     cost_cache_backoff: std::time::Duration,
     next_fanout_group: u64,
+    kv_migration: Option<InFlightKvMigration>,
+    /// Set when a proactive demotion attempt found no batch to start (every device checkpoint
+    /// pinned, in use, or excluded, or no unaliased free host page). Pins, completed fences,
+    /// free pages, and published checkpoints change only through worker-loop progress, admin
+    /// commands, or sleep transitions, which clear it; while it stays set, the spin-wait on
+    /// in-flight frames skips rescanning the prefix tree.
+    proactive_demotion_exhausted: bool,
 }
 
 fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
@@ -3006,6 +3229,8 @@ impl<'a> Worker<'a> {
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             cost_cache_backoff: std::time::Duration::from_secs(10),
             next_fanout_group: 0,
+            kv_migration: None,
+            proactive_demotion_exhausted: false,
         }
     }
 
@@ -3017,10 +3242,24 @@ impl<'a> Worker<'a> {
     }
 
     fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
-        if !executor.has_copy_gate() || self.store.is_none() {
+        // Without a host store or migration in flight nothing can sustain urgency, but a latched
+        // urgent gate still has to be released below.
+        if !executor.has_copy_gate()
+            || (self.store.is_none()
+                && self.kv_migration.is_none()
+                && !self.offload_background_urgent)
+        {
             return;
         }
-        let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
+        let bg_kv_mig_active = matches!(
+            self.kv_migration,
+            Some(InFlightKvMigration::Demotion {
+                priority: crate::offload::OffloadPriority::Background,
+                ..
+            })
+        );
+        let outbound_active =
+            self.store_outbound_in_flight > 0 || !self.exports.is_empty() || bg_kv_mig_active;
         let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
             matches!(
                 reason,
@@ -3090,6 +3329,7 @@ impl<'a> Worker<'a> {
         self.async_grammar_covers_scored = covers_scored;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
+                self.proactive_demotion_exhausted = false;
                 if self.sleep_step(executor)?.is_break() {
                     return Ok(());
                 }
@@ -3097,6 +3337,7 @@ impl<'a> Worker<'a> {
             }
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
+                self.proactive_demotion_exhausted = false;
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
@@ -3111,14 +3352,21 @@ impl<'a> Worker<'a> {
                 }
                 progress = true;
             }
+            progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
             if self.store.is_some() && !defer_store {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            if progress {
+                self.proactive_demotion_exhausted = false;
+            }
+            progress |= self.maybe_start_proactive_demotion(executor)?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
+            // Planning can evict host-resident checkpoints, freeing host destination pages.
+            let mut changed_after_demotion_attempt = planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
             }
@@ -3132,6 +3380,10 @@ impl<'a> Worker<'a> {
                     }
                 };
                 progress |= submitted;
+                changed_after_demotion_attempt |= submitted;
+            }
+            if changed_after_demotion_attempt {
+                self.proactive_demotion_exhausted = false;
             }
             if defer_store {
                 progress |= self.service_store()?;
@@ -3167,16 +3419,22 @@ impl<'a> Worker<'a> {
                     self.idle_since = None;
                 }
             } else {
-                if executor.outstanding() > 0 {
+                if executor.outstanding() > 0 || self.kv_migration.is_some() {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                     {
                         self.idle_since = None;
                     }
-                    // A park already yielded to the kernel or hardware wait; only fall back to
-                    // cooperative spin-yield when the executor did not park.
-                    if !executor.park() {
-                        std::hint::spin_loop();
-                        thread::yield_now();
+                    if executor.outstanding() > 0 {
+                        // A park already yielded to the kernel or hardware wait; only fall back to
+                        // cooperative spin-yield when the executor did not park.
+                        if !executor.park() {
+                            std::hint::spin_loop();
+                            thread::yield_now();
+                        }
+                    } else {
+                        // Only a KV migration is in flight; its worker sleeps on a blocking-sync
+                        // event, so back off briefly instead of spinning a core on its poll.
+                        thread::sleep(std::time::Duration::from_micros(50));
                     }
                 } else {
                     self.scheduler.assert_idle()?;
@@ -3243,6 +3501,36 @@ impl<'a> Worker<'a> {
                 let _ = reply.send(result);
                 Ok(())
             }
+            AdminCommand::EvictPrefixBranch {
+                histories,
+                retain_up_to_tokens,
+                reply,
+            } => {
+                if self.sleeping_level().is_some() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                // Reap any recently dropped cancellation flags so cancelled branch
+                // requests unpin their checkpoints before branch eviction runs.
+                if self.drain_and_reap()?.is_break() {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(crate::execution::CacheEvictionReport::default()));
+                    }
+                    return Ok(());
+                }
+                let _ = self.poll_kv_migration(executor)?;
+                let result = self
+                    .scheduler
+                    .evict_prefix_branch(&histories, retain_up_to_tokens);
+                self.flush_store_evictions();
+                self.update_metrics();
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
+                Ok(())
+            }
             AdminCommand::Sleep {
                 level,
                 timeout,
@@ -3284,6 +3572,12 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn has_undrained_image_preparation(&self) -> bool {
+        self.image_preparation
+            .as_ref()
+            .is_some_and(ImagePreparation::has_undrained_work)
+    }
+
     fn handle_sleep<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -3314,12 +3608,6 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep is not configured for this runtime",
                 )
             })?;
-        if executor.is_multi_host() && executor.manifest().async_transfers.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep for cores declaring Execution.async_transfers is unsupported on multi-host distributed clusters because wake-time startup tuning replay is not yet coordinated across hosts",
-            ));
-        }
         if let Some(current) = self.sleeping_level() {
             if current == level {
                 let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3341,6 +3629,18 @@ impl<'a> Worker<'a> {
                 ));
             }
             // Level 1 -> Level 2 downgrade while already sleeping.
+            if self.has_undrained_image_preparation() {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+                ));
+            }
+            if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+                ));
+            }
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
             let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
@@ -3385,6 +3685,12 @@ impl<'a> Worker<'a> {
                 evicted_pages: 0,
             });
         }
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         controller.validate(level)?;
         let started = std::time::Instant::now();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
@@ -3396,7 +3702,9 @@ impl<'a> Worker<'a> {
             })
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
+            || self.preparing_image.is_some()
             || executor.outstanding() > 0
+            || self.kv_migration.is_some()
         {
             if self.stop.load(Ordering::Acquire) {
                 return Err(Error::admission(
@@ -3425,6 +3733,7 @@ impl<'a> Worker<'a> {
                 }
                 progress = true;
             }
+            progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             progress |= self.service_store()?;
             // Skip tier migration while draining requests right before unmapping the KV cache.
@@ -3453,12 +3762,50 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        if self.has_undrained_image_preparation() {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
+            ));
+        }
         // Validate peer ranks once idle BEFORE draining Selene / evicting GPU KV cache or
         // unmapping any memory.
         executor.validate_peers_sleep(level)?;
         // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
+            // Flush pending scheduler publications, deferred stores/copyouts, and in-flight
+            // outbound transfers before entering sleep drain so recently published durable
+            // continuations persist to Selene disk prior to VMM physical unmapping.
+            let flush_deadline = started + timeout.mul_f64(0.75);
+            loop {
+                let progress = self.service_store()?;
+                let stats = self.store.as_ref().unwrap().stats();
+                let has_pending = self.scheduler.has_pending_publications()
+                    || !self.deferred_stores.is_empty()
+                    || !self.deferred_copyouts.is_empty()
+                    || stats.outbound_in_flight > 0;
+                if !has_pending {
+                    break;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                if std::time::Instant::now() >= flush_deadline {
+                    break;
+                }
+                if !progress
+                    && stats.outbound_in_flight == 0
+                    && !self.scheduler.has_pending_publications()
+                    && !stats.disk_write_backoff
+                {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
             self.draining_for_sleep = true;
             // Discard pending/deferred outbound publications before draining so in-flight
             // completions never trigger new outbound store submissions during sleep drain.
@@ -3515,18 +3862,29 @@ impl<'a> Worker<'a> {
             Ok(local) => local,
             Err(err) => {
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
-                // wake peers back up so the cluster returns cleanly to awake.
-                if peer.is_some()
-                    && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) =
+                // wake peers back up so the cluster returns cleanly to awake. On multi-host
+                // `Execution.async_transfers` cores, peers already unmapped their reloadable
+                // `DEVICE_POOL` slabs while rank 0 stayed awake, so fail closed rather than waking
+                // peers without a full-cluster tuning replay.
+                if peer.is_some() && matches!(err, Error::Admission(_)) {
+                    if executor.manifest().async_transfers.is_some() {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep failed on rank 0 after peers slept on an Execution.async_transfers core: {err}"
+                            ),
+                        ));
+                    }
+                    if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
-                {
-                    return Err(Error::execution(
-                        ExecutionError::Worker,
-                        format!(
-                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
-                        ),
-                    ));
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                            ),
+                        ));
+                    }
                 }
                 return Err(err);
             }
@@ -3573,7 +3931,14 @@ impl<'a> Worker<'a> {
                     "VMM GPU sleep controller missing during wake",
                 )
             })?;
+        if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "VMM sleep controller wake-tuning mode disagrees with executor multi-host coordination",
+            ));
+        }
         let wake_timeout = std::time::Duration::from_secs(600);
+        let wake_started = std::time::Instant::now();
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
@@ -3595,6 +3960,12 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
+        // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
+        // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
+        // budget before marking the server awake.
+        let remaining_wake = wake_timeout.saturating_sub(wake_started.elapsed());
+        executor.replay_wake_tuning(remaining_wake)?;
         let restored_bytes = local
             .restored_bytes
             .saturating_add(peer.map_or(0, |p| p.restored_bytes));
@@ -3848,7 +4219,9 @@ impl<'a> Worker<'a> {
                 requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
                 continue;
             }
-            bucket.push((i, None));
+            if requests[i].prompt.cache_write_policy.allows_gpu_checkpoints() {
+                bucket.push((i, None));
+            }
         }
     }
 
@@ -3953,6 +4326,9 @@ impl<'a> Worker<'a> {
                 }
             };
             let (handle, prepared) = result;
+            if let Err(ref error) = prepared {
+                worker.note_drain_error(error);
+            }
             let slot = handle.slot as usize;
             if let Some(active) = self
                 .active
@@ -3972,7 +4348,9 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         self.scheduler.cancel(handle)?;
                         let active = self.clear_active_slot(slot).unwrap();
-                        active.incoming.fail(error);
+                        active
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                     }
                 }
             } else if let Some(active_diff) = self
@@ -3995,13 +4373,16 @@ impl<'a> Worker<'a> {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel_diffusion(handle);
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
-                        removed.incoming.fail(error);
+                        removed
+                            .incoming
+                            .fail(classify_image_preparation_error(error));
                         self.metrics.failed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
+                    progress = true;
                 }
                 continue;
             }
@@ -4083,6 +4464,270 @@ impl<'a> Worker<'a> {
             );
         }
         Ok(std::ops::ControlFlow::Continue(progress))
+    }
+
+    fn clear_kv_migration_blocks(&mut self) {
+        for incoming in &mut self.pending {
+            if matches!(incoming.blocked, Some(AdmissionBlock::KvMigration)) {
+                incoming.blocked = None;
+            }
+        }
+        for (incoming, _) in &mut self.parked {
+            if matches!(incoming.blocked, Some(AdmissionBlock::KvMigration)) {
+                incoming.blocked = None;
+            }
+        }
+    }
+
+    /// Non-blockingly poll completion of an in-flight asynchronous KV page migration and
+    /// commit or abort its pinned checkpoints without draining the model execution stream.
+    fn poll_kv_migration<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        if self.kv_migration.is_none() {
+            return Ok(false);
+        }
+        let outcome = match executor.poll_kv_migration() {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                if let Some(in_flight) = self.kv_migration.take() {
+                    self.clear_kv_migration_blocks();
+                    let (InFlightKvMigration::Demotion { batch, .. }
+                    | InFlightKvMigration::Promotion { batch, .. }) = in_flight;
+                    let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                }
+                return Err(error);
+            }
+        };
+        let in_flight = self.kv_migration.take().unwrap();
+        self.clear_kv_migration_blocks();
+        match outcome.result {
+            Ok(()) => {
+                match in_flight {
+                    InFlightKvMigration::Demotion { batch, .. } => {
+                        let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                    }
+                    InFlightKvMigration::Promotion { batch, .. } => {
+                        let _ = self.scheduler.commit_device_promotion_lenient(batch)?;
+                    }
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                let (InFlightKvMigration::Demotion { batch, .. }
+                | InFlightKvMigration::Promotion { batch, .. }) = in_flight;
+                let _ = self
+                    .scheduler
+                    .abort_kv_migration_batch(batch, outcome.drained);
+                Err(error)
+            }
+        }
+    }
+
+    /// Start a proactive low-watermark background demotion when free device VRAM dips below
+    /// 10% on a two-tier host-VMM pool while no other migration is in flight. After an attempt
+    /// finds no batch, later calls return without scanning until `run` observes progress.
+    fn maybe_start_proactive_demotion<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<bool> {
+        if self.kv_migration.is_some()
+            || self.proactive_demotion_exhausted
+            || self.draining_for_sleep
+            || !executor.supports_kv_page_migration()
+        {
+            return Ok(false);
+        }
+        let need = self.scheduler.proactive_demotion_pages();
+        if need == 0 {
+            return Ok(false);
+        }
+        let Some(batch) = self.scheduler.begin_device_demotion_batch_excluding(need, None)? else {
+            self.proactive_demotion_exhausted = true;
+            return Ok(false);
+        };
+        match executor.start_kv_migration(
+            &batch.pairs,
+            crate::offload::OffloadPriority::Background,
+            batch.required_fence,
+        ) {
+            Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                self.kv_migration = Some(InFlightKvMigration::Demotion {
+                    batch,
+                    priority: crate::offload::OffloadPriority::Background,
+                });
+                Ok(true)
+            }
+            Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                Ok(true)
+            }
+            Err(error) => {
+                // `start_kv_migration` may have dispatched to a peer or local worker before
+                // returning an error; keep destination pages withheld until drain is confirmed.
+                let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Drive non-blocking urgent demotion and prefix-hit promotion for a feasible candidate
+    /// admission without draining active decode frames.
+    fn prepare_async_kv_migration_for_admission<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        spec: &RequestSpec,
+        incoming: &Incoming,
+    ) -> Result<AsyncKvMigrationStep> {
+        const PROMOTE_BATCH_PAGES: usize = 256;
+        let mut moved_any = false;
+        loop {
+            let Ok(plan) = self
+                .scheduler
+                .plan_admission_with_core_parameters_and_salt(
+                    spec,
+                    &incoming.prompt.core_parameters,
+                    incoming.effective_cache_salt(),
+                )
+            else {
+                return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+            };
+            // Peek candidate Selene inbound restore so `inbound.pages` is budgeted into
+            // `demote_need` before `admit_with_host_store` allocates writable pages.
+            let inbound_probe = if incoming.allows_host_lookup()
+                && !spec.prompt_logprobs
+                && plan.resident_tokens() < plan.history().token_count()
+                && let Some(store) = self.store.as_mut()
+            {
+                peek_inbound_for_migration(
+                    &self.scheduler,
+                    store.as_mut(),
+                    spec,
+                    &plan,
+                    incoming,
+                    self.prefill_rate,
+                    &self.row_restore_latency,
+                )
+            } else {
+                None
+            };
+            let Some(demand) = self
+                .scheduler
+                .device_admission_demand_for_plan(spec, &plan, inbound_probe.as_ref())
+            else {
+                return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+            };
+            // Promotion fills only device pages beyond the request's writable reserve, so
+            // demotion makes room for the reserve and the promotable prefix together.
+            let device_capacity = self.scheduler.device_page_capacity() as usize;
+            let promote_goal = demand
+                .promotable_host_pages
+                .min(device_capacity.saturating_sub(demand.reserve_pages));
+            let target_device = if promote_goal == 0 {
+                demand.tail_pages
+            } else {
+                demand.reserve_pages.saturating_add(promote_goal)
+            }
+            .min(device_capacity);
+            let demote_need = target_device.saturating_sub(self.scheduler.free_device_page_count());
+            let promote_possible = promote_goal > 0
+                && demand.hit_checkpoint.is_some()
+                && self.scheduler.free_device_page_count() > demand.reserve_pages;
+
+            if let Some(in_flight) = &self.kv_migration {
+                let wait_for_inflight = match in_flight {
+                    InFlightKvMigration::Demotion { .. } => demote_need > 0,
+                    InFlightKvMigration::Promotion { batch, hit_leaf } => {
+                        // Promotion plans lie on one ancestor chain ordered root first, so a
+                        // checkpoint descends from some plan exactly when it descends from
+                        // the first.
+                        debug_assert!(batch.plans.windows(2).all(|pair| {
+                            self.scheduler
+                                .checkpoint_has_ancestor(pair[1].checkpoint, pair[0].checkpoint)
+                        }));
+                        demote_need > 0
+                            || demand.hit_checkpoint.is_some_and(|leaf| {
+                                leaf == *hit_leaf
+                                    || batch.plans.first().is_some_and(|root| {
+                                        self.scheduler
+                                            .checkpoint_has_ancestor(leaf, root.checkpoint)
+                                    })
+                            })
+                    }
+                };
+                return Ok(if wait_for_inflight {
+                    AsyncKvMigrationStep::Deferred { moved: moved_any }
+                } else {
+                    AsyncKvMigrationStep::Proceed { moved: moved_any }
+                });
+            }
+
+            if demote_need > 0
+                && let Some(batch) = self
+                    .scheduler
+                    .begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
+            {
+                match executor.start_kv_migration(
+                    &batch.pairs,
+                    crate::offload::OffloadPriority::Urgent,
+                    batch.required_fence,
+                ) {
+                    Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                        self.kv_migration = Some(InFlightKvMigration::Demotion {
+                            batch,
+                            priority: crate::offload::OffloadPriority::Urgent,
+                        });
+                        return Ok(AsyncKvMigrationStep::Deferred { moved: true });
+                    }
+                    Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                        let _ = self.scheduler.commit_device_demotion_batch_lenient(batch)?;
+                        moved_any = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                        return Err(error);
+                    }
+                }
+            }
+
+            if promote_possible && let Some(hit_leaf) = demand.hit_checkpoint {
+                let budget = self
+                    .scheduler
+                    .free_device_page_count()
+                    .saturating_sub(demand.reserve_pages)
+                    .min(promote_goal)
+                    .min(PROMOTE_BATCH_PAGES);
+                if budget > 0
+                    && let Some(batch) = self.scheduler.begin_device_promotion(hit_leaf, budget)?
+                {
+                    match executor.start_kv_migration(
+                        &batch.pairs,
+                        crate::offload::OffloadPriority::Urgent,
+                        batch.required_fence,
+                    ) {
+                        Ok(crate::execution::kv_migration::KvMigrationStart::Pending) => {
+                            self.kv_migration =
+                                Some(InFlightKvMigration::Promotion { batch, hit_leaf });
+                            return Ok(AsyncKvMigrationStep::Deferred { moved: true });
+                        }
+                        Ok(crate::execution::kv_migration::KvMigrationStart::Completed) => {
+                            let moved = self.scheduler.commit_device_promotion_lenient(batch)?;
+                            if moved == 0 {
+                                return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+                            }
+                            moved_any = true;
+                            continue;
+                        }
+                        Err(error) => {
+                            let _ = self.scheduler.abort_kv_migration_batch(batch, false);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+
+            return Ok(AsyncKvMigrationStep::Proceed { moved: moved_any });
+        }
     }
 
     fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
@@ -4176,6 +4821,7 @@ impl<'a> Worker<'a> {
             let resources = (
                 self.scheduler.completed(),
                 self.scheduler.free_page_count(),
+                self.scheduler.free_writable_page_count(),
                 self.scheduler.free_snapshot_count(),
                 self.scheduler.free_slot_count(),
                 self.scheduler.free_audio_slot_count(),
@@ -4225,7 +4871,7 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
-            let plan_refreshed = if let Some(store) =
+            let mut plan_refreshed = if let Some(store) =
                 self.store.as_mut().filter(|store| store.pooled())
             {
                 begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming)
@@ -4256,37 +4902,42 @@ impl<'a> Worker<'a> {
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
-            let mut migration_error: Option<Error> = None;
-            let moved_ref = &mut moved_any;
-            let err_ref = &mut migration_error;
-            let mut migrate_cb = executor
+            if let Some(exec) = executor
                 .as_deref_mut()
-                .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
-                .map(|exec| {
-                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
-                        match exec.migrate_kv_pages(pairs) {
-                            Ok(()) => {
-                                *moved_ref = true;
-                                Ok(())
-                            }
-                            Err(error) => {
-                                *err_ref = Some(error.clone());
-                                Err(error)
-                            }
+                .filter(|e| e.supports_kv_page_migration())
+                && self.scheduler.has_host_kv_tier()
+            {
+                match self.prepare_async_kv_migration_for_admission(
+                    exec,
+                    &spec,
+                    &incoming,
+                )? {
+                    AsyncKvMigrationStep::Proceed { moved } => {
+                        moved_any |= moved;
+                        if moved {
+                            // An inline migration completion may have replaced checkpoint page IDs
+                            // and freed prior host pages; force `admit_with_host_store` to refresh
+                            // any cached `incoming.pool_plan`.
+                            plan_refreshed = false;
                         }
                     }
-                });
-            let migrate: Option<
-                &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
-            > = migrate_cb.as_mut().map(|cb| {
-                cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
-            });
+                    AsyncKvMigrationStep::Deferred { moved } => {
+                        progress |= moved;
+                        incoming.blocked = Some(AdmissionBlock::KvMigration);
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                        continue;
+                    }
+                }
+            }
             let effective_cache_salt = incoming
                 .derived_cache_salt
                 .as_deref()
                 .or_else(|| incoming.prompt.cache_salt());
             let admission = if let Some(store) =
-                self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
+                self.store.as_mut().filter(|_| incoming.allows_host_lookup() && !spec.prompt_logprobs)
             {
                 admit_with_host_store(
                     &mut self.scheduler,
@@ -4306,7 +4957,6 @@ impl<'a> Worker<'a> {
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
-                    migrate,
                 )
             } else {
                 admit_with_checkpoint_accounting(
@@ -4315,14 +4965,10 @@ impl<'a> Worker<'a> {
                     &incoming.prompt.core_parameters,
                     effective_cache_salt,
                     checkpoint_accounting,
-                    migrate,
                 )
                 .map(|handle| HostAdmission::Admitted(handle, None))
             };
             progress |= moved_any;
-            if let Some(error) = migration_error {
-                return Err(error);
-            }
             let handle = match admission {
                 Ok(HostAdmission::Admitted(handle, outcome)) => {
                     if outcome.is_some() {
@@ -5658,7 +6304,12 @@ impl<'a> Worker<'a> {
                             && request
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
-                        let reason = if user_stop || eos { "stop" } else { "length" };
+                        let prefill_only = request.incoming.prompt.prefill_only;
+                        let reason = if prefill_only || user_stop || eos {
+                            "stop"
+                        } else {
+                            "length"
+                        };
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -6290,7 +6941,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    Some(AdmissionBlock::GroupLeader(_)) | None => false,
+                    Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => false,
                 };
                 if clear {
                     incoming.blocked = None;
@@ -6784,8 +7435,8 @@ impl<'a> Worker<'a> {
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
-        incoming.host_lookup = host_lookup;
-        if !host_lookup {
+        incoming.host_lookup = host_lookup && incoming.prompt.cache_write_policy.allows_gpu_checkpoints();
+        if !incoming.host_lookup {
             incoming.clear_pool_lookup();
         }
         incoming.clear_pre_token_submission();
@@ -6885,6 +7536,7 @@ fn next_admission(
     let resources = (
         scheduler.completed(),
         scheduler.free_page_count(),
+        scheduler.free_writable_page_count(),
         scheduler.free_snapshot_count(),
         scheduler.free_slot_count(),
         scheduler.free_audio_slot_count(),
@@ -6961,7 +7613,7 @@ fn begin_pool_lookup(
     store: &mut dyn flare_selene::HostStore,
     incoming: &mut Incoming,
 ) -> bool {
-    if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
+    if !incoming.allows_host_lookup() || incoming.prompt_scored < incoming.prompt_score_end {
         return false;
     }
     let retry = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
@@ -7031,109 +7683,21 @@ fn begin_pool_lookup(
     true
 }
 
-type KvMigrateFn<'a, 'm> =
-    &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
-
-/// Prepares device VRAM for a validated, feasible admission plan on an idle two-tier KV pool:
-/// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
-/// back into device VRAM for decode-bound requests (while reserving VRAM for `demand.tail_pages`),
-/// and refreshes `plan` in place if any prefix pages were remapped.
-fn prepare_device_kv_for_planned_admission<'m>(
-    scheduler: &mut RequestScheduler,
-    spec: &RequestSpec,
-    plan: &mut crate::scheduler::AdmissionPlan,
-    inbound: Option<&crate::scheduler::InboundRequest>,
-    migrate: KvMigrateFn<'_, 'm>,
-) -> Result<()> {
-    const BATCH_PAGES: usize = 256;
-    let Some(demand) = scheduler.device_admission_demand_for_plan(spec, plan, inbound) else {
-        return Ok(());
-    };
-    let target_device = demand
-        .tail_pages
-        .saturating_add(demand.promotable_host_pages)
-        .min(scheduler.device_page_capacity() as usize);
-    let demote_need = target_device.saturating_sub(scheduler.free_device_page_count());
-    if demote_need > 0
-        && let Some(batch) =
-            scheduler.begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
-    {
-        match migrate(&batch.pairs) {
-            Ok(()) => {
-                scheduler.commit_device_demotion_batch(batch)?;
-            }
-            Err(error) => {
-                let _ = scheduler.abort_kv_migration_batch(batch, false);
-                return Err(error);
-            }
-        }
-    }
-    let mut promoted_any = false;
-    if demand.promotable_host_pages > 0
-        && let Some(hit_leaf) = demand.hit_checkpoint
-    {
-        let mut promote_budget = scheduler
-            .free_device_page_count()
-            .saturating_sub(demand.tail_pages)
-            .min(demand.promotable_host_pages);
-        while promote_budget > 0 {
-            let batch = promote_budget.min(BATCH_PAGES);
-            let Some(migration) = scheduler.begin_device_promotion(hit_leaf, batch)? else {
-                break;
-            };
-            match migrate(&migration.pairs) {
-                Ok(()) => {
-                    let moved = scheduler.commit_device_promotion(migration)?;
-                    promote_budget = promote_budget.saturating_sub(moved);
-                    promoted_any = true;
-                }
-                Err(error) => {
-                    let _ = scheduler.abort_kv_migration(migration, false);
-                    return Err(error);
-                }
-            }
-        }
-    }
-    if promoted_any {
-        scheduler.refresh_admission_plan_in_place(plan)?;
-    }
-    Ok(())
-}
-
-fn admit_planned_with_device_tiering<'m>(
-    scheduler: &mut RequestScheduler,
-    spec: RequestSpec,
-    mut plan: crate::scheduler::AdmissionPlan,
-    inbound: Option<crate::scheduler::InboundRequest>,
-    accounting: Option<crate::scheduler::CheckpointAccounting>,
-    migrate: Option<KvMigrateFn<'_, 'm>>,
-) -> Result<crate::scheduler::Admitted> {
-    if let Some(migrate) = migrate {
-        prepare_device_kv_for_planned_admission(
-            scheduler,
-            &spec,
-            &mut plan,
-            inbound.as_ref(),
-            migrate,
-        )?;
-    }
-    scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting)
-}
-
-fn admit_with_checkpoint_accounting<'m>(
+fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
-    migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<RequestHandle> {
     let plan = scheduler.plan_admission_with_core_parameters_and_salt(
         &spec,
         core_parameters,
         cache_salt,
     )?;
-    Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
+    Ok(scheduler
+        .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?
+        .handle)
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
@@ -7210,10 +7774,57 @@ struct HostAdmissionProbe<'a> {
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 }
 
+/// Read-only probe returning the first worth-restore `InboundRequest` for `plan`, so
+/// two-tier VMM migration budgets `inbound.pages` into `demote_need` before admission.
+fn peek_inbound_for_migration(
+    scheduler: &RequestScheduler,
+    store: &mut dyn flare_selene::HostStore,
+    spec: &RequestSpec,
+    plan: &crate::scheduler::AdmissionPlan,
+    incoming: &Incoming,
+    prefill_rate: f64,
+    row_restore_latency: &RowRestoreLatency,
+) -> Option<crate::scheduler::InboundRequest> {
+    let conditioned_inputs =
+        conditioned_inputs_from_images(&incoming.prompt.conditioned_inputs);
+    let mut before = u64::MAX;
+    while let Some(hit) = store.lookup_for(
+        incoming.pool_lookup.as_ref(),
+        plan.history(),
+        plan.resident_tokens(),
+        before,
+    ) {
+        let prefill_saved_seconds = estimated_prefill_saved_seconds(
+            scheduler,
+            spec,
+            &incoming.prompt.data.spans,
+            &conditioned_inputs,
+            plan.resident_tokens(),
+            hit.consumed_tokens,
+            prefill_rate,
+        );
+        let source = row_restore_source(&hit);
+        let transfer_seconds = if hit.pages == 0 {
+            hit.estimated_seconds
+                .max(row_restore_latency.estimate_seconds(source))
+        } else {
+            hit.estimated_seconds
+        };
+        if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
+            return Some(crate::scheduler::InboundRequest {
+                key: hit.key,
+                consumed_tokens: hit.consumed_tokens,
+                pages: hit.pages,
+            });
+        }
+        before = hit.consumed_tokens;
+    }
+    None
+}
+
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
-#[allow(clippy::too_many_arguments)]
-fn admit_with_host_store<'m>(
+fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
@@ -7221,7 +7832,6 @@ fn admit_with_host_store<'m>(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
-    mut migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -7254,13 +7864,11 @@ fn admit_with_host_store<'m>(
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
             return Ok(HostAdmission::Admitted(
-                admit_planned_with_device_tiering(
-                    scheduler,
+                scheduler.admit_planned_with_checkpoint_accounting(
                     spec,
                     plan,
                     None,
                     accounting.clone(),
-                    migrate.as_deref_mut(),
                 )?
                 .handle,
                 None,
@@ -7337,13 +7945,11 @@ fn admit_with_host_store<'m>(
             }
         };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
+            let handle = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-                migrate.as_deref_mut(),
             )?
             .handle;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
@@ -7358,13 +7964,11 @@ fn admit_with_host_store<'m>(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
+            let handle = scheduler.admit_planned_with_checkpoint_accounting(
                 spec,
                 plan,
                 None,
                 accounting.clone(),
-                migrate.as_deref_mut(),
             )?
             .handle;
             record_cost_samples(&cost_samples);
@@ -7379,13 +7983,11 @@ fn admit_with_host_store<'m>(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
-        let admitted = match admit_planned_with_device_tiering(
-            scheduler,
+        let admitted = match scheduler.admit_planned_with_checkpoint_accounting(
             spec.clone(),
             plan,
             Some(inbound),
             accounting.clone(),
-            migrate.as_deref_mut(),
         ) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
@@ -7403,7 +8005,6 @@ fn admit_with_host_store<'m>(
                     core_parameters,
                     cache_salt,
                     accounting.clone(),
-                    migrate.as_deref_mut(),
                 )?;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
@@ -7441,7 +8042,6 @@ fn admit_with_host_store<'m>(
                 core_parameters,
                 cache_salt,
                 Some(admitted_accounting),
-                migrate,
             )
             .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
         }
@@ -7577,6 +8177,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             })
         });
         let lane = |slot: usize| ScheduledLane {
@@ -7738,8 +8339,10 @@ mod tests {
             max_new_tokens: 20,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -7824,12 +8427,14 @@ mod tests {
                 logprobs: false,
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
+                prefill_only: false,
                 ignore_eos: false,
                 cache_salt: None,
                 grammar: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
                 defer_uneconomical_anchor: false,
+                cache_write_policy: Default::default(),
             },
             derived_cache_salt: None,
             events,
@@ -8025,8 +8630,10 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -8168,6 +8775,7 @@ mod tests {
                 grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
+                prefill_only: false,
             });
         }
         let mut stopped = Vec::new();
@@ -8789,8 +9397,10 @@ mod tests {
             max_new_tokens: 10,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();
@@ -9070,7 +9680,7 @@ mod tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: 1,
             completion_token_capacity: 64,
             context: device as usize + 1,

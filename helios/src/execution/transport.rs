@@ -4,7 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::{marker::PhantomData, rc::Rc, time::Instant};
+use std::{
+    marker::PhantomData,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+/// Per-graph completion timeout for one-shot startup tuning graphs (shared by
+/// early pre-cache startup tuning in `runtime_core` and deferred post-transport
+/// tuning here).
+pub(crate) const STARTUP_TUNING_TIMEOUT: Duration = Duration::from_secs(120);
+/// Aggregate maximum time post-wake startup tuning graphs on one rank may run (covers large NVMe
+/// pool pre-warm while staying within the 600 s `/v1/wake_up` budget).
+pub(super) const WAKE_TUNING_TIMEOUT: Duration = Duration::from_secs(540);
+/// Bounded drain grace period after a failed or timed-out wake tuning graph before retaining
+/// pinned status buffers and marking the executor undrained.
+pub(super) const WAKE_TUNING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const WAKE_TUNING_POLL_INTERVAL: Duration = Duration::from_micros(50);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TuningPhase {
+    Startup,
+    Wake,
+}
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
@@ -947,6 +969,38 @@ struct ResolvedVideoEncode {
     fps: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackState {
+    WaitingProduced,
+    WaitingTransferred,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WddmOffloadPolicy {
+    use_queued_sm_uploads: bool,
+    defer_readback: bool,
+    serialize_offload_frames: bool,
+}
+
+fn wddm_offload_policy(
+    single_engine_wddm: bool,
+    async_transfer_channels: usize,
+    has_queued_upload_module: bool,
+) -> WddmOffloadPolicy {
+    if !single_engine_wddm || async_transfer_channels == 0 {
+        return WddmOffloadPolicy {
+            use_queued_sm_uploads: false,
+            defer_readback: false,
+            serialize_offload_frames: false,
+        };
+    }
+    WddmOffloadPolicy {
+        use_queued_sm_uploads: has_queued_upload_module,
+        defer_readback: true,
+        serialize_offload_frames: !has_queued_upload_module,
+    }
+}
+
 struct Pending {
     logprobs: u64,
     logprob_width: usize,
@@ -957,6 +1011,7 @@ struct Pending {
     blocks_following: bool,
     dispatched: Instant,
     queued: bool,
+    readback_state: ReadbackState,
 }
 
 struct Frame {
@@ -1180,6 +1235,8 @@ pub struct GraphExecutor {
     output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     video_encodes: Vec<Vec<ResolvedVideoEncode>>,
     pub(super) copy_logprobs: bool,
+    defer_readback: bool,
+    serialize_offload_frames: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
     startup_next: usize,
@@ -1190,8 +1247,10 @@ pub struct GraphExecutor {
     graph_duration_ns: Vec<u64>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_completion_at: Option<Instant>,
+    kv_migration: Option<super::kv_migration::KvMigrationWorker>,
     poison: Option<Error>,
     nvenc_undrained: bool,
+    tuning_undrained: bool,
     shutdown: Option<Shutdown>,
     _thread_bound: PhantomData<Rc<()>>,
 }
@@ -1314,12 +1373,19 @@ impl GraphExecutor {
             None
         };
         #[cfg(not(windows))]
+        let single_engine_wddm = false;
+        #[cfg(windows)]
+        let single_engine_wddm = model.is_single_engine_wddm(manifest.device)?;
+        let wddm_policy = wddm_offload_policy(
+            single_engine_wddm,
+            manifest.async_transfer_channels,
+            manifest.queued_upload_module.is_some(),
+        );
+        #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
         let queued_copy = match manifest.queued_upload_module {
-            Some(module) if manifest.async_transfer_channels != 0
-                && model.is_single_engine_wddm_sm89(manifest.device)? =>
-            {
+            Some(module) if wddm_policy.use_queued_sm_uploads => {
                 // The signed rank owns the module until the executor drains both frames.
                 Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
                     model.module_function(module, name)
@@ -1328,6 +1394,8 @@ impl GraphExecutor {
             _ => None,
         };
         let queued_sm_uploads = queued_copy.is_some();
+        let defer_readback = wddm_policy.defer_readback;
+        let serialize_offload_frames = wddm_policy.serialize_offload_frames;
         let records = manifest.buffer("completion_records")?;
         let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;
@@ -1344,7 +1412,7 @@ impl GraphExecutor {
             Ok(Frame {
                 input,
                 mapped_input,
-                output: if queued_sm_uploads {
+                output: if queued_sm_uploads || defer_readback {
                     Readback::new(&model, records.address + index * record_bytes, record_bytes)?
                 } else {
                     Readback::DeviceCopy(model.host_buffer(record_bytes)?)
@@ -1449,6 +1517,8 @@ impl GraphExecutor {
             output_readbacks,
             video_encodes,
             copy_logprobs: rank_zero,
+            defer_readback,
+            serialize_offload_frames,
             resources: Some(Resources {
                 model,
                 copy,
@@ -1468,8 +1538,10 @@ impl GraphExecutor {
             completed: Fence(0),
             graph_duration_ns,
             last_completion_at: None,
+            kv_migration: None,
             poison: None,
             nvenc_undrained: false,
+            tuning_undrained: false,
             shutdown: None,
             _thread_bound: PhantomData,
         })
@@ -1480,34 +1552,135 @@ impl GraphExecutor {
         if self.startup_ready || order.get(self.startup_next) != Some(&index) {
             return Err("startup tuning graph order differs from the manifest".into());
         }
+        let deadline = Instant::now() + STARTUP_TUNING_TIMEOUT;
+        self.execute_tuning_graph(index, deadline, TuningPhase::Startup)?;
+        self.startup_next += 1;
+        Ok(())
+    }
+
+    /// Replay one referenced startup tuning graph after VMM wake on the execution stream,
+    /// polling both collective transport and async-transfer health under `deadline`.
+    ///
+    /// On failure or timeout after commands are enqueued, waits up to `WAKE_TUNING_DRAIN_TIMEOUT`
+    /// for the stream to drain. If drain is unconfirmed, retains the pinned status buffers and
+    /// completion event and marks `self.tuning_undrained = true` so teardown does not synchronize
+    /// a stranded stream or free GPU/host owners.
+    pub(super) fn replay_wake_tuning_graph(
+        &mut self,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if !self.startup_ready {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot replay wake tuning graph before startup completes",
+            ));
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot replay wake tuning graph while frames are outstanding",
+            ));
+        }
+        let order = self.manifest.referenced_tuning_graphs();
+        if !order.contains(&index) {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!("wake tuning graph index {index} is not referenced by the manifest"),
+            ));
+        }
+        if deadline
+            .checked_duration_since(Instant::now())
+            .is_none_or(|d| d.is_zero())
+        {
+            let error = Error::execution(
+                ExecutionError::Drain,
+                format!(
+                    "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
+                    self.manifest.tuning_graphs[index].name,
+                    WAKE_TUNING_TIMEOUT.as_secs()
+                ),
+            );
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        self.execute_tuning_graph(index, deadline, TuningPhase::Wake)
+    }
+
+    fn execute_tuning_graph(
+        &mut self,
+        index: usize,
+        deadline: Instant,
+        phase: TuningPhase,
+    ) -> Result<()> {
         let graph = &self.manifest.tuning_graphs[index];
-        let status = self.manifest.buffer(&graph.status_buffer)?;
-        let resources = self.resources.as_ref().ok_or("executor is closed")?;
+        let status_buf = self.manifest.buffer(&graph.status_buffer)?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let mut reset = resources.model.host_buffer(4)?;
         reset.bytes_mut().copy_from_slice(&(-1i32).to_ne_bytes());
         let readback = resources.model.host_buffer(4)?;
         let completed = resources.model.event()?;
-        let started = Instant::now();
+        let mut enqueued = false;
         let result = (|| -> Result<()> {
-            self.manifest.check_async_transfers()?;
-            // Pinned buffers remain alive until the event confirms all transfers.
-            unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
-            resources.model.launch(graph.handle)?;
-            unsafe { resources.model.download(&readback, status.address, 4)?; }
-            resources.model.record(&completed)?;
-            while !completed.completed()? {
-                if started.elapsed() > std::time::Duration::from_secs(120) {
-                    if let Some(collectives) = &self.manifest.collectives {
-                        collectives.health()?;
-                    }
-                    return Err("startup tuning graph completion deadline expired".into());
-                }
-                if let Some(collectives) = &self.manifest.collectives {
-                    collectives.check_running()?;
-                }
-                self.manifest.check_async_transfers()?;
-                std::thread::sleep(std::time::Duration::from_micros(50));
+            if let Some(collectives) = &self.manifest.collectives {
+                collectives.check_running()?;
             }
+            self.manifest.check_async_transfers()?;
+            enqueued = true;
+            // SAFETY: `status_buf.address` is a validated 4-byte Device or MappedHost buffer
+            // owned by the live core, and `reset`/`readback` stay alive until `completed` drains
+            // (or are retained via `mem::forget` on wake / process abort on startup if undrained).
+            // Wait for the tuning graph to finish before queuing the status download so the
+            // readback copy cannot head-of-line block in-graph `AsyncTransfer` copies on a
+            // single-copy-engine WDDM adapter.
+            unsafe {
+                resources.model.upload(status_buf.address, &reset, 0, 4)?;
+            }
+            resources.model.launch(graph.handle)?;
+            resources.model.record(&completed)?;
+            let wait_completed = || -> Result<()> {
+                while !completed.completed()? {
+                    if deadline
+                        .checked_duration_since(Instant::now())
+                        .is_none_or(|d| d.is_zero())
+                    {
+                        if let Some(collectives) = &self.manifest.collectives {
+                            collectives.health()?;
+                        }
+                        return Err(match phase {
+                            TuningPhase::Startup => {
+                                "startup tuning graph completion deadline expired".into()
+                            }
+                            TuningPhase::Wake => Error::execution(
+                                ExecutionError::Drain,
+                                format!(
+                                    "wake tuning graph {:?} exceeded {} s aggregate completion deadline",
+                                    graph.name,
+                                    WAKE_TUNING_TIMEOUT.as_secs()
+                                ),
+                            ),
+                        });
+                    }
+                    if let Some(collectives) = &self.manifest.collectives {
+                        collectives.check_running()?;
+                    }
+                    self.manifest.check_async_transfers()?;
+                    std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
+                }
+                Ok(())
+            };
+            wait_completed()?;
+            unsafe {
+                resources.model.download(&readback, status_buf.address, 4)?;
+            }
+            resources.model.record(&completed)?;
+            wait_completed()?;
             if let Some(collectives) = &self.manifest.collectives {
                 collectives.health()?;
             }
@@ -1515,29 +1688,79 @@ impl GraphExecutor {
             Ok(())
         })();
         if let Err(error) = result {
-            // Record after any accepted commands so even a failed enqueue can drain.
-            let drained = resources.model.record(&completed).and_then(|()| {
+            let mut drained = !enqueued;
+            if enqueued && resources.model.record(&completed).is_ok() {
+                let drain_deadline = match phase {
+                    TuningPhase::Startup => deadline,
+                    TuningPhase::Wake => Instant::now() + WAKE_TUNING_DRAIN_TIMEOUT,
+                };
                 loop {
-                    if completed.completed()? { return Ok(()); }
-                    if started.elapsed() > std::time::Duration::from_secs(120) {
-                        return Err("startup CUDA drain deadline expired".into());
+                    match completed.completed() {
+                        Ok(true) => {
+                            drained = true;
+                            break;
+                        }
+                        Ok(false) => {
+                            if drain_deadline
+                                .checked_duration_since(Instant::now())
+                                .is_none_or(|d| d.is_zero())
+                            {
+                                break;
+                            }
+                            std::thread::sleep(WAKE_TUNING_POLL_INTERVAL);
+                        }
+                        Err(_) => break,
                     }
-                    std::thread::sleep(std::time::Duration::from_micros(50));
                 }
-            });
-            if drained.is_err() {
-                // Constructor failure cannot return an undrained ownership lease.
-                eprintln!("startup tuning failed before CUDA drain: {error}; terminating the CUDA process");
-                std::process::abort();
+            }
+            if !drained {
+                if phase == TuningPhase::Startup {
+                    // Constructor failure cannot return an undrained ownership lease.
+                    eprintln!(
+                        "startup tuning failed before CUDA drain: {error}; terminating the CUDA process"
+                    );
+                    std::process::abort();
+                }
+                std::mem::forget(reset);
+                std::mem::forget(readback);
+                std::mem::forget(completed);
+                self.tuning_undrained = true;
+            }
+            if phase == TuningPhase::Wake {
+                self.poison = Some(error.clone());
             }
             return Err(error);
         }
         let status = i32::from_ne_bytes(readback.bytes().try_into().unwrap());
         if status != 0 {
-            return Err(format!("startup tuning graph {:?} failed with status {status}", graph.name).into());
+            let error = match phase {
+                TuningPhase::Startup => format!(
+                    "startup tuning graph {:?} failed with status {status}",
+                    graph.name
+                )
+                .into(),
+                TuningPhase::Wake => Error::execution(
+                    ExecutionError::Worker,
+                    format!(
+                        "wake tuning graph {:?} failed with status {status}",
+                        graph.name
+                    ),
+                ),
+            };
+            if phase == TuningPhase::Wake {
+                self.poison = Some(error.clone());
+            }
+            return Err(error);
         }
-        self.startup_next += 1;
         Ok(())
+    }
+
+    pub(super) fn poison_error(&self) -> Option<Error> {
+        self.poison.clone()
+    }
+
+    pub(super) fn has_undrained_tuning(&self) -> bool {
+        self.tuning_undrained
     }
 
     pub(super) fn finish_startup(&mut self) -> Result<()> {
@@ -1561,27 +1784,42 @@ impl GraphExecutor {
         &self.manifest
     }
 
-    /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
-    /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
+    /// Submit an asynchronous KV page migration batch on this rank's dedicated low-priority
+    /// copy stream in bounded 8 MiB `CopyEngineGate` quanta without draining `resources.model`.
     ///
-    /// Callers must ensure no graph submission is in flight (`outstanding() == 0`) and that
-    /// source and destination pages are disjoint and unreferenced while the copy runs.
+    /// Source checkpoints must already be quiescent (`required_fence <= self.completed`),
+    /// pinned, and disjoint from all destination pages. On peer ranks sharing replicated
+    /// physical host-VMM backing, D2H writes targeting shared host ranges are elided.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn migrate_kv_pages(
+    pub(crate) fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
+        priority: crate::offload::OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<super::kv_migration::KvMigrationStart> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        if pairs.is_empty() {
-            return Ok(());
+        if self.resources.is_none() {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "executor is closed",
+            ));
         }
-        if self.outstanding() != 0 {
+        if self.migration_in_flight() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot migrate KV pages while graph execution is in flight",
+                "KV page migration is already in flight on this rank",
             ));
+        }
+        if required_fence > self.completed {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV page migration source checkpoint fence has not completed",
+            ));
+        }
+        if pairs.is_empty() {
+            return Ok(super::kv_migration::KvMigrationStart::Completed);
         }
         let cache = self.manifest.cache.as_ref().ok_or_else(|| {
             Error::execution(
@@ -1589,73 +1827,78 @@ impl GraphExecutor {
                 "KV page migration requires cache geometry",
             )
         })?;
-        for &(src, dst) in pairs {
-            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "KV page migration index out of range",
-                ));
-            }
+        let quanta = super::kv_migration::expand_kv_migration_quanta(
+            cache,
+            self.manifest.shared_host_kv.as_ref(),
+            pairs,
+            super::kv_migration::KV_MIGRATION_QUANTUM_BYTES,
+        )?;
+        if quanta.is_empty() {
+            return Ok(super::kv_migration::KvMigrationStart::Completed);
         }
-        let resources = self.resources.as_ref().ok_or_else(|| {
-            Error::execution(ExecutionError::Closed, "executor is closed")
-        })?;
-        let mut dsts = Vec::with_capacity(crate::cuda::BATCH_ENTRIES.min(pairs.len() * cache.planes.len()));
-        let mut srcs = Vec::with_capacity(dsts.capacity());
-        let mut sizes = Vec::with_capacity(dsts.capacity());
-        let mut batch_bytes = 0usize;
-        let flush = |dsts: &mut Vec<u64>,
-                     srcs: &mut Vec<u64>,
-                     sizes: &mut Vec<usize>,
-                     batch_bytes: &mut usize|
-         -> Result<()> {
-            if sizes.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: Source and destination addresses stay within validated VMM KV_PAGES
-            // extents, no graph is in flight, and we synchronize before returning.
-            let res = unsafe { resources.copy.copy_batch(dsts, srcs, sizes) };
-            dsts.clear();
-            srcs.clear();
-            sizes.clear();
-            *batch_bytes = 0;
-            res
+        if self.kv_migration.is_none() {
+            let copy_gate = self.manifest.copy_gate.clone().or_else(|| {
+                self.manifest
+                    .offload
+                    .as_ref()
+                    .and_then(|offload| offload.copy_gate())
+            });
+            self.kv_migration = Some(super::kv_migration::KvMigrationWorker::spawn(
+                self.manifest.context,
+                self.manifest.device,
+                copy_gate,
+            )?);
+        }
+        self.kv_migration.as_mut().unwrap().start(quanta, priority)
+    }
+
+    /// Non-blockingly poll completion of an in-flight asynchronous KV page migration on this rank.
+    ///
+    /// A copy failure whose stream did not drain is returned without poisoning, so the caller can
+    /// first poll the frames it already submitted to completion. The caller must then stop
+    /// submitting on this executor, through [`Self::poison`] or by abandoning it.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<super::kv_migration::KvMigrationOutcome>> {
+        let Some(worker) = self.kv_migration.as_mut() else {
+            return Ok(None);
         };
-        let copy_result = (|| -> Result<()> {
-            for plane in &cache.planes {
-                let unit = usize::try_from(plane.unit_bytes).map_err(|_| {
-                    Error::execution(ExecutionError::Manifest, "KV plane unit size exceeds usize")
-                })?;
-                if unit == 0 {
-                    continue;
+        worker.poll()
+    }
+
+    /// Fails every later submission and poll with `error`; shutdown must still drain.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poison(&mut self, error: Error) {
+        self.poison.get_or_insert(error);
+    }
+
+    /// True when an asynchronous KV page migration is currently executing on this rank.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migration_in_flight(&self) -> bool {
+        self.kv_migration
+            .as_ref()
+            .is_some_and(super::kv_migration::KvMigrationWorker::in_flight)
+    }
+
+    /// Synchronous helper executing KV page migration on this rank's gated copy worker and
+    /// waiting for completion. Safe even while graph execution frames are in flight on `model`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        match self.start_kv_migration(pairs, crate::offload::OffloadPriority::Urgent, Fence(0))? {
+            super::kv_migration::KvMigrationStart::Completed => Ok(()),
+            super::kv_migration::KvMigrationStart::Pending => {
+                let outcome = self.kv_migration.as_mut().unwrap().wait()?;
+                if let Err(error) = outcome.result {
+                    self.poison.get_or_insert_with(|| error.clone());
+                    return Err(error);
                 }
-                for &(src, dst) in pairs {
-                    let mut offset = 0usize;
-                    while offset < unit {
-                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
-                        if !sizes.is_empty()
-                            && (sizes.len() >= crate::cuda::BATCH_ENTRIES
-                                || batch_bytes + len > crate::cuda::BATCH_BYTES)
-                        {
-                            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
-                        }
-                        dsts.push(plane.address + u64::from(dst.0) * plane.unit_bytes + offset as u64);
-                        srcs.push(plane.address + u64::from(src.0) * plane.unit_bytes + offset as u64);
-                        sizes.push(len);
-                        batch_bytes += len;
-                        offset += len;
-                    }
-                }
+                Ok(())
             }
-            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
-            resources.copy.synchronize()
-        })();
-        if let Err(error) = copy_result {
-            let _ = resources.copy.synchronize();
-            self.poison.get_or_insert_with(|| error.clone());
-            return Err(error);
         }
-        Ok(())
     }
 
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
@@ -1703,7 +1946,7 @@ impl GraphExecutor {
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
                 .any(|pending| pending.blocks_following)
-            && (!grammar_constrained
+            && (!(grammar_constrained || self.serialize_offload_frames)
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
     /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
@@ -1849,6 +2092,9 @@ impl GraphExecutor {
                 requires_empty_queue,
                 blocks_following,
             );
+        if self.serialize_offload_frames {
+            return Ok((true, true));
+        }
         let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
             graph.kind,
             requires_empty_queue,
@@ -1926,6 +2172,9 @@ impl GraphExecutor {
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
     pub(super) fn abandon(&mut self, error: Error) -> Shutdown {
+        if let Some(worker) = self.kv_migration.take() {
+            std::mem::forget(worker);
+        }
         if let Some(resources) = self.resources.take() {
             std::mem::forget(resources);
         }
@@ -2046,6 +2295,11 @@ impl GraphExecutor {
             }
             bytes / 4
         } else { 0 };
+        let readback_state = if self.defer_readback {
+            ReadbackState::WaitingProduced
+        } else {
+            ReadbackState::WaitingTransferred
+        };
         frame.pending = Some(Pending {
             logprobs,
             logprob_width,
@@ -2056,8 +2310,10 @@ impl GraphExecutor {
             blocks_following,
             dispatched,
             queued,
+            readback_state,
         });
         self.next_sequence += 1;
+        let defer_readback = self.defer_readback;
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
@@ -2093,99 +2349,17 @@ impl GraphExecutor {
             }
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
-            resources.copy.wait(&frame.produced)?;
-            let address = self.manifest.buffer("completion_records")?.address
-                + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
-            // row in each retained allocation. The copy stream waits for the model event,
-            // and pinned destinations are not read or reused before `transferred` completes.
-            // Shutdown drains both streams before releasing any owner.
-            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
-            // submission on the copy stream.
-            unsafe {
-                let mut downloads = ReadbackCopyBatch::new();
-                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
-                    resources.copy.copy_batch(dst, src, sizes)
-                };
-                downloads.push_readback(
-                    &frame.output,
-                    address,
-                    self.manifest.completion_bytes(),
-                    &mut submit_downloads,
+            if !defer_readback {
+                enqueue_frame_readback(
+                    &self.manifest,
+                    &self.output_readbacks[graph_index],
+                    &resources.copy,
+                    resources.output_readback.as_ref(),
+                    &resources.park_mode,
+                    frame,
+                    index,
+                    true,
                 )?;
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    downloads.push_readback(
-                        frame.prompt_logprobs.as_ref().unwrap(),
-                        b.address + index * b.nbytes / 2,
-                        prompt_rows * super::PROMPT_FIELDS * 4,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    downloads.push_readback(
-                        frame.confidence.as_ref().unwrap(),
-                        confidence.address + index * confidence.nbytes / 2,
-                        confidence.nbytes / 2,
-                        &mut submit_downloads,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                let readiness_plan = Self::readiness_plan(&self.manifest, graph);
-                if readiness_plan.downloads_readiness() {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        downloads.push_readback(
-                            readback,
-                            buffer.address + index * buffer.nbytes / 2,
-                            buffer.nbytes / 2,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                let graph_readbacks = &self.output_readbacks[graph_index];
-                if !graph_readbacks.is_empty() {
-                    let host = resources.output_readback.as_ref().ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::State,
-                            "output readback buffer is not allocated",
-                        )
-                    })?;
-                    let base = host.address() as u64;
-                    for item in graph_readbacks {
-                        downloads.push_and_flush(
-                            base + item.host_offset as u64,
-                            item.device_address,
-                            item.nbytes,
-                            &mut submit_downloads,
-                        )?;
-                    }
-                }
-                downloads.flush(&mut submit_downloads)?;
-                if logprobs != 0 {
-                    let b = self.manifest.buffer("completion_logprobs")?;
-                    frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
-                        &resources.copy, b.address + index * b.nbytes / 2,
-                        b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
-                        self.manifest.request_capacity() * self.manifest.completion_token_capacity,
-                    )?;
-                }
-            }
-            resources.copy.record(&frame.transferred)?;
-            if let Some(wake) = resources.park_mode.wake() {
-                // SAFETY: Resources retain the mapped word until close drains both streams.
-                unsafe { resources.copy.write_value(wake.device, fence.0 as u32) }?;
             }
             Ok(())
         };
@@ -2218,20 +2392,87 @@ impl GraphExecutor {
         else {
             return Ok(None);
         };
-        match resources.frames[frame_idx].transferred.completed() {
-            Ok(false) => {
-                check_collectives_for_poll(
-                    self.manifest.collectives.as_ref(),
-                    &mut self.poison,
-                    false,
-                )?;
-                return Ok(None);
+        if resources.frames[frame_idx]
+            .pending
+            .as_ref()
+            .unwrap()
+            .readback_state
+            == ReadbackState::WaitingProduced
+        {
+            match resources.frames[frame_idx].produced.completed() {
+                Ok(false) => {
+                    check_collectives_for_poll(
+                        self.manifest.collectives.as_ref(),
+                        &mut self.poison,
+                        false,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+                Ok(true) => {}
             }
-            Err(error) => {
-                self.poison = Some(error.clone());
-                return Err(error);
+            let graph_index = resources.frames[frame_idx]
+                .pending
+                .as_ref()
+                .unwrap()
+                .graph_index;
+            let copied = match enqueue_frame_readback(
+                &self.manifest,
+                &self.output_readbacks[graph_index],
+                &resources.copy,
+                resources.output_readback.as_ref(),
+                &resources.park_mode,
+                &resources.frames[frame_idx],
+                frame_idx,
+                false,
+            ) {
+                Ok(copied) => copied,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            resources.frames[frame_idx]
+                .pending
+                .as_mut()
+                .unwrap()
+                .readback_state = ReadbackState::WaitingTransferred;
+            if copied {
+                match resources.frames[frame_idx].transferred.completed() {
+                    Ok(false) => {
+                        check_collectives_for_poll(
+                            self.manifest.collectives.as_ref(),
+                            &mut self.poison,
+                            false,
+                        )?;
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                    Ok(true) => {}
+                }
             }
-            Ok(true) => {}
+        } else {
+            match resources.frames[frame_idx].transferred.completed() {
+                Ok(false) => {
+                    check_collectives_for_poll(
+                        self.manifest.collectives.as_ref(),
+                        &mut self.poison,
+                        false,
+                    )?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                }
+                Ok(true) => {}
+            }
         }
         check_collectives_for_poll(
             self.manifest.collectives.as_ref(),
@@ -2503,10 +2744,10 @@ impl GraphExecutor {
 
     /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
-        if self.outstanding() != 0 {
+        if self.outstanding() != 0 || self.migration_in_flight() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot synchronize streams while execution frames are outstanding",
+                "cannot synchronize streams while execution frames or KV migrations are outstanding",
             ));
         }
         let resources = self
@@ -2522,6 +2763,35 @@ impl GraphExecutor {
             gd.drain().map_err(Error::drain)?;
         }
         Ok(())
+    }
+
+    /// Deliver compact grammar bitmasks replicated from rank zero into this peer rank's
+    /// active staging frame and release its readiness flag.
+    pub(crate) fn deliver_grammar_masks(
+        &self,
+        fence: Fence,
+        dma_rows: usize,
+        used_compact_rows: usize,
+        row_mask_index: &[i32],
+        compact_masks: &[i32],
+    ) -> Result<()> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let gd = resources.grammar_delivery.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "received replicated grammar masks without Execution.grammar_delivery",
+            )
+        })?;
+        gd.deliver_replicated(
+            fence.0,
+            dma_rows,
+            used_compact_rows,
+            row_mask_index,
+            compact_masks,
+        )
     }
 
     /// True when the rank's collective transport requests a between-frame sequence rollover.
@@ -2632,6 +2902,15 @@ impl GraphExecutor {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
         }
+        if self.tuning_undrained {
+            let error = self.poison.take().unwrap_or_else(|| {
+                Error::execution(
+                    ExecutionError::Drain,
+                    "wake tuning graph left CUDA stream undrained",
+                )
+            });
+            return self.abandon(error);
+        }
         let resources = self.resources.take().unwrap();
         if let Some(engram) = &resources.engram {
             engram.cancel();
@@ -2651,6 +2930,11 @@ impl GraphExecutor {
             .as_ref()
             .map_or(Ok(()), |g| g.drain())
             .map_err(Error::drain);
+        let migration = self
+            .kv_migration
+            .as_mut()
+            .map_or(Ok(()), super::kv_migration::KvMigrationWorker::close)
+            .map_err(Error::drain);
         let worker = self
             .manifest
             .persistent_workers
@@ -2663,7 +2947,7 @@ impl GraphExecutor {
             copy,
             engram,
             grammar,
-            worker,
+            worker.and(migration),
             self.nvenc_undrained,
             &mut self.poison,
             resources,
@@ -2671,6 +2955,129 @@ impl GraphExecutor {
         self.shutdown = Some(shutdown.clone());
         shutdown
     }
+}
+
+fn enqueue_frame_readback(
+    manifest: &ExecutionManifest,
+    graph_readbacks: &[ResolvedOutputReadback],
+    copy: &Stream,
+    output_readback: Option<&PinnedHost>,
+    park_mode: &ParkMode,
+    frame: &Frame,
+    index: usize,
+    wait_produced: bool,
+) -> Result<bool> {
+    let pending = frame
+        .pending
+        .as_ref()
+        .expect("enqueue_frame_readback requires a pending frame");
+    let graph = &manifest.graphs[pending.graph_index];
+    let address = manifest.buffer("completion_records")?.address + index * manifest.completion_bytes();
+    let mut submitted_copy = false;
+    if wait_produced {
+        copy.wait(&frame.produced)?;
+    }
+    // SAFETY: The manifest bounds all completion/sidecar rows; `index` selects one
+    // row in each retained allocation. When `wait_produced` is true, the copy stream waits
+    // for `frame.produced`; otherwise the caller has already observed `frame.produced` complete.
+    // Pinned destinations are not read or reused before `transferred` completes, and shutdown
+    // drains both streams before releasing any owner.
+    unsafe {
+        let mut downloads = ReadbackCopyBatch::new();
+        let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+            submitted_copy = true;
+            copy.copy_batch(dst, src, sizes)
+        };
+        downloads.push_readback(
+            &frame.output,
+            address,
+            manifest.completion_bytes(),
+            &mut submit_downloads,
+        )?;
+        if pending.prompt_rows != 0 {
+            let b = manifest.buffer("prompt_logprobs")?;
+            downloads.push_readback(
+                frame.prompt_logprobs.as_ref().unwrap(),
+                b.address + index * b.nbytes / 2,
+                pending.prompt_rows * super::PROMPT_FIELDS * 4,
+                &mut submit_downloads,
+            )?;
+        }
+        if graph.confidence_width > 0 {
+            let confidence = manifest.buffer("proposal_confidence")?;
+            downloads.push_readback(
+                frame.confidence.as_ref().unwrap(),
+                confidence.address + index * confidence.nbytes / 2,
+                confidence.nbytes / 2,
+                &mut submit_downloads,
+            )?;
+        }
+        if reads_speculative_survival(graph) {
+            if let Some(readback) = &frame.survival {
+                let buffer = manifest.buffer("completion_speculative_survival")?;
+                downloads.push_readback(
+                    readback,
+                    buffer.address + index * buffer.nbytes / 2,
+                    buffer.nbytes / 2,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        let readiness_plan = GraphExecutor::readiness_plan(manifest, graph);
+        if readiness_plan.downloads_readiness() {
+            if let Some(readback) = &frame.readiness {
+                let buffer = manifest.buffer("readiness_timestamps")?;
+                downloads.push_readback(
+                    readback,
+                    buffer.address + index * buffer.nbytes / 2,
+                    buffer.nbytes / 2,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        if !graph_readbacks.is_empty() {
+            let host = output_readback.ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "output readback buffer is not allocated",
+                )
+            })?;
+            let base = host.address() as u64;
+            for item in graph_readbacks {
+                downloads.push_and_flush(
+                    base + item.host_offset as u64,
+                    item.device_address,
+                    item.nbytes,
+                    &mut submit_downloads,
+                )?;
+            }
+        }
+        downloads.flush(&mut submit_downloads)?;
+        if pending.logprobs != 0 {
+            let b = manifest.buffer("completion_logprobs")?;
+            let readback = frame.logprobs.as_ref().unwrap();
+            if readback.device_copy_destination().is_some() {
+                submitted_copy = true;
+            }
+            readback.enqueue_pitched_copy(
+                copy,
+                b.address + index * b.nbytes / 2,
+                b.shape[3] * 4,
+                (2 + 2 * pending.logprob_width) * 4,
+                manifest.request_capacity() * manifest.completion_token_capacity,
+            )?;
+        }
+    }
+    if wait_produced || submitted_copy {
+        copy.record(&frame.transferred)?;
+    }
+    if wait_produced {
+        if let Some(wake) = park_mode.wake() {
+            // SAFETY: Resources retain the mapped word until close drains both streams.
+            unsafe { copy.write_value(wake.device, pending.fence.0 as u32) }?;
+        }
+    }
+    Ok(submitted_copy)
 }
 
 fn handle_nvenc_encode_result(
@@ -3492,6 +3899,42 @@ mod confidence_tests {
         assert_eq!(update_duration_estimate(10_000, 14_000), 11_000);
     }
 
+    #[test]
+    fn wddm_offload_policy_defers_readbacks_and_serializes_when_queued_upload_absent() {
+        assert_eq!(
+            wddm_offload_policy(false, 1, false),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: false,
+                serialize_offload_frames: false,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 0, true),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: false,
+                serialize_offload_frames: false,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 1, false),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: false,
+                defer_readback: true,
+                serialize_offload_frames: true,
+            }
+        );
+        assert_eq!(
+            wddm_offload_policy(true, 1, true),
+            WddmOffloadPolicy {
+                use_queued_sm_uploads: true,
+                defer_readback: true,
+                serialize_offload_frames: false,
+            }
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn handoff_sleep_is_predictive_only_even_with_a_warm_duration() {
@@ -3499,6 +3942,7 @@ mod confidence_tests {
             logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
             fence: Fence(2), graph_index: 0, blocks_following: false,
             dispatched: Instant::now(), queued: true,
+            readback_state: ReadbackState::WaitingTransferred,
         };
         let predictive = ParkMode::Predictive {
             #[cfg(target_arch = "aarch64")]
@@ -4041,7 +4485,7 @@ mod confidence_tests {
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -4509,6 +4953,8 @@ mod confidence_tests {
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
+            shared_host_kv: None,
+            copy_gate: None,
             offload: None,
             collectives: None,
             async_transfers: None,

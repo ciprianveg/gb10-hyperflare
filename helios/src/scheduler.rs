@@ -39,8 +39,9 @@ use std::sync::Arc;
 
 use crate::cache::{
     CheckpointId, CompletionUpdate, ConditioningEvent, EvictionReport, EvictionTarget, Fence,
-    Lookup, PageId, PrefixCheckpointCache, PrefixHistory, PrefixKey, Publication, PublishResult,
-    Reclaimable, SnapshotId, StateSnapshot, RetentionRole, RetentionRank,
+    Lookup, PageId, PrefixCacheWritePolicy, PrefixCheckpointCache, PrefixHistory, PrefixKey,
+    Publication, PublishResult, ReclaimStep, Reclaimable, RetentionRank, RetentionRole, SnapshotId,
+    StateSnapshot,
 };
 use crate::execution::{CompletionRecord, GraphKind, REQUEST_LANES};
 use flare_selene::{InboundTicket, PublishedCheckpoint};
@@ -60,15 +61,35 @@ pub struct KvPageMigrationPlan {
     pub checkpoint: CheckpointId,
     /// `(source_page, destination_page)` pairs to copy across all KV planes.
     pub pairs: Vec<(PageId, PageId)>,
+    /// Highest model-stream fence that wrote or read the checkpoint before migration began.
+    pub required_fence: Fence,
 }
 
-/// Coalesced multi-checkpoint demotion batch sharing one GPU copy submission.
+/// Coalesced multi-checkpoint demotion or promotion batch sharing one GPU copy submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvPageMigrationBatch {
     pub plans: Vec<KvPageMigrationPlan>,
     /// Flat concatenation of all `plans[*].pairs` with mutually disjoint sources and destinations.
     pub pairs: Vec<(PageId, PageId)>,
+    /// Highest model-stream fence across every checkpoint in `plans`.
+    pub required_fence: Fence,
 }
+
+/// Copy direction of an inter-tier KV page migration batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KvMigrationDirection {
+    /// Device VRAM pages move into host VMM.
+    Demote,
+    /// Host VMM pages move into device VRAM.
+    Promote,
+}
+
+/// Low-watermark ratio (10% free device pages) triggering proactive background demotion.
+const PROACTIVE_DEMOTION_LOW_WATERMARK_DEN: usize = 10;
+/// Target free headroom ratio (20% free device pages) for proactive background demotion.
+const PROACTIVE_DEMOTION_TARGET_DEN: usize = 5;
+/// Maximum pages scheduled per proactive background demotion ticket.
+pub const PROACTIVE_DEMOTION_MAX_PAGES: usize = 256;
 
 /// Minimum expected decode tokens before promoting host VMM prefix pages back into device
 /// VRAM. Very short replies (e.g. `max_new_tokens == 1`) and `prompt_logprobs` requests attend
@@ -82,6 +103,12 @@ pub struct DeviceAdmissionDemand {
     /// Private/reserved pages admission will allocate beyond the matched prefix (including
     /// inbound host-store restore pages when creating a new restore ticket).
     pub tail_pages: usize,
+    /// Free device pages that prefix promotion must leave for this request's own writable
+    /// pages. Equals `tail_pages` while host pages are writable. When writable allocations are
+    /// restricted to device VRAM, it covers the full requested generation, because promoted
+    /// prefix pages count against that range and would otherwise end a growable request's
+    /// generation early even though the prefix could stay in host memory.
+    pub reserve_pages: usize,
     /// Unpinned host VMM pages along `hit_checkpoint`'s ancestor chain eligible for promotion.
     pub promotable_host_pages: usize,
 }
@@ -230,6 +257,9 @@ pub struct RequestSpec {
     pub max_new_tokens: u32,
     pub grammar_constrained: bool,
     pub prompt_logprobs: bool,
+    /// Prefill the prompt and publish a prompt-end `Anchor` checkpoint without
+    /// generating output tokens (`max_new_tokens == 0`, zero age price).
+    pub prefill_only: bool,
     /// Reserve pages for the prompt and one page of output, then grow them while the
     /// request decodes. When pages run out the scheduler may preempt such a request:
     /// it finishes through its terminal checkpoint and the runtime readmits its history.
@@ -239,6 +269,8 @@ pub struct RequestSpec {
     /// (also guards against merging across the interior message anchor when
     /// `prefill_tail_merge` is enabled).
     pub preserve_message_anchor: bool,
+    /// Per-request prefix-cache write ceiling (`Default` or `NoStore`).
+    pub cache_write_policy: PrefixCacheWritePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -318,8 +350,10 @@ pub struct LiveRequest {
     pub preserve_message_anchor: bool,
     pub defer_uneconomical_anchor: bool,
     pub capture_prompt_endpoint: bool,
+    pub cache_write_policy: PrefixCacheWritePolicy,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
+    pub(super) prefill_only: bool,
     execution_limit: u64,
     history: PrefixHistory,
     tokens: Vec<u32>,
@@ -447,7 +481,11 @@ impl LiveRequest {
         } else if self.audio_encode_pending {
             RequestPhase::AudioEncode
         } else if self.consumed_tokens == self.prompt_tokens as u64 {
-            RequestPhase::Resume
+            if self.prefill_only {
+                RequestPhase::Finishing
+            } else {
+                RequestPhase::Resume
+            }
         } else {
             RequestPhase::Prefill
         }
@@ -880,6 +918,12 @@ pub struct RequestScheduler {
     /// Incremental count of pages in `free_pages` with `page.0 < device_pages`, kept in sync
     /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
     free_device_pages: usize,
+    /// True when host-tier KV pages (`page_id >= device_pages`) are backed by cross-rank shared
+    /// physical host memory mapped read-only (`PROT_READ`) on peer local ranks. When enabled,
+    /// every writable allocation (active prefill/decode pages, decode growth refills, conditioned
+    /// re-reservations, and Selene inbound restore tickets) is strictly restricted to
+    /// `0..device_pages`; host-tier pages are written exclusively by rank-0 demotion copies.
+    shared_host_kv: bool,
     free_image_slots: BTreeSet<usize>,
     free_audio_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
@@ -911,6 +955,9 @@ pub struct RequestScheduler {
     scored_prefill_catalog: Vec<usize>,
     packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
     mixed_catalog: Vec<(usize, usize, usize)>,
+    /// `mixed_catalog` as (prompt capacity, physical rows, decode width), ascending. Prefill
+    /// normalizers read it in this order to apply padding dominance across shapes.
+    mixed_prefill_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
     snapshot_discovery: Option<RequestHandle>,
@@ -999,6 +1046,7 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             device_pages: limits.pages,
             free_device_pages: limits.pages as usize,
+            shared_host_kv: false,
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
@@ -1030,6 +1078,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
+            mixed_prefill_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -1329,6 +1378,9 @@ impl RequestScheduler {
 
     pub(super) fn has_active_age_priced_stream(&self) -> bool {
         self.slots.iter().filter_map(|s| s.request.as_ref()).any(|r| {
+            if r.prefill_only {
+                return false;
+            }
             if policy::terminal_cleanup(r) {
                 self.policy.terminal_age_price > 0.0
             } else {
@@ -1388,6 +1440,9 @@ impl RequestScheduler {
             catalog.retain(|&(batch, width, _)| width == fixed
                 || !shapes.iter().any(|&(b, w, _)| b == batch && w == fixed));
         }
+        self.mixed_prefill_catalog =
+            catalog.iter().map(|&(batch, width, prefill)| (prefill, batch, width)).collect();
+        self.mixed_prefill_catalog.sort_unstable();
         self.mixed_catalog = catalog;
         Ok(())
     }
@@ -1543,12 +1598,32 @@ impl RequestScheduler {
     /// fence has already completed, and queue eviction notices for any attached host store.
     pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
         let report = self.cache.evict_all_unpinned();
+        self.finish_eviction(report)
+    }
+
+    /// Eagerly evict unpinned GPU prefix-cache checkpoints along the branch(es)
+    /// matching `histories` strictly deeper than `retain_up_to_tokens`, reclaim
+    /// storage whose last-use fence has already completed, and queue eviction
+    /// notices for any attached host store.
+    pub fn evict_prefix_branch(
+        &mut self,
+        histories: &[PrefixHistory],
+        retain_up_to_tokens: u64,
+    ) -> Result<crate::execution::CacheEvictionReport> {
+        let report = self.cache.evict_branch(histories, retain_up_to_tokens)?;
+        self.finish_eviction(report)
+    }
+
+    fn finish_eviction(
+        &mut self,
+        report: EvictionReport,
+    ) -> Result<crate::execution::CacheEvictionReport> {
         self.record_evictions(&report);
         self.stats.snapshot_evictions += report.retired.len() as u64;
         let update = self.cache.advance_completed(self.completed)?;
         self.apply_completion(update);
         let stats = self.cache.stats();
-        Ok(crate::execution::CacheResetReport {
+        Ok(crate::execution::CacheEvictionReport {
             evicted_checkpoints: report.retired.len(),
             evicted_pages: report.pages_scheduled,
             evicted_snapshots: report.snapshots_scheduled,
@@ -1993,12 +2068,69 @@ impl RequestScheduler {
         }
         removed
     }
+    /// Enables or disables single-writer shared host-VMM mode, restricting all writable page
+    /// allocations to `0..device_pages` so peer ranks never execute GPU writes into `PROT_READ`
+    /// shared physical host-VMM mappings.
+    pub fn set_shared_host_kv(&mut self, enabled: bool) {
+        self.shared_host_kv = enabled;
+    }
+
+    pub fn has_shared_host_kv(&self) -> bool {
+        self.shared_host_kv && self.device_pages < self.limits.pages
+    }
+
+    /// Upper bound (exclusive) on page IDs eligible for writable request/inbound allocation.
+    pub(super) fn writable_page_limit(&self) -> usize {
+        if self.has_shared_host_kv() {
+            self.device_pages as usize
+        } else {
+            self.limits.pages as usize
+        }
+    }
+
+    /// Free pages eligible for writable allocation (`0..device_pages` under shared host-VMM).
+    pub fn free_writable_page_count(&self) -> usize {
+        if self.has_shared_host_kv() {
+            self.free_device_page_count()
+        } else {
+            self.free_pages.len()
+        }
+    }
+
     pub(super) fn pop_free_page(&mut self) -> Option<PageId> {
         let page = self.free_pages.pop_first()?;
         if page.0 < self.device_pages {
             self.free_device_pages -= 1;
         }
         Some(page)
+    }
+
+    /// Pops the lowest-ID free page eligible for GPU writes. Under shared host-VMM, strictly
+    /// refuses to hand out host-tier pages (`page_id >= device_pages`) which are mapped
+    /// read-only on peer ranks.
+    pub(super) fn pop_free_writable_page(&mut self) -> Option<PageId> {
+        if self.has_shared_host_kv() {
+            let page = *self.free_pages.first()?;
+            if page.0 >= self.device_pages {
+                return None;
+            }
+            self.remove_free_page(page);
+            Some(page)
+        } else {
+            self.pop_free_page()
+        }
+    }
+
+    /// Returns true when `ancestor` is `leaf` itself or any parent in `leaf`'s prefix chain.
+    pub fn checkpoint_has_ancestor(&self, leaf: CheckpointId, ancestor: CheckpointId) -> bool {
+        let mut cur = Some(leaf);
+        while let Some(id) = cur {
+            if id == ancestor {
+                return true;
+            }
+            cur = self.cache.checkpoint(id).ok().and_then(|cp| cp.parent());
+        }
+        false
     }
     fn release_unaliased_destinations(&mut self, pairs: &[(PageId, PageId)]) {
         for &(_, dst) in pairs {
@@ -2050,8 +2182,11 @@ impl RequestScheduler {
             _ => (0, 0),
         };
         let needed_pages = reserved_count + ticket_pages;
+        if needed_pages > self.writable_page_limit() {
+            return false;
+        }
         let snapshot_ok = ticket_snapshots == 0 || self.available_snapshot(needed_pages).is_some();
-        if self.free_pages.len() >= needed_pages && snapshot_ok {
+        if self.free_writable_page_count() >= needed_pages && snapshot_ok {
             return true;
         }
         if self.pending_resources(needed_pages, ticket_snapshots) {
@@ -2062,21 +2197,15 @@ impl RequestScheduler {
         } else {
             None
         };
-        let reclaimable = match pinned {
-            Some(id) => match self.cache.reclaimable_if_pinned(id) {
-                Ok(rec) => rec,
-                Err(_) => return false,
-            },
-            None => self.cache.reclaimable_unpinned(),
-        };
-        self.projected_fits_after(&reclaimable, needed_pages, ticket_snapshots)
+        self.reclaim_fits(pinned, needed_pages, ticket_snapshots)
     }
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
     /// `PrefixHistory` or mutating scheduler state.
     ///
-    /// Returns `None` on single-tier pools, while any active request or GPU submission is
-    /// live (so synchronous inter-tier copies never stall concurrent decoders), or when the
-    /// planned admission cannot currently succeed.
+    /// Returns `None` on single-tier pools or when the planned admission cannot currently
+    /// succeed. Safe while active requests and GPU submissions are in flight because
+    /// inter-tier copies run asynchronously on a gated copy stream over pinned, quiescent
+    /// source checkpoints and disjoint destination pages.
     pub fn device_admission_demand_for_plan(
         &self,
         spec: &RequestSpec,
@@ -2084,8 +2213,6 @@ impl RequestScheduler {
         inbound: Option<&InboundRequest>,
     ) -> Option<DeviceAdmissionDemand> {
         if self.device_pages >= self.limits.pages
-            || self.active_request_count() != 0
-            || !self.submissions.is_empty()
             || !self.can_admit_planned(spec, plan, inbound)
         {
             return None;
@@ -2105,6 +2232,13 @@ impl RequestScheduler {
                 consumed,
             )
             .saturating_add(inbound_pages);
+        let reserve_pages = if self.has_shared_host_kv() {
+            self.admission_pages(spec.prompt.len(), spec.max_new_tokens, false, consumed)
+                .saturating_add(inbound_pages)
+                .max(tail_pages)
+        } else {
+            tail_pages
+        };
         let promotable_host_pages = if !spec.prompt_logprobs
             && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
         {
@@ -2118,6 +2252,7 @@ impl RequestScheduler {
         Some(DeviceAdmissionDemand {
             hit_checkpoint: plan.lookup.checkpoint,
             tail_pages,
+            reserve_pages,
             promotable_host_pages,
         })
     }
@@ -2133,7 +2268,10 @@ impl RequestScheduler {
         max_pages: usize,
         exclude_leaf: Option<CheckpointId>,
     ) -> Result<Option<KvPageMigrationPlan>> {
-        if max_pages == 0 || self.device_pages >= self.limits.pages {
+        if max_pages == 0
+            || self.device_pages >= self.limits.pages
+            || !self.has_unaliased_free_host_page()
+        {
             return Ok(None);
         }
         let Some(checkpoint) = self
@@ -2164,6 +2302,7 @@ impl RequestScheduler {
         if destinations.is_empty() {
             return Ok(None);
         }
+        let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
         self.cache.pin(checkpoint)?;
         let count = destinations.len();
         for &dst in &destinations {
@@ -2174,7 +2313,11 @@ impl RequestScheduler {
             .take(count)
             .zip(destinations)
             .collect();
-        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
+        Ok(Some(KvPageMigrationPlan {
+            checkpoint,
+            pairs,
+            required_fence,
+        }))
     }
     /// Completes a device-VRAM-to-host-VMM checkpoint page migration after GPU copy completion,
     /// updating the checkpoint's page table and returning its freed device pages to `free_pages`.
@@ -2184,31 +2327,24 @@ impl RequestScheduler {
             self.stats.device_pages_demoted.saturating_add(moved as u64);
         Ok(moved)
     }
-    /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins the nearest idle
-    /// ancestor of `leaf` holding host VMM pages (most-recent pages first) so the executor can
-    /// promote its KV planes back into VRAM before a prefix-hit request runs.
+    /// Reserves up to `max_pages` unaliased device VRAM destination slots and pins every idle
+    /// checkpoint in `leaf`'s ancestor chain that holds host VMM pages, coalescing their pages
+    /// into one copy batch so the executor can promote a prefix back into VRAM before a
+    /// prefix-hit request runs.
+    ///
+    /// Checkpoints are visited root to leaf, so when the budget is short the shallowest shared
+    /// ancestors become device-resident first. Within one checkpoint the most recent host pages
+    /// are taken first.
     pub fn begin_device_promotion(
         &mut self,
         leaf: CheckpointId,
         max_pages: usize,
-    ) -> Result<Option<KvPageMigrationPlan>> {
+    ) -> Result<Option<KvPageMigrationBatch>> {
         if max_pages == 0 || self.device_pages >= self.limits.pages {
             return Ok(None);
         }
-        let Some(checkpoint) = self.cache.promotable_host_checkpoint(leaf, self.device_pages) else {
-            return Ok(None);
-        };
-        let sources: Vec<PageId> = self
-            .cache
-            .checkpoint(checkpoint)?
-            .tail_pages()
-            .iter()
-            .rev()
-            .copied()
-            .filter(|p| p.0 >= self.device_pages)
-            .take(max_pages)
-            .collect();
-        if sources.is_empty() {
+        let candidates = self.cache.promotable_host_checkpoints(leaf, self.device_pages);
+        if candidates.is_empty() {
             return Ok(None);
         }
         let destinations: Vec<PageId> = self
@@ -2216,35 +2352,45 @@ impl RequestScheduler {
             .range(..PageId(self.device_pages))
             .copied()
             .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
-            .take(sources.len())
+            .take(max_pages)
             .collect();
-        if destinations.is_empty() {
-            return Ok(None);
-        }
-        self.cache.pin(checkpoint)?;
-        let count = destinations.len();
-        for &dst in &destinations {
-            self.remove_free_page(dst);
-        }
-        let pairs = sources
-            .into_iter()
-            .take(count)
-            .zip(destinations)
-            .collect();
-        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))
+        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Promote)
     }
-    /// Completes a host-VMM-to-device-VRAM checkpoint page promotion after GPU copy completion,
-    /// updating the checkpoint's page table and returning its freed host VMM pages to `free_pages`.
-    pub fn commit_device_promotion(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
-        let moved = self.commit_kv_migration_plan(plan)?;
-        self.stats.device_pages_promoted =
-            self.stats.device_pages_promoted.saturating_add(moved as u64);
-        Ok(moved)
+    /// Completes an asynchronous promotion batch after GPU copy completion, committing every
+    /// quiescent plan while releasing destination pages cleanly for any plan concurrently
+    /// pinned or read while the copy was in flight.
+    pub fn commit_device_promotion_lenient(
+        &mut self,
+        batch: KvPageMigrationBatch,
+    ) -> Result<usize> {
+        self.commit_kv_migration_batch_lenient(batch, KvMigrationDirection::Promote)
+    }
+    /// Returns the number of cold device VRAM pages to proactively demote to host VMM in the
+    /// background when free device headroom dips below the 10% low watermark.
+    /// True when this scheduler manages a two-tier (device VRAM + host VMM) KV pool.
+    pub fn has_host_kv_tier(&self) -> bool {
+        self.device_pages < self.limits.pages
+    }
+
+    pub fn proactive_demotion_pages(&self) -> usize {
+        if self.device_pages >= self.limits.pages || self.device_pages == 0 {
+            return 0;
+        }
+        let device_cap = self.device_pages as usize;
+        let low_watermark = (device_cap / PROACTIVE_DEMOTION_LOW_WATERMARK_DEN).max(1);
+        if self.free_device_pages >= low_watermark {
+            return 0;
+        }
+        let target_free = (device_cap / PROACTIVE_DEMOTION_TARGET_DEN).max(low_watermark);
+        target_free
+            .saturating_sub(self.free_device_pages)
+            .min(PROACTIVE_DEMOTION_MAX_PAGES)
     }
     /// Rolls back a planned inter-tier migration on copy error. Destination pages are returned
     /// to `free_pages` only when the caller confirms the GPU stream drained cleanly.
     pub fn abort_kv_migration(&mut self, plan: KvPageMigrationPlan, drained: bool) -> Result<()> {
         self.cache.unpin(plan.checkpoint)?;
+        self.pinned_eviction_pressure = false;
         if drained {
             self.release_unaliased_destinations(&plan.pairs);
         }
@@ -2253,6 +2399,7 @@ impl RequestScheduler {
     fn commit_kv_migration_plan(&mut self, plan: KvPageMigrationPlan) -> Result<usize> {
         let moved = plan.pairs.len();
         self.cache.unpin(plan.checkpoint)?;
+        self.pinned_eviction_pressure = false;
         if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
             self.release_unaliased_destinations(&plan.pairs);
             return Err(error);
@@ -2263,15 +2410,24 @@ impl RequestScheduler {
         }
         Ok(moved)
     }
-    /// Scans the prefix tree once and coalesces up to `max_pages` device-VRAM pages across one or
-    /// more cold idle checkpoints (excluding `exclude_leaf` and its ancestors) into a single GPU
-    /// copy batch.
+    /// Whether some free host-VMM page that no snapshot aliases can receive a demoted page.
+    fn has_unaliased_free_host_page(&self) -> bool {
+        self.free_pages
+            .range(PageId(self.device_pages)..)
+            .any(|p| self.page_snapshot_refs[p.0 as usize] == 0)
+    }
+    /// Coalesces up to `max_pages` device-VRAM pages across one or more cold idle checkpoints
+    /// (excluding `exclude_leaf` and its ancestors) into a single GPU copy batch. Without an
+    /// unaliased free host page it returns before ranking the prefix tree.
     pub fn begin_device_demotion_batch_excluding(
         &mut self,
         max_pages: usize,
         exclude_leaf: Option<CheckpointId>,
     ) -> Result<Option<KvPageMigrationBatch>> {
-        if max_pages == 0 || self.device_pages >= self.limits.pages {
+        if max_pages == 0
+            || self.device_pages >= self.limits.pages
+            || !self.has_unaliased_free_host_page()
+        {
             return Ok(None);
         }
         let candidates = self
@@ -2287,9 +2443,21 @@ impl RequestScheduler {
             .filter(|p| self.page_snapshot_refs[p.0 as usize] == 0)
             .take(max_pages)
             .collect();
+        self.reserve_kv_migration_batch(candidates, destinations, KvMigrationDirection::Demote)
+    }
+    /// Pins each checkpoint in `candidates` (in order) that holds source-tier pages and pairs
+    /// its source pages with `destinations` until they run out, removing every assigned
+    /// destination from `free_pages`. On a pin failure every prior reservation is rolled back.
+    fn reserve_kv_migration_batch(
+        &mut self,
+        candidates: Vec<CheckpointId>,
+        destinations: Vec<PageId>,
+        direction: KvMigrationDirection,
+    ) -> Result<Option<KvPageMigrationBatch>> {
         if destinations.is_empty() {
             return Ok(None);
         }
+        let device_pages = self.device_pages;
         let mut dst_iter = destinations.into_iter();
         let mut remaining = dst_iter.len();
         let mut plans: Vec<KvPageMigrationPlan> = Vec::new();
@@ -2298,15 +2466,22 @@ impl RequestScheduler {
             if remaining == 0 {
                 break;
             }
-            let sources: Vec<PageId> = self
-                .cache
-                .checkpoint(checkpoint)?
-                .tail_pages()
-                .iter()
-                .copied()
-                .filter(|p| p.0 < self.device_pages)
-                .take(remaining)
-                .collect();
+            let tail = self.cache.checkpoint(checkpoint)?.tail_pages();
+            let sources: Vec<PageId> = match direction {
+                KvMigrationDirection::Demote => tail
+                    .iter()
+                    .copied()
+                    .filter(|p| p.0 < device_pages)
+                    .take(remaining)
+                    .collect(),
+                KvMigrationDirection::Promote => tail
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|p| p.0 >= device_pages)
+                    .take(remaining)
+                    .collect(),
+            };
             if sources.is_empty() {
                 continue;
             }
@@ -2317,6 +2492,7 @@ impl RequestScheduler {
                 }
                 return Err(error);
             }
+            let required_fence = self.cache.checkpoint(checkpoint)?.last_write_fence();
             let mut pairs = Vec::with_capacity(sources.len());
             for src in sources {
                 let dst = dst_iter.next().expect("remaining bounded by dst_iter length");
@@ -2325,21 +2501,48 @@ impl RequestScheduler {
                 all_pairs.push((src, dst));
                 remaining -= 1;
             }
-            plans.push(KvPageMigrationPlan { checkpoint, pairs });
+            plans.push(KvPageMigrationPlan {
+                checkpoint,
+                pairs,
+                required_fence,
+            });
         }
         if plans.is_empty() {
             return Ok(None);
         }
+        let required_fence = plans
+            .iter()
+            .map(|p| p.required_fence)
+            .max()
+            .unwrap_or(Fence(0));
         Ok(Some(KvPageMigrationBatch {
             plans,
             pairs: all_pairs,
+            required_fence,
         }))
     }
-    /// Completes a coalesced multi-checkpoint demotion batch after GPU copy completion.
+    /// Completes an asynchronous demotion batch after GPU copy completion, committing every
+    /// quiescent plan while releasing destination pages cleanly for any plan concurrently
+    /// pinned or read while the background copy was in flight.
+    pub fn commit_device_demotion_batch_lenient(
+        &mut self,
+        batch: KvPageMigrationBatch,
+    ) -> Result<usize> {
+        self.commit_kv_migration_batch_lenient(batch, KvMigrationDirection::Demote)
+    }
+    /// Unpins every checkpoint in `batch` before remapping, so ancestor-descendant pairs
+    /// migrated together both return to zero pins before `remap_tail_pages`, then remaps each
+    /// quiescent plan and releases the destinations of plans that a reader pinned or used
+    /// while the copy was in flight. Moved pages are counted under `direction`.
     ///
-    /// Unpins every checkpoint in the batch before remapping so ancestor-descendant pairs
-    /// demoted together both return to zero pins before `remap_tail_pages`.
-    pub fn commit_device_demotion_batch(&mut self, batch: KvPageMigrationBatch) -> Result<usize> {
+    /// Like [`Self::unpin_checkpoint`], releasing the migration pins clears the pinned
+    /// eviction-pressure latch, so a shortfall recorded while this migration held its pins
+    /// does not mark a later migration's pins as urgent.
+    fn commit_kv_migration_batch_lenient(
+        &mut self,
+        batch: KvPageMigrationBatch,
+        direction: KvMigrationDirection,
+    ) -> Result<usize> {
         for (index, plan) in batch.plans.iter().enumerate() {
             if let Err(error) = self.cache.unpin(plan.checkpoint) {
                 for rest in &batch.plans[index + 1..] {
@@ -2351,16 +2554,19 @@ impl RequestScheduler {
                 return Err(error);
             }
         }
+        self.pinned_eviction_pressure = false;
         let mut total_moved = 0usize;
         for (index, plan) in batch.plans.iter().enumerate() {
+            let cp = self.cache.checkpoint(plan.checkpoint)?;
+            if !cp.ready() || cp.pin_count() > 0 || cp.last_use_fence() > self.cache.completed() {
+                self.release_unaliased_destinations(&plan.pairs);
+                continue;
+            }
             if let Err(error) = self.cache.remap_tail_pages(plan.checkpoint, &plan.pairs) {
                 for unremapped in &batch.plans[index..] {
                     self.release_unaliased_destinations(&unremapped.pairs);
                 }
-                self.stats.device_pages_demoted = self
-                    .stats
-                    .device_pages_demoted
-                    .saturating_add(total_moved as u64);
+                self.count_migrated_pages(direction, total_moved);
                 return Err(error);
             }
             for &(old, _) in &plan.pairs {
@@ -2369,13 +2575,17 @@ impl RequestScheduler {
             }
             total_moved += plan.pairs.len();
         }
-        self.stats.device_pages_demoted = self
-            .stats
-            .device_pages_demoted
-            .saturating_add(total_moved as u64);
+        self.count_migrated_pages(direction, total_moved);
         Ok(total_moved)
     }
-    /// Rolls back a coalesced demotion batch on copy error.
+    fn count_migrated_pages(&mut self, direction: KvMigrationDirection, moved: usize) {
+        let counter = match direction {
+            KvMigrationDirection::Demote => &mut self.stats.device_pages_demoted,
+            KvMigrationDirection::Promote => &mut self.stats.device_pages_promoted,
+        };
+        *counter = counter.saturating_add(moved as u64);
+    }
+    /// Rolls back a coalesced demotion or promotion batch on copy error.
     pub fn abort_kv_migration_batch(
         &mut self,
         batch: KvPageMigrationBatch,
@@ -2403,8 +2613,14 @@ impl RequestScheduler {
     /// Require a GPU checkpoint capture at the request's prompt end even when
     /// `checkpoint_extra_work_fraction` is zero, snapshot copy duration is not
     /// yet measured, or an interior message anchor is preserved.
+    ///
+    /// Ignored for `PrefixCacheWritePolicy::NoStore` requests (which are also
+    /// excluded from fan-out leader election in `runtime.rs`).
     pub fn require_prompt_endpoint_checkpoint(&mut self, handle: RequestHandle) -> Result<()> {
-        self.request_mut(handle)?.capture_prompt_endpoint = true;
+        let request = self.request_mut(handle)?;
+        if request.cache_write_policy.allows_gpu_checkpoints() {
+            request.capture_prompt_endpoint = true;
+        }
         Ok(())
     }
 
@@ -2509,9 +2725,18 @@ impl RequestScheduler {
     }
 
     fn ensure_resources(&mut self, pages: usize, snapshots: usize) -> Result<()> {
+        // Eviction cannot raise free writable pages above the writable range, so an oversized
+        // demand fails before evicting any checkpoint.
+        if pages > self.writable_page_limit() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Capacity,
+                "request resources exceed the writable KV page range",
+            ));
+        }
         let mut prefix_state: Option<bool> = None;
+        let mut reclaimable_checked = false;
         loop {
-            let need_pages = pages.saturating_sub(self.free_pages.len());
+            let need_pages = pages.saturating_sub(self.free_writable_page_count());
             let missing_snapshots = snapshots.saturating_sub(self.free_snapshots.len());
             let snapshot_unavailable = snapshots > 0 && self.available_snapshot(pages).is_none();
             let backing_conflict = snapshot_unavailable && !self.free_snapshots.is_empty();
@@ -2529,6 +2754,21 @@ impl RequestScheduler {
                     crate::AdmissionError::Capacity,
                     "request resources are awaiting GPU retirement",
                 ));
+            }
+            // Pinned checkpoints, including a prefix this request already pinned, keep their
+            // writable pages and snapshot ids. A demand that every reclaimable writable page
+            // and snapshot id cannot meet fails before evicting any checkpoint.
+            if !reclaimable_checked {
+                reclaimable_checked = true;
+                if !self.reclaim_fits(None, pages, snapshots) {
+                    if self.cache.has_pins() {
+                        self.pinned_eviction_pressure = true;
+                    }
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Capacity,
+                        "request resources exceed reclaimable writable KV pages and snapshots",
+                    ));
+                }
             }
             let evicted = self.evict_for_pressure_cached(
                 need_pages,
@@ -2618,7 +2858,7 @@ impl RequestScheduler {
                 continue;
             }
             let mut prefix_state: Option<bool> = None;
-            while self.free_pages.len() < want {
+            while self.free_writable_page_count() < want {
                 if self.revoke_unused_anchor_guards() {
                     prefix_state = None;
                     continue;
@@ -2627,7 +2867,7 @@ impl RequestScheduler {
                     break;
                 }
                 let evicted = self.evict_for_pressure_cached(
-                    want - self.free_pages.len(),
+                    want - self.free_writable_page_count(),
                     0,
                     true,
                     &mut prefix_state,
@@ -2645,10 +2885,10 @@ impl RequestScheduler {
                     break;
                 }
             }
-            let take = want.min(self.free_pages.len());
+            let take = want.min(self.free_writable_page_count());
             // Reserved pages are taken from the back, so new pages go behind the remaining ones.
             let mut pages: Vec<_> = (0..take)
-                .map(|_| self.pop_free_page().unwrap())
+                .map(|_| self.pop_free_writable_page().unwrap())
                 .rev()
                 .collect();
             let request = self.slots[slot].request.as_mut().unwrap();
@@ -2661,10 +2901,20 @@ impl RequestScheduler {
             let held = request.shared_pages.len()
                 + request.private_pages.len()
                 + request.reserved_pages.len();
+            let writable_limit = self.writable_page_limit();
+            let writable_held = request
+                .shared_pages
+                .iter()
+                .filter(|p| (p.0 as usize) < writable_limit)
+                .count()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
             let missing = self
                 .pages_through(request, request.scheduled_consumed + self.decode_horizon())
                 - request.reserved_pages.len();
-            if held + missing <= self.limits.pages as usize {
+            if held + missing <= self.limits.pages as usize
+                && writable_held + missing <= writable_limit
+            {
                 if self.pending_page_count() < missing {
                     starved = true;
                 }
@@ -2711,12 +2961,15 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
         request.phase = RequestPhase::Finishing;
-        if request.consumed_tokens <= request.prefix_tokens
+        let unused = if request.pending == 0 {
+            std::mem::take(&mut request.reserved_pages)
+        } else {
+            Vec::new()
+        };
+        let skip_terminal = request.consumed_tokens <= request.prefix_tokens
             || request.error_code.is_some()
             || request.deferred_prefill
-        {
-            return Ok(());
-        }
+            || !request.cache_write_policy.allows_gpu_checkpoints();
         let prefix_tokens = request.prefix_tokens;
         let consumed_tokens = request.consumed_tokens;
         let rank = RetentionRank {
@@ -2724,8 +2977,10 @@ impl RequestScheduler {
             role: RetentionRole::Endpoint,
             consumed_tokens,
         };
-        let unused = std::mem::take(&mut request.reserved_pages);
         self.extend_free_pages(unused);
+        if skip_terminal {
+            return Ok(());
+        }
         let gain_ns = self.checkpoint_span_prefill_ns(prefix_tokens, consumed_tokens);
         if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_ns))? {
             let request = self.request_mut(handle)?;
@@ -2810,7 +3065,8 @@ impl RequestScheduler {
             || spec.message_boundaries.first() == Some(&0)
             || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
             || spec.message_boundaries.windows(2).any(|pair| pair[0] >= pair[1])
-            || (spec.max_new_tokens == 0 && !spec.prompt_logprobs)
+            || (spec.max_new_tokens == 0 && !spec.prompt_logprobs && !spec.prefill_only)
+            || (spec.prefill_only && (spec.max_new_tokens != 0 || spec.prompt_logprobs))
             || spec
                 .prompt
                 .len()
@@ -2914,6 +3170,12 @@ impl RequestScheduler {
         let looked_up = if spec.prompt_logprobs { 0 } else { spec.prompt.len() as u64 };
         let page_tokens = self.capabilities.page_tokens as u64;
         if let Some(inbound) = &inbound {
+            if !spec.cache_write_policy.allows_gpu_checkpoints() {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "no-store requests cannot perform inbound prefix-cache restores",
+                ));
+            }
             let consumed = inbound.consumed_tokens;
             if inbound.key.consumed_tokens != consumed
                 || consumed <= lookup.consumed_tokens
@@ -2949,13 +3211,15 @@ impl RequestScheduler {
             spec.growable_output,
             consumed,
         );
-        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
+        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize
+            || reserved_count > self.writable_page_limit()
+        {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
-                "request needs more KV pages than this server holds",
+                "request needs more writable KV pages than this server holds",
             ));
         }
         let (ticket_pages, ticket_snapshots) = match &inbound {
@@ -2999,7 +3263,7 @@ impl RequestScheduler {
                     .reserve_snapshot(reserved_count + ticket_pages)
                     .unwrap();
                 let pages: Vec<_> = (0..inbound.pages)
-                    .map(|_| self.pop_free_page().unwrap())
+                    .map(|_| self.pop_free_writable_page().unwrap())
                     .collect();
                 self.tickets.insert(
                     inbound.key,
@@ -3028,7 +3292,7 @@ impl RequestScheduler {
             }
         }
         let mut reserved_pages: Vec<_> = (0..reserved_count)
-            .map(|_| self.pop_free_page().unwrap())
+            .map(|_| self.pop_free_writable_page().unwrap())
             .collect();
         reserved_pages.reverse();
         let (phase, prefix, prefix_snapshot, shared_pages) = if inbound.is_some() {
@@ -3088,7 +3352,9 @@ impl RequestScheduler {
             preserve_message_anchor: spec.preserve_message_anchor,
             defer_uneconomical_anchor: false,
             capture_prompt_endpoint: false,
+            cache_write_policy: spec.cache_write_policy,
             prompt_logprobs: spec.prompt_logprobs,
+            prefill_only: spec.prefill_only,
             execution_limit: execution_limit as u64,
             error_code: None,
             history,
@@ -3149,9 +3415,16 @@ impl RequestScheduler {
         self.stats.cache_hits += u64::from(hit);
         self.stats.reused_tokens += reused;
         if inbound.is_none()
+            && spec.cache_write_policy.allows_gpu_checkpoints()
             && let Some(id) = lookup.checkpoint
         {
-            self.record_publication(id);
+            if spec.cache_write_policy.allows_host_offload() {
+                self.cache.mark_offloadable(id)?;
+                self.record_publication(id);
+            }
+            if spec.prefill_only && lookup.consumed_tokens == self.request(handle)?.prompt_tokens as u64 {
+                self.promote_request_anchor(handle)?;
+            }
         }
         if prefix.is_some() || inbound.is_some() {
             self.bump_prefix_topology();
@@ -3370,7 +3643,13 @@ impl RequestScheduler {
     }
 
     fn record_publication(&mut self, id: CheckpointId) {
-        if !self.track_publications || !self.offered_publications.insert(id) {
+        if !self.track_publications
+            || !self
+                .cache
+                .checkpoint(id)
+                .is_ok_and(|node| node.offloadable())
+            || !self.offered_publications.insert(id)
+        {
             return;
         }
         // Bound queued notifications when the store delays draining them.
@@ -3623,7 +3902,7 @@ impl RequestScheduler {
                 None
             };
             let mut reserved: Vec<_> = (0..count)
-                .map(|_| self.pop_free_page().unwrap())
+                .map(|_| self.pop_free_writable_page().unwrap())
                 .collect();
             reserved.reverse();
             self.request_mut(handle)?.reserved_pages = reserved;
@@ -4874,23 +5153,31 @@ impl RequestScheduler {
             },
             ready_after: request.last_use,
         };
-        let history = request.history.clone();
-        let cost = self.checkpoint_cost(
-            capture.snapshot,
-            request.prefix_tokens,
-            capture.consumed_tokens,
-            None,
-        );
+        let demand_epoch = request.checkpoints.demand_epoch;
+        let prefix_tokens = request.prefix_tokens;
         let preserve_boundary = capture.role == RetentionRole::Anchor
             && request.preserve_message_anchor
             && capture.consumed_tokens < request.prompt_tokens as u64;
-        let result = self.cache.publish_with_retention_and_cost(
-            &history,
+        let cost = self.checkpoint_cost(
+            capture.snapshot,
+            prefix_tokens,
+            capture.consumed_tokens,
+            None,
+        );
+        let history = &self.slots[handle.slot as usize]
+            .request
+            .as_ref()
+            .expect("validated live request")
+            .history;
+        let allow_host_offload = self.request(handle)?.cache_write_policy.allows_host_offload();
+        let result = self.cache.publish_with_retention_cost_and_offloadable(
+            history,
             &proposal,
             capture.role,
-            request.checkpoints.demand_epoch,
+            demand_epoch,
             true,
             cost,
+            allow_host_offload,
         )?;
         if preserve_boundary {
             self.cache.preserve_boundary(result.id())?;
@@ -4914,7 +5201,9 @@ impl RequestScheduler {
             self.stats.snapshot_publications += 1;
             self.bump_prefix_topology();
         } else {
-            if let PublishResult::Existing { id, ready: true } = result {
+            if allow_host_offload
+                && let PublishResult::Existing { id, ready: true } = result
+            {
                 self.reoffer_publication(id);
             }
             self.release_snapshot(capture.snapshot);
@@ -5161,7 +5450,10 @@ impl RequestScheduler {
             }
         }
         let request = self.request(handle)?;
-        let publication = (publish && request.terminal_snapshot_ready).then(|| Publication {
+        let allow_checkpoints = request.cache_write_policy.allows_gpu_checkpoints();
+        let allow_host_offload = request.cache_write_policy.allows_host_offload();
+        let publication = (publish && allow_checkpoints && request.terminal_snapshot_ready)
+            .then(|| Publication {
             parent: request.prefix,
             consumed_tokens: request.consumed_tokens,
             tail_pages: request.private_pages[..(request.consumed_tokens as usize
@@ -5183,22 +5475,28 @@ impl RequestScheduler {
         let prefix = request.prefix;
         let prefix_tokens = request.prefix_tokens;
         let consumed_tokens = request.consumed_tokens;
+        let demand_epoch = request.checkpoints.demand_epoch;
         let result = match &publication {
             Some(proposal) => {
-                let history = request.history.clone();
                 let cost = self.checkpoint_cost(
                     proposal.snapshot.id,
                     prefix_tokens,
                     consumed_tokens,
                     None,
                 );
-                Some(self.cache.publish_with_retention_and_cost(
-                    &history,
+                let history = &self.slots[handle.slot as usize]
+                    .request
+                    .as_ref()
+                    .expect("validated live request")
+                    .history;
+                Some(self.cache.publish_with_retention_cost_and_offloadable(
+                    history,
                     proposal,
                     RetentionRole::Endpoint,
-                    request.checkpoints.demand_epoch,
+                    demand_epoch,
                     true,
                     cost,
+                    allow_host_offload,
                 )?)
             }
             None => None,
@@ -5217,7 +5515,7 @@ impl RequestScheduler {
             if let Some(parent) = parent {
                 self.cache.touch(parent, epoch)?;
             }
-            if self.track_publications {
+            if self.track_publications && allow_host_offload {
                 if let Some(parent) = parent {
                     self.reused.push(self.cache.checkpoint(parent)?.prefix());
                 }
@@ -5230,8 +5528,8 @@ impl RequestScheduler {
         }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
-        if matches!(result, Some(PublishResult::Created { .. })) {
-            if let Some(PublishResult::Created { ready: true, .. }) = result {
+        if let Some(PublishResult::Created { ready, .. }) = result {
+            if ready {
                 self.stats.snapshot_publications += 1;
             }
             request
@@ -5240,12 +5538,13 @@ impl RequestScheduler {
             snapshot = None;
         }
         if let Some(prefix) = request.prefix {
-            if !publish || request.error_code.is_some() {
+            if allow_host_offload && (!publish || request.error_code.is_some()) {
                 self.record_publication(prefix);
             }
             self.cache.unpin(prefix)?;
         }
-        if request.preempted
+        if allow_host_offload
+            && request.preempted
             && let Some(
                 PublishResult::Created { id, ready: true }
                 | PublishResult::Existing { id, ready: true },
@@ -5459,8 +5758,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5502,8 +5803,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5537,8 +5840,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5569,8 +5874,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -5603,8 +5910,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         // Span covering 12288 and 15360 forces fallback to 18432 instead of splitting the span.
@@ -5680,8 +5989,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let req_b = sched
@@ -5692,8 +6003,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let mut seq = 1u64;
@@ -5938,8 +6251,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let init_plan = sched.plan().unwrap();
@@ -5979,8 +6294,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         sched.slots[h_short.slot as usize]
@@ -6011,8 +6328,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         let req_tail = sched.request(h_tail).unwrap();
@@ -6104,8 +6423,10 @@ mod tail_balance_tests {
                 max_new_tokens: 16,
                 grammar_constrained: false,
                 prompt_logprobs: false,
+                prefill_only: false,
                 growable_output: false,
                 preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
             })
             .unwrap();
         // Complete Init for the text request first.

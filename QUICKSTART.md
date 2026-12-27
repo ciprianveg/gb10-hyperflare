@@ -44,6 +44,14 @@ them with your core and hosts. If you need to create a core, follow
 
 ## Single machine
 
+Run `flare models search` to browse published cores or `flare models search qwen`
+to match part of a Hugging Face repository ID. When Flare detects a GPU
+platform, it shows repositories listing a single-GPU build for that platform.
+Use `flare models search --gpus 0,1` for local TP2 on two matching RTX cards
+or `flare models search --platform gb10 --tp 2` for two DGX Sparks.
+Use `--all` to include builds for other targets or with incomplete metadata.
+See [searching for published cores](docs/cli-design.md#searching-for-published-cores).
+
 Run a core published on Hugging Face, such as Qwen3.8 Flash Next:
 
 ```sh
@@ -60,7 +68,21 @@ provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwe
 
 See [published cores](docs/cli-design.md#downloading-published-cores).
 
-Alternatively, run a manually prepared or downloaded core in a terminal:
+To preview placement and memory on this host before serving, use a local or
+cached core. The second command shows how a memory cap affects the plan.
+
+```sh
+flare plan /data/models/model.safetensors
+flare plan /data/models/model.safetensors --memory-limit 30G --json
+```
+
+Flare probes visible GPUs and verifies signed metadata without loading the
+model or starting a server. The report explains why Flare chose a deployment,
+which settings came from flags or configuration, and how memory is divided
+among weights, caches and transfer pools. Graph upload can change automatic
+concurrency and cache sizes. See [serving plans](docs/cli-design.md#serving-plans).
+
+To serve a manually prepared or downloaded core, run this command in a terminal.
 
 ```sh
 flare run /data/models/model.safetensors
@@ -83,7 +105,7 @@ select one explicitly, inspect the core with `flare inspect CORE --plain` and
 pass its signed ID with `--deployment ID`. See
 [deployment selection](docs/cli-design.md#32-native-serving-flags).
 
-Wait for the HTTP listener, then run these commands in another terminal:
+Once `flare run` starts the HTTP listener, run these commands in another terminal.
 
 ```sh
 curl --fail http://127.0.0.1:8000/health

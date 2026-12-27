@@ -17,22 +17,33 @@ All modes share the same native core receiver and ConnectX-7 (CX7) transport; se
 
 Graph input uploads use rank-control packets of at most 64 MiB. Larger input sets split on
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
-packet. Peers validate the complete upload set before acknowledging readiness, and graph
-replay begins only after every rank is ready. Each peer's `COMPLETE` (`5`) packet carries
-its completion records and, for a graph that declares an `OutputReadback` with
-`rank_zero_only = false`, a compact `(nbytes, 32-byte Blake2b-256 digest)` entry (40 bytes
-per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
-agreement without shipping raw payloads over the control socket; the records and digest
-trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`12`); packet-framing changes do not require core re-export. When idle (no
-outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
-`SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
-peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
-peer permissions across all ranks before resuming graph execution. When idle, rank zero also
-coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
-(`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
-11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
-`RESUMED_ROCE` (`23`).
+packet. When `Execution.grammar_delivery` is present, each `PREPARE` (`2`) header carries an
+additional 8-byte `grammar_dma_rows` word (`0` for unconstrained steps), and after `COMMIT`
+(`4`) rank zero streams compact bitmasks for constrained steps over `GRAMMAR_MASKS` (`24`)
+(`fence`, `dma_rows`, `used_compact_rows`, `row_mask_index`, and `compact_masks`, bounded to
+the 64 MiB packet limit). Peers validate the complete upload set before acknowledging
+readiness, and graph replay begins only after every rank is ready. Each peer's `COMPLETE`
+(`5`) packet carries its completion records, execution timing (including optional
+`grammar_wait_ns` readiness-wait telemetry), and, for a graph that declares an
+`OutputReadback` with `rank_zero_only = false`, a compact `(nbytes, 32-byte Blake2b-256
+digest)` entry (40 bytes per binding, preceded by an 8-byte count word) so rank zero can
+verify cross-rank output agreement without shipping raw payloads over the control socket; the
+records and digest trailer of one frame must fit the 64 MiB packet. Ranks must match the
+rank-control protocol version (`15`); packet-framing changes do not require core re-export. When idle (no
+outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and
+wake over `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing
+local and peer CUDA streams before any rank unmaps physical VMM backing and re-creating
+mappings, peer permissions, and `Execution.async_transfers` channels across all ranks before
+resuming graph execution; for cores declaring `Execution.async_transfers`, rank zero follows
+the cross-host `WAKE`/`WOKEN` remap and channel-start barrier with barrier-synchronized
+per-graph `TUNE` (`11`) / `TUNED` (`12`) replay (concurrent across ranks per graph,
+sequential across graphs), polling collective and async-transfer health before marking the
+runtime awake. Rank zero also coordinates non-blocking two-tier KV page
+migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV` (`19`) while graph frames execute—each
+rank copies on its dedicated lowest-priority `KvMigrationWorker` stream—and between-frame
+RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10, 11, and 14) over
+`PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and `RESUMED_ROCE` (`23`)
+once outstanding frames and KV migrations drain.
 
 ## Requirements
 
@@ -62,16 +73,25 @@ cluster fabric, and any rank registration failure aborts startup. See
 [ranks on separate hosts](prefix-cache-offload.md#214-ranks-on-separate-hosts) and
 [sharing through a pool](prefix-cache-offload.md#215-sharing-through-a-pool).
 
+For RAM-backed resident embedding tables, `--embedding-table-share-directory`
+is forwarded verbatim by `flare run --hosts` and `flare orbit run`, and
+preserved in saved groups. The host key `[paths] embedding_table_share` is
+never forwarded and never frozen into saved groups: `flare run` reads it from
+each host's own `config.toml`, so every rank resolves its own host's advisory
+path. Provision the same short absolute path
+on each rank host as a separate node-local directory owned by the serving
+UID with mode `0700`. Replica sharing is local to each host.
+
 ### Network connections and fabric routing
 
 | Connection | Destination | Port and trust boundary |
 | --- | --- | --- |
 | Agent control and prestaging | Every agent (reachable by controller and peers) | TCP 29900 (default), encrypted |
 | Serving core payloads | Serving ranks' CX7 interfaces | Dynamic TCP per rank, plain TCP + signature/publisher verification |
-| Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches |
+| Serving rendezvous | Rank zero (reachable by peers) | TCP 29800 for Orbit/agent-assisted launches; mutually authenticated (`FLAREAU1`: X25519 + HMAC-SHA256 + HKDF-SHA256) and ChaCha20-Poly1305 encrypted across bootstrap, rendezvous, and tensor-parallel control frames when Orbit agents advertise `rendezvous_auth` or manual ranks pass `--rendezvous-token-file` (unauthenticated plaintext with stderr warning otherwise) |
 | Host prefix record and pool links | Rank zero on rendezvous interface | Dynamic TCP per launch, plaintext (trusted fabric required) |
 | HTTP API and mDNS | Rank zero (`127.0.0.1` default bind) | Operator HTTP port; UDP 5353 (`224.0.0.251`, `ff02::fb`) if non-loopback |
-| Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630) + dynamic TCPStore/Gloo ports |
+| Preparation rendezvous and coordination | Preparation rank zero / peers | Operator port (e.g., TCP 29630), shared-token HMAC auth without encryption + dynamic TCPStore/Gloo ports |
 | Preparation checkpoint and export payloads | Preparation hosts' CX7 interfaces | Dynamic TCP per rank, shared-token HMAC auth without encryption |
 
 Bulk core, checkpoint, and export transfers bind local CX7 IPv4 interfaces and fail without
@@ -141,11 +161,16 @@ traffic_class = 106
 ## Manual and agent-assisted serving
 
 Start manual ranks with identical serving options (`--roce-ring` or `--roce-chain` and
-`--transfer-streams 1..64`, default `8`, on rank zero, which propagates routing mode):
+`--transfer-streams 1..64`, default `8`, on rank zero, which propagates routing mode).
+To authenticate and encrypt the serving rendezvous and rank-control TCP connections on
+manual launches, provision an identical owner-only (`chmod 0600`) regular file containing
+64 hex characters or at least 32 random bytes on every host and pass
+`--rendezvous-token-file PATH` (omitting it runs unauthenticated plaintext with a stderr
+warning; `--rendezvous-token-file` is rejected with `--hosts` and on single-host cores):
 
 ```sh
-flare run /data/model.safetensors --rank 0 --rendezvous ZERO_HOST:29800  # rank zero
-flare run --rank R --rendezvous ZERO_HOST:29800                          # each peer R
+flare run /data/model.safetensors --rank 0 --rendezvous ZERO_HOST:29800 --rendezvous-token-file /etc/flare/rv.key  # rank zero
+flare run --rank R --rendezvous ZERO_HOST:29800 --rendezvous-token-file /etc/flare/rv.key                          # each peer R
 ```
 
 Peers pull only their required sparse byte ranges into `--core-cache PATH` (aliases
@@ -381,8 +406,17 @@ sequences, fault recovery, or full-model serving correctness.
 
 Helios enforces three runtime safety boundaries around the proxy:
 
-1. **Pre-replay validation:** Validates proxy ABI, collective region layout, and routing
-   tables; rank zero waits until all ranks connect.
+1. **Pre-replay validation and memory isolation:** Bounds decoded fabric endpoint records
+   (`MAX_DECODED_ENDPOINTS = 16` devices per rank and `MAX_LLDP_NEIGHBORS = 64` LLDP neighbors
+   per device), validates proxy ABI, collective region layout, routing tables, peer `RoceBlob`
+   lengths (`2232` bytes), remote address bounds, nonzero active `rkey`s, random 24-bit PSNs,
+   and IPv4-mapped RoCEv2 GIDs against discovered peer endpoints before connecting queue pairs;
+   rank zero waits until all ranks connect. Each HCA registers the full collective region and
+   ring buffer with `IBV_ACCESS_LOCAL_WRITE` only (discarding their `rkey`s) and grants
+   `IBV_ACCESS_REMOTE_WRITE` only on disjoint sub-ranges covering receive/flag slots,
+   control-page credits, optional pipelined/variable-length receive tail, and the ring
+   inbox+ack prefix (3–4 region MRs and 2 ring MRs per HCA), excluding send buffers, the
+   control-page header, `pipe_send`, and outgoing ring descriptors from remote writes.
 2. **Running and post-frame health and poisoning:** Polls CPU proxy liveness while a frame
    is in flight so proxy failure poisons the executor immediately without waiting for GPU kernel
    timeouts, and checks full transport and GPU control-page health after CUDA frame completion
@@ -493,4 +527,7 @@ unsupported; stop and restart all ranks together.
 | `RoCE rails have a link to rank ...` or missing GID | Check active ports, IPv4 RoCEv2 GIDs, rank order, and neighbor subnets (link-local needs LLDP; switches need configured subnets). |
 | `rank R selected RoCE transport shape ...` or `rank zero did not select --roce-ring` | Pass `--roce-ring` or `--roce-chain` on rank zero with matching builds. |
 | Preparation auth failed or source changed | Use identical `checkpoint_token_file` contents (mode `0600`) and keep source files immutable during load. |
+| `RoCE queue-pair blob for rank R is ... bytes, expected 2232 bytes` | Run matching Flare builds on every rank (the serialized `RoceBlob` wire format is 2232 bytes). |
+| `rank R remote device D GID does not match discovered IPv4 ...` | Verify each host's active RoCEv2 IPv4 GID matches the address advertised during rendezvous and that no stale peer record was replayed. |
+| `RoCE endpoint record names more than 16 devices` or `invalid RoCE endpoint device name` | Confirm every rank advertises valid bare RDMA device names within the 16-device and 64-LLDP-neighbor decode bounds. |
 | Proxy error, timeout, rollover failure, or `RoCE sequence space exhausted` | Stop all ranks, inspect the originating rank's log, and restart cleanly. |

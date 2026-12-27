@@ -896,6 +896,7 @@ impl RequestScheduler {
             free_pages: BTreeSet::new(),
             device_pages: 0,
             free_device_pages: 0,
+            shared_host_kv: false,
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: Vec::new(),
@@ -923,6 +924,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
+            mixed_prefill_catalog: Vec::new(),
             forecasts: rounds::Forecasts::new(1),
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -3182,6 +3184,7 @@ mod tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -3197,7 +3200,7 @@ mod tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 0,
@@ -4472,6 +4475,7 @@ mod lifecycle_tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -4487,7 +4491,7 @@ mod lifecycle_tests {
             collectives: None,
             async_transfers: None,
             cache: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 0,
@@ -5180,8 +5184,10 @@ mod omni_tests {
             max_new_tokens,
             grammar_constrained: false,
             prompt_logprobs: false,
+            prefill_only: false,
             growable_output: false,
             preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
         }
     }
 
@@ -5841,6 +5847,7 @@ mod omni_tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -5874,7 +5881,7 @@ mod omni_tests {
             persistent_workers: vec![],
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -6327,7 +6334,7 @@ mod omni_tests {
             persistent_workers: vec![],
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -6424,6 +6431,7 @@ mod omni_tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

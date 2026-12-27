@@ -337,6 +337,8 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
 
 
 def _tool_parser_kind(tools):
+    if tools is None:
+        return None
     if isinstance(tools, str):
         try:
             value = p.ToolParserKind.Value(tools)
@@ -355,7 +357,7 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
              tag_separator="", tool_open="", tool_close="", args_marker="", call_id_marker="",
              reasoning_open="<think>", reasoning_close="</think>", terminal_markers=(),
              image_preparation=None, image_layout=None, position_dimensions=0, rejected_tokens=(),
-             image_tokens=None, speech=None):
+             image_tokens=None, speech=None, reasoning_effort=(), default_reasoning_effort=""):
     tools_kind = _tool_parser_kind(tools)
     if not reasoning_open or not reasoning_close or reasoning_open == reasoning_close:
         raise ValueError("reasoning_open and reasoning_close must be nonempty and distinct")
@@ -375,22 +377,45 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
     else:
         if tool_open or tool_close or args_marker or call_id_marker:
             raise ValueError("custom tool delimiters require TAGGED_JSON or DELIMITED_ARGS_JSON")
-    tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
-    if tool_open:
-        tool_spec["open"] = tool_open
-    if tool_close:
-        tool_spec["close"] = tool_close
-    if args_marker:
-        tool_spec["args_marker"] = args_marker
-    if call_id_marker:
-        tool_spec["call_id_marker"] = call_id_marker
-    return dict(tools=tool_spec,
+    if tools_kind is None:
+        if tag_separator:
+            raise ValueError("tag_separator requires a tool parser")
+        tool_spec = None
+    else:
+        tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
+        if tool_open:
+            tool_spec["open"] = tool_open
+        if tool_close:
+            tool_spec["close"] = tool_close
+        if args_marker:
+            tool_spec["args_marker"] = args_marker
+        if call_id_marker:
+            tool_spec["call_id_marker"] = call_id_marker
+    result = dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,
-        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens,
-        **({"speech": speech} if speech is not None else {}))
+        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens)
+    if speech is not None:
+        result["speech"] = speech
+    if reasoning_effort or default_reasoning_effort:
+        result["reasoning_effort"] = enum_values(
+            "reasoning_effort", reasoning_effort, default_reasoning_effort)
+    return result
+
+
+def enum_values(option, values, default_value=""):
+    """Declare the accepted values and served default for an enumerated request option."""
+    values = list(values)
+    for value in values:
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{option} values must be nonempty strings")
+    if not values or len(set(values)) != len(values):
+        raise ValueError(f"{option} values must be nonempty and unique")
+    if default_value and default_value not in values:
+        raise ValueError(f"{option} default must appear in its values")
+    return dict(values=values, default_value=default_value)
 
 
 def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_start="", required_end="", required_marker=""):
@@ -435,12 +460,19 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
     )
 
 
-def speech_frontend(*, languages=(), default_language="", supports_instructions=False):
-    """Speech frontend metadata declaring languages and style instruction support."""
+def speech_frontend(*, languages=(), default_language="", supports_instructions=False,
+                    default_max_tokens_per_input_token=0, default_max_tokens_offset=0):
+    """Declare speech conditioning and an optional output limit based on spoken input length."""
+    for label, value in (("default_max_tokens_per_input_token", default_max_tokens_per_input_token),
+                         ("default_max_tokens_offset", default_max_tokens_offset)):
+        if not _is_int(value) or not 0 <= int(value) < 1 << 32:
+            raise ValueError(f"{label} must be a uint32")
     return dict(
         languages=list(languages),
         default_language=default_language,
         supports_instructions=bool(supports_instructions),
+        default_max_tokens_per_input_token=int(default_max_tokens_per_input_token),
+        default_max_tokens_offset=int(default_max_tokens_offset),
     )
 
 
@@ -633,9 +665,17 @@ def audio_encode_inputs(fields):
                          p.SCALAR, tensor=name) for name in fields}
 
 
-def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0):
-    """Register a physical history plane with one leading row per cache unit."""
+def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0,
+                   replicated=False):
+    """Register a physical history plane with one leading row per cache unit.
+
+    `replicated=True` declares that the plane holds identical bytes on every local
+    tensor-parallel rank, which lets Helios share one host-VMM allocation across ranks.
+    """
+    if type(replicated) is not bool:
+        raise ValueError("history region replicated must be a bool")
     buffers[name] = tensor
     stride = tensor.stride(0) * tensor.element_size()
     return dict(kind=kind, storage=state_view(name, stride),
-                tokens_per_record=tokens_per_record, window_tokens=window_tokens)
+                tokens_per_record=tokens_per_record, window_tokens=window_tokens,
+                replicated=replicated)

@@ -89,6 +89,8 @@ pub struct SpeechCapabilities {
     pub languages: Vec<String>,
     pub default_language: String,
     pub supports_instructions: bool,
+    pub default_max_tokens_per_input_token: u32,
+    pub default_max_tokens_offset: u32,
     pub voice_cloning: bool,
     pub audio_input_sample_rate: u32,
     pub audio_input_channels: u8,
@@ -337,12 +339,24 @@ impl CoreCapabilities {
             prompt_logprobs = manifest.prompt_logprob_capacity()? > 0;
         }
 
+        let has_video_input = has_image_input
+            && has_text_output
+            && contract
+                .frontend
+                .image_tokens
+                .as_ref()
+                .and_then(|tokens| tokens.video_feature_token)
+                .is_some();
+
         let mut input_modalities = Vec::new();
         if has_text_input {
             input_modalities.push(Modality::Text);
         }
         if has_image_input {
             input_modalities.push(Modality::Image);
+        }
+        if has_video_input {
+            input_modalities.push(Modality::Video);
         }
         if has_audio_input {
             input_modalities.push(Modality::Audio);
@@ -370,6 +384,8 @@ impl CoreCapabilities {
                 languages: sf.map(|s| s.languages.clone()).unwrap_or_default(),
                 default_language: sf.map(|s| s.default_language.clone()).unwrap_or_default(),
                 supports_instructions: sf.is_some_and(|s| s.supports_instructions),
+                default_max_tokens_per_input_token: sf.map_or(0, |s| s.default_max_tokens_per_input_token),
+                default_max_tokens_offset: sf.map_or(0, |s| s.default_max_tokens_offset),
                 voice_cloning,
                 audio_input_sample_rate: contract.audio_input.sample_rate,
                 audio_input_channels: contract.audio_input.channels,
@@ -579,6 +595,8 @@ mod tests {
             cache: None,
             engram: None,
             grammar_delivery: None,
+            shared_host_kv: None,
+            copy_gate: None,
             offload: None,
             collectives: None,
             async_transfers: None,
@@ -649,6 +667,7 @@ mod tests {
                 prefix_boundary: None,
                 image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

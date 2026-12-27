@@ -23,17 +23,30 @@ exactly one producer and cannot also receive request uploads or overlap mutable
 request or cache state. Tuning graphs are self-contained and have no request
 geometry, frame bindings, or completion records.
 
-The executor runs each referenced producer once after all ranks and transports
-are ready, before dependent execution, with all ranks agreeing on producer order
-and binding schema. Each producer has a separate contiguous `int32[1]` status
-buffer initialized by the executor to `-1`; the graph writes `0` after
-publishing its outputs, and any nonzero terminal status fails startup. CUDA
-failures and deadlines retain the standard coordinated drain rules.
+Each referenced producer runs once before dependent execution, with all ranks
+agreeing on producer order, completion state, and binding schema. On
+single-host, non-RoCE deployments without `Execution.async_transfers`, Helios
+may execute the longest unanimously eligible declaration-order prefix of
+referenced producers before serving-graph instantiation and cache planning
+(requiring fixed `Device` or `MappedHost` output and status buffers and no peer
+access, `EventWait`, or pre-cache unready storage references). Those early
+producers run without retaining permanent `CUgraphExec` handles, unload any
+stateless `CUmodule`s referenced exclusively by completed early producers
+(deferred until final catalog selection during progressive single-GPU batch
+fitting), emit `completed: true` with `handle == 0` in the execution manifest
+while keeping `tuned_bindings` and output/status protection intact, and retain
+host-only replay metadata for level-2 VMM cold wake. All remaining referenced
+producers run after ranks and transports are ready. Each producer has a
+separate contiguous `int32[1]` status buffer initialized by the executor to
+`-1`; the graph writes `0` after publishing its outputs, and any nonzero
+terminal status fails startup. CUDA failures and deadlines retain the standard
+coordinated drain rules.
 
 Tuning graphs implement measurement and selection while native execution treats
 their outputs as opaque values that remain fixed during serving. Core graph
-selection retains referenced producers and their executable resources and prunes
-unused producers. Tuning storage remains owned through execution drain.
+selection retains referenced producers and their required executable resources
+and prunes unused producers. Tuning storage remains owned through execution
+drain.
 
 ## Persistent worker graphs
 
@@ -85,10 +98,18 @@ reports the graph and partition geometry.
 
 Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
 `active_clusters * regular_cluster_size` for clustered cooperative nodes on a
-count-based compute partition. `FIXED` rejects oversized grids rather than
-changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
-largest axis; on the count-based clustered path its reduced extent must fit a
-positive multiple of the preferred (if effective) or regular cluster dimension.
+count-based compute partition. Helios resolves cooperative residency proactively
+when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` on both partitioned and
+unpartitioned loads. `FIXED` rejects oversized grids or
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` rather than changing them.
+`CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the largest axis; when a
+regular (or compile-time required) cluster dimension applies, Helios validates
+recorded grid divisibility before clamping and rounds the reduced extent down to
+a positive multiple of the effective preferred or regular cluster dimension
+across count-based, structured-split, and unpartitioned loads. If no valid
+reduced grid fits—or if CUDA still returns
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` when estimated capacity does not
+shrink the grid—loading fails closed with a diagnostic.
 These checks finish before any persistent worker starts. Serving and copy
 streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
@@ -185,10 +206,12 @@ D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
 The worker reserves 18 CUDA events so that every in-flight transfer can use
 its own event even when a batch falls back to individual copies.
 
-While the channel's CUDA context is current, the worker queries
+On Windows, `AsyncTransfer` H2D batching is disabled and the worker always
+submits individual `cuMemcpyHtoDAsync_v2` copies. On non-Windows hosts, while
+the channel's CUDA context is current, the worker queries
 `cuStreamGetGreenCtx` on the H2D stream immediately after creation. Only a
 successful query returning a null Green Context handle permits batching.
-Green Context streams, missing entry points and query failures use individual
+Green Context streams, missing entry points, and query failures use individual
 copies. R580 drivers can fault inside `cuMemcpyBatchAsync_v2` when copying
 from a mapped host alias into a `cuMemMap` VMM range on a Green Context stream.
 
@@ -253,9 +276,11 @@ Each rank's `GrammarDelivery` descriptor names:
   each packed target row to its compact mask row (`0..max_packed_rows - 1`) or
   `-1` when unconstrained.
 - `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
-  packed 32-bit little-bit-order vocabulary masks. `Execution.grammar_delivery`
-  is supported only on single-rank cores; multi-rank single-host and multi-host
-  topologies are rejected at load time.
+  packed 32-bit little-bit-order vocabulary masks. On single-host multi-rank
+  tensor-parallel cores (up to 16 local ranks), all local ranks share one `flare-grammar` worker and
+  portable mapped-host staging pair; on multi-host tensor-parallel cores, rank 0
+  runs `flare-grammar` and replicates compact masks to peer ranks over the
+  control channel while peer ranks bypass network waits on unconstrained steps.
 - `ready_event` (field 4): a named external CUDA event awaited inside each
   participating graph before logit masking (`ignition/components/grammar_delivery.py`).
 - `max_packed_rows` (field 5, `>= 1`), `mask_words` (field 6, `>= 1`),
@@ -544,6 +569,42 @@ time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
 and shutdown wait for confirmed drain, retaining owners until process exit if
 drain is unconfirmed.
 
+## KV page migration
+
+Three `ExecutionManifest` fields describe a rank's prefix-cache storage and
+copy-engine coordination for two-tier KV page migration. The native runtime
+fills them when it builds the rank manifests; none is part of the core wire
+format:
+
+- `cache` holds the rank's `CacheGeometry`: page capacity and the base address
+  and per-page unit size of each KV plane. A page pair `(source, destination)`
+  addresses the same page offset in every plane.
+- `shared_host_kv` is present when replicated KV planes share one physical
+  host-VMM allocation across local ranks. Local rank zero maps the shared
+  ranges read-write; every peer maps them read-only and sets
+  `is_writer_rank = false`. `shared_byte_ranges` lists, per plane in `cache`
+  order, the sorted, non-overlapping byte ranges backed by shared handles. A peer
+  rank skips every copy byte whose destination falls in one of its shared
+  ranges, splitting a page copy that straddles a range boundary, because local
+  rank zero writes identical bytes into the same physical memory.
+- `copy_gate` is the `CopyEngineGate` shared by a host's ranks, present when
+  graphs contain peer copy nodes or several local ranks without all-NVLink
+  connectivity launch peer-access graphs. Peer-copy graphs, host offload, and KV
+  migration copies take leases from it so their copy-engine traffic is
+  ordered. When it is absent, a rank uses the gate of its offload binding;
+  without either, migration copies run ungated.
+
+`GraphExecutor::start_kv_migration` accepts a batch only when the fence it
+names has completed on the rank, every plane's byte extent fits in the address
+space, every index is in range, no pair copies a page onto itself, and no
+destination repeats. It splits the batch into copies of at most 8 MiB and
+`BATCH_ENTRIES` descriptors, submits them to a
+`KvMigrationWorker` thread on the rank's lowest-priority stream, and allows one
+batch in flight per rank. Each copy takes a `CopyEngineGate` lease at the
+batch's priority when a gate exists. A copy that fails without confirming drain
+of the copy stream poisons the gate before releasing its lease, and the rank
+stops submitting graphs while its submitted frames still drain.
+
 ## Native runtime core
 
 Payload cores (`__metadata__.format = "flare-payload"`) and legacy
@@ -587,8 +648,9 @@ serve unchanged without advisory warming.
 
 Schemas live in `proto/runtime_core.proto` and `proto/core.proto`; `prost-build`
 generates Rust bindings when building with `runtime-core` (requiring `protoc`).
-Regenerate checked-in Python bindings (`ignition/preparation/runtime_core_pb2.py`)
-with:
+Regenerate `ignition/preparation/runtime_core_pb2.py` with `protoc` v36.2 so
+its Python runtime check matches the `protobuf` minimum of 7.36.2 in
+`pyproject.toml`:
 
 ```sh
 protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/runtime_core.proto

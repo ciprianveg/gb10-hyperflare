@@ -113,7 +113,12 @@ impl PolicyConfig {
     /// Prefer token throughput with token-service fairness, without pricing
     /// the frequency of output bursts or their age separately.
     pub fn throughput() -> Self {
-        Self { delivery_fairness: 0.0, decode_age_price: 0.0, ..Self::default() }
+        Self {
+            delivery_fairness: 0.0,
+            decode_age_price: 0.0,
+            adaptive_verification_alpha_by_batch: vec![(1, 1.25), (usize::MAX, 1.0)],
+            ..Self::default()
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1922,7 +1927,7 @@ impl RequestScheduler {
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns).saturating_sub(
                     r.accounting.terminal_since_ns.expect("terminal retirement has a start time"),
                 ) as f64 / 1e6;
-                if let Some(reference) = references[slot] {
+                if !r.prefill_only && let Some(reference) = references[slot] {
                     values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                     values[slot].age_price = self.policy.terminal_age_price;
                 }
@@ -1942,7 +1947,7 @@ impl RequestScheduler {
                 }
                 token_log[slot] = price.log_price(self.policy.token_fairness);
             }
-            if let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
+            if !r.prefill_only && let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
                 delivery_log[slot] = service
                     .deliveries
                     .unwrap_or_else(|| ServicePrice::initial(reference.served_share))
@@ -3622,7 +3627,7 @@ impl RequestScheduler {
                 self.slots[slot]
                     .request
                     .as_ref()
-                    .is_some_and(terminal_cleanup)
+                    .is_some_and(|r| !r.prefill_only && terminal_cleanup(r))
             }),
             _ => false,
         }
@@ -4896,6 +4901,7 @@ impl RequestScheduler {
 /// Admitted and still before its first output token, excluding terminal cleanup.
 pub(super) fn awaiting_first_token(request: &LiveRequest) -> bool {
     request.generated_tokens == 0
+        && !request.prefill_only
         && matches!(
             request.phase,
             RequestPhase::Initialize

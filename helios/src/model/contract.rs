@@ -557,6 +557,10 @@ pub struct HistoryRegion {
     pub storage: StateView,
     pub tokens_per_record: usize,
     pub window_tokens: usize,
+    /// True when this paged history region holds identical bytes across every local TP rank
+    /// so host-backed CUDA VMM pages can share one physical host allocation across ranks.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub replicated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -765,9 +769,47 @@ pub struct FrontendContract {
     pub image_tokens: Option<ImageTokenLayout>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub speech: Option<SpeechFrontendContract>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub reasoning_effort: Option<EnumValues>,
 }
 
-/// Speech frontend metadata declaring supported languages and style instructions.
+/// Accepted string values and the served default for an enumerated request option.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct EnumValues {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub values: Vec<String>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_value: String,
+}
+
+impl EnumValues {
+    /// Rejects an empty, duplicated, or undefined vocabulary under the option's request name.
+    pub fn validate(&self, option: &str) -> Result<()> {
+        if self.values.is_empty() {
+            return Err(format!("{option} values must be nonempty and unique").into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for value in &self.values {
+            if value.is_empty() || !seen.insert(value.as_str()) {
+                return Err(format!("{option} values must be nonempty and unique").into());
+            }
+        }
+        if !self.default_value.is_empty() && !seen.contains(self.default_value.as_str()) {
+            return Err(format!("{option} default_value must appear in values").into());
+        }
+        Ok(())
+    }
+}
+
+/// Speech conditioning and default output limits for the spoken input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -784,6 +826,10 @@ pub struct SpeechFrontendContract {
     pub default_language: String,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub supports_instructions: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_per_input_token: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_offset: u32,
 }
 
 impl SpeechFrontendContract {
@@ -815,6 +861,8 @@ impl SpeechFrontendContract {
 pub struct ImageTokenLayout {
     pub feature_token: u32,
     pub span: Option<ImageSpan>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub video_feature_token: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -835,7 +883,12 @@ pub struct ImageSpan {
 }
 
 impl ImageTokenLayout {
-    /// The feature token and every token that the image span writes.
+    /// Whether `token` is a declared image or video feature placeholder token.
+    pub fn is_feature_token(&self, token: u32) -> bool {
+        token == self.feature_token || self.video_feature_token == Some(token)
+    }
+
+    /// The feature token(s) and every token that the image span writes.
     pub fn token_ids(&self) -> impl Iterator<Item = u32> + '_ {
         let span = self.span.iter().flat_map(|span| {
             [span.start_token, span.end_token]
@@ -843,7 +896,9 @@ impl ImageTokenLayout {
                 .chain(span.interior_tokens.iter().copied())
                 .chain(span.unscoped_tokens.iter().copied())
         });
-        std::iter::once(self.feature_token).chain(span)
+        std::iter::once(self.feature_token)
+            .chain(self.video_feature_token)
+            .chain(span)
     }
 }
 
@@ -1108,6 +1163,9 @@ impl PreparedContract {
         if self.vision.enabled() != self.frontend.image_tokens.is_some()
             || self.frontend.image_tokens.as_ref().is_some_and(|layout| {
                 layout.feature_token as usize >= self.input_vocabulary
+                    || layout
+                        .video_feature_token
+                        .is_some_and(|token| token as usize >= self.input_vocabulary)
                     || layout.span.as_ref().is_some_and(|span| {
                         span.max_tokens == 0
                             || span.start_token == span.end_token
@@ -1634,6 +1692,9 @@ impl FrontendContract {
         if let Some(speech) = &self.speech {
             speech.validate()?;
         }
+        if let Some(effort) = &self.reasoning_effort {
+            effort.validate("reasoning_effort")?;
+        }
         if let Some(tool) = &self.tools {
             let delimiters_ok = match tool.kind {
                 ToolParserKind::TaggedJson => {
@@ -1782,6 +1843,36 @@ mod tests {
     }
 
     #[test]
+    fn declared_request_vocabulary_requires_unique_values_and_a_listed_default() {
+        let declared = |values: &[&str], default: &str| EnumValues {
+            values: values.iter().map(|value| value.to_string()).collect(),
+            default_value: default.into(),
+        };
+        declared(&["low", "high"], "high")
+            .validate("reasoning_effort")
+            .unwrap();
+        declared(&["low", "high"], "")
+            .validate("reasoning_effort")
+            .unwrap();
+        for values in [&[][..], &["low", ""][..], &["low", "low"][..]] {
+            assert_eq!(
+                declared(values, "low")
+                    .validate("reasoning_effort")
+                    .unwrap_err()
+                    .to_string(),
+                "reasoning_effort values must be nonempty and unique"
+            );
+        }
+        assert_eq!(
+            declared(&["low"], "high")
+                .validate("reasoning_effort")
+                .unwrap_err()
+                .to_string(),
+            "reasoning_effort default_value must appear in values"
+        );
+    }
+
+    #[test]
     fn state_view_validation_resolves_buffers_and_preserves_storage_errors() {
         use crate::{Error, ExecutionError, execution::Dtype};
         let view = StateView { buffer: "state".into(), offset: 4, stride: 16, nbytes: 12 };
@@ -1790,7 +1881,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,
@@ -1922,13 +2013,21 @@ mod tests {
         }
         manifest.tuning_graphs.push(TuningGraphDescriptor {
             name: "startup_tune".into(), handle: 99999, outputs: vec!["tuning_winner".into()],
-            status_buffer: "tuning_status".into(),
+            status_buffer: "tuning_status".into(), completed: false,
         });
         let binding = TunedBinding { buffer: "tuning_winner".into(), tuning_graph: "startup_tune".into() };
         manifest.graphs[0].tuned_bindings.push(binding.clone());
         let name = manifest.graphs[0].name.clone();
         contract.graphs.iter_mut().find(|graph| graph.graph == name).unwrap().tuned_bindings.push(binding);
         contract.validate(&manifest).unwrap();
+        let mut completed_manifest = manifest.clone();
+        completed_manifest.tuning_graphs[0].completed = true;
+        completed_manifest.tuning_graphs[0].handle = 0;
+        contract.validate(&completed_manifest).unwrap();
+        assert!(completed_manifest.referenced_tuning_graphs().is_empty());
+        let mut wrong_completed = completed_manifest.clone();
+        wrong_completed.tuning_graphs[0].handle = 99999;
+        assert!(wrong_completed.validate().is_err());
         let mut wrong = contract.clone();
         wrong.graphs.iter_mut().find(|graph| graph.graph == name).unwrap().tuned_bindings.clear();
         assert!(wrong.validate(&manifest).unwrap_err().to_string().contains("semantic tuned bindings"));
@@ -1951,10 +2050,11 @@ mod tests {
         let mut manifest = crate::model::testing::manifest(&config);
         let storage = contract.graphs[0].state[0].view.clone();
         contract.cache.regions.push(HistoryRegion {
-            kind: HistoryKind::RecurrentState, storage: storage.clone(), tokens_per_record: 1, window_tokens: 0,
+            kind: HistoryKind::RecurrentState, storage: storage.clone(), tokens_per_record: 1, window_tokens: 0, replicated: false,
         });
         manifest.tuning_graphs.push(crate::execution::TuningGraphDescriptor {
             name: "tune".into(), handle: 99999, outputs: vec![storage.buffer], status_buffer: "frame_index".into(),
+            completed: false,
         });
         assert!(contract.validate(&manifest).unwrap_err().to_string().contains("overlaps request"));
     }
@@ -2297,7 +2397,7 @@ mod tests {
         denoise_bindings.push(InputBinding { buffer_name: "cfg_scale".into(), host_offset: 1060, nbytes: 4 });
 
         let manifest = ExecutionManifest {
-            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 1, device: 0, max_active: 1, input_frame_bytes: 2048,
@@ -2388,6 +2488,7 @@ mod tests {
                 assistant_marker: String::new(),
                 message_end_markers: vec![], prefix_boundary: None, image_tokens: None,
                 speech: None,
+                reasoning_effort: None,
             },
             core_parameters: vec![CoreParameter {
                 name: "guidance_scale".into(),
@@ -3060,6 +3161,7 @@ mod tests {
         config.contract.frontend.image_tokens = Some(ImageTokenLayout {
             feature_token: 151_655,
             span: None,
+            video_feature_token: None,
         });
         config.contract.frontend.tools = Some(ToolParser {
             kind: ToolParserKind::TaggedJson,

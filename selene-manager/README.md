@@ -24,8 +24,13 @@ specified in [prefix-cache-offload.md](../docs/prefix-cache-offload.md#215-shari
 - **Same-host identity and shared memory.** Local instances and the manager must share effective
   uid/gid, the socket directory (created `0770` if missing; existing mode/ownership preserved;
   socket `0660`), and `/dev/shm/selene` at identical paths (`--ipc=host` or matching bind
-  mounts). Pool `--name` isolates key namespaces, while same-uid processes can read other pools'
-  shared-memory files; give each trust boundary its own uid (with distinct `--name`) or host.
+  mounts). Instance directories under `/dev/shm/selene` are created or tightened to mode `0700`,
+  and region, lock, and state files use mode `0600`. When `/dev/shm/selene` does not exist, the
+  manager creates it with mode `0700`; when multiple uids run pools on the same host, pre-create
+  `/dev/shm/selene` as a root-owned sticky directory (`1777`, `chmod 1777 /dev/shm/selene`) so
+  each uid can create its own `0700` instance directory. Pool `--name` isolates key namespaces,
+  while same-uid processes can read other pools' shared-memory files; give each trust boundary its
+  own uid (with distinct `--name`) or host.
 - **PID watching and `RemoveIPC`.** On Linux 6.5+, `SO_PEERPIDFD` watches local client exit
   across PID namespaces (`--pid=host` optional); on older kernels, share a PID namespace or
   connect over TCP (`--listen`), else instance startup fails. Run under a system account or set
@@ -93,14 +98,26 @@ Three independent budgets are shared across all scopes: `--memory` (DRAM arena),
 (copy windows and NVMe reads), and `--nvme` (durable record ceiling). Arena and staging are
 preallocated files under `/dev/shm/selene/<name>-<hash>` (32-hex BLAKE2b digest of the absolute
 `--socket` path), so `/dev/shm` must provide at least `--memory + --staging` (Docker's 64 MiB
-default is too small). Budgets cover record and window extents, not total process RSS.
+default is too small). Budgets cover payload and window extents in `/dev/shm`, not total process
+RSS; resident record metadata lives in per-record 4096-aligned heap buffers (`AlignedBuffer`)
+outside `--memory` accounting.
 
 - **Power-of-two rounding (`--memory` and `--staging`).** Both buddy allocators round each
   allocation up to a power of two, so usable capacity can sit materially below the mapping size.
-  Only puts enter `--memory`; NVMe restores stream through `--staging` without populating the
-  arena. `selene-manager/src/arena.rs` gates `MADV_HUGEPAGE` on non-blocking
-  Linux THP defragmentation. A record whose rounded extent exceeds `--memory`
-  streams directly to NVMe (or refuses `OVERSIZE` without `--root`).
+  Arena-resident records allocate one buddy-rounded payload chunk per window (with sub-4 MiB
+  chunks packed at the top of large arenas and `>= 4 MiB` chunks at the bottom). Only puts enter
+  `--memory`; NVMe restores stream through `--staging` without populating the arena.
+  `selene-manager/src/arena.rs` gates `MADV_HUGEPAGE` on non-blocking Linux THP
+  defragmentation. A record whose rounded chunk sum exceeds `--memory` streams directly to NVMe
+  (or refuses `OVERSIZE` without `--root`).
+- **Load-adaptive NVMe admission and `--memory` sizing.** Records enter the arena unpromoted and
+  promote on reuse (`Get` hit) or child extension. When NVMe has headroom (`< 80%` of `--nvme`),
+  DRAM overflow flushes normally to NVMe (promoted records first, then unpromoted) so first-turn
+  sessions survive short DRAM turnover; once NVMe reaches `>= 80%` capacity, unpromoted zero-hit
+  leaves shed directly in RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached
+  namespaces and unpromoted records before promoted ones. Size `--memory` to retain active
+  turn-to-turn prefixes under peak load so multi-turn sessions promote before arena eviction under
+  NVMe pressure.
 - **GPU export staging floor.** A GPU export reserves staging for the entire export as one
   power-of-two block before pinning the source (`NO_WINDOWS` if unavailable); host-tier exports
   that do not fit stream with two `window_credits`. Size `--staging` for concurrent exports
@@ -230,7 +247,11 @@ keys outside images and mounted read-only (`deploy/compose-network.yaml`).
   RoCE interface IP on `--listen-data` (wildcards are refused). `--rdma` cannot be combined with
   TLS because RDMA bytes are unencrypted. Containers require `--device /dev/infiniband`,
   `--ulimit memlock=-1:-1`, and `--network=host` so each end selects the device whose RoCE v2
-  GID matches the data connection's local address. The manager registers its regions for local
+  GID matches the data connection's local address. Before bringing up a queue pair, both manager
+  and client verify that the peer's advertised RoCE v2 GID matches the TCP data connection's
+  canonical peer IP (`::ffff:a.b.c.d` for IPv4, exact 16 octets for IPv6); NAT, virtual IPs, or
+  asymmetric routing where the peer's RoCE GID differs from the TCP peer IP fail RDMA negotiation
+  and fall back to the TCP stream carrier. The manager registers its regions for local
   access only, advertises no memory keys or region addresses, and performs one-sided RDMA WRITEs
   for unsliced claim windows into private staging slots lent by the instance (`CREDIT`); puts
   and rank legs always use TCP. Clients without an RDMA device (or after one RDMA failure) fall

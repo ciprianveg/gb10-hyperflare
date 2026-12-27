@@ -199,7 +199,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         collectives: None,
         async_transfers: None,
         cache: None,
-        offload: None,
+        shared_host_kv: None, copy_gate: None, offload: None,
         abi_version: ABI_VERSION,
         context: 1,
         device: 0,
@@ -1206,7 +1206,7 @@ pub(super) fn tuning_manifest() -> ExecutionManifest {
             shape: vec![1], strides: vec![1] });
     }
     value.tuning_graphs.push(TuningGraphDescriptor { name: "select".into(), handle: 0x90000,
-        outputs: vec!["choice".into()], status_buffer: "tuning_status".into() });
+        outputs: vec!["choice".into()], status_buffer: "tuning_status".into(), completed: false });
     value.graphs[0].tuned_bindings.push(TunedBinding { buffer: "choice".into(), tuning_graph: "select".into() });
     value
 }
@@ -1237,6 +1237,31 @@ fn tuning_order_is_manifest_order_and_deduplicates_consumers() {
     assert_eq!(value.referenced_tuning_graphs(), vec![0]);
     value.graphs.iter_mut().for_each(|graph| graph.tuned_bindings.clear());
     assert!(value.referenced_tuning_graphs().is_empty());
+}
+
+#[test]
+fn completed_tuning_graphs_skip_execution_while_preserving_validation_and_rank_agreement() {
+    let pending = tuning_manifest();
+    let mut completed = pending.clone();
+    completed.tuning_graphs[0].completed = true;
+    // Completed tuning graph still retaining an executable handle must fail closed.
+    assert!(completed.validate().is_err());
+
+    completed.tuning_graphs[0].handle = 0;
+    // `GraphBundle::validate()` rejects handle 0, so `validate()` passing proves completed
+    // tuning graphs are excluded from `GraphBundle.graph_execs` while output/status protection
+    // remains enforced.
+    completed.validate().unwrap();
+    assert!(completed.referenced_tuning_graphs().is_empty());
+    assert_ne!(
+        super::parallel::wire::layout(&pending),
+        super::parallel::wire::layout(&completed),
+    );
+
+    // Output protection still rejects aliasing a host-written buffer even when completed.
+    let mut aliased = completed.clone();
+    aliased.tuning_graphs[0].outputs = vec!["frame_index".into()];
+    assert!(aliased.validate().is_err());
 }
 
 #[test]
@@ -1676,6 +1701,7 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
         handle: 0x50_0000,
         outputs: vec!["out_primary".into()],
         status_buffer: "tune_status".into(),
+        completed: false,
     });
     assert!(bad.validate().is_err());
 
@@ -1754,6 +1780,7 @@ fn mixed_graph_sampling_rows_and_grammar_delivery_validation_cover_decode_only_c
         .unwrap();
         m.grammar_delivery = Some(crate::grammar_delivery::Binding {
             controller,
+            rank: 0,
             event: 0x1234,
         });
         let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
@@ -1851,6 +1878,7 @@ fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
         .unwrap();
         m.grammar_delivery = Some(crate::grammar_delivery::Binding {
             controller,
+            rank: 0,
             event: 0x1234,
         });
         let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
