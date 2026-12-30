@@ -23,6 +23,7 @@ struct FrontendCacheKey {
     frontend: Option<Value>,
     template_defaults: Option<Value>,
     contract_frontend: Option<Value>,
+    default_reasoning_effort: Option<Value>,
 }
 
 pub(crate) struct PreloadedFrontend {
@@ -39,6 +40,20 @@ fn frontend_cache_key(object: &serde_json::Map<String, Value>) -> FrontendCacheK
             .get("model_contract")
             .and_then(|c| c.get("frontend"))
             .cloned(),
+        default_reasoning_effort: object.get("default_reasoning_effort").cloned(),
+    }
+}
+
+/// The server-configured `reasoning_effort` served to requests that name none, from the
+/// top-level `default_reasoning_effort` setting (`--default-reasoning-effort`).
+fn configured_default_reasoning_effort(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Option<String>> {
+    match object.get("default_reasoning_effort") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(level)) if !level.is_empty() => Ok(Some(level.clone())),
+        Some(Value::String(_)) => Err("default_reasoning_effort must be a non-empty string".into()),
+        Some(_) => Err("default_reasoning_effort must be a string".into()),
     }
 }
 
@@ -113,8 +128,10 @@ fn load_frontend_inner(
     let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
     let frontend = frontend
         .with_controls(declared)
-        .with_reasoning_effort(contract_frontend.reasoning_effort.clone());
+        .with_reasoning_effort(contract_frontend.reasoning_effort.clone())
+        .with_default_reasoning_effort(configured_default_reasoning_effort(object)?);
     frontend.validate_declared_reasoning_effort()?;
+    frontend.validate_default_reasoning_effort()?;
     frontend.prepare_token_bytes()?;
     let _ = frontend.reasoning_effort_vocabulary();
     Ok(frontend)
@@ -1558,6 +1575,37 @@ mod tests {
                 .to_string()
                 .contains("invalid prepared frontend settings"),
             "{error}"
+        );
+
+        // A server-configured default reasoning effort must be a string the loaded frontend
+        // accepts; an unaccepted level fails the load naming it, and omitting it changes nothing.
+        let mut effort = declared.clone();
+        effort["default_reasoning_effort"] = json!("__flare_unknown_effort__");
+        let error = Bootstrap::load(&effort.to_string(), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("\"__flare_unknown_effort__\"") && error.contains("default reasoning effort"),
+            "{error}"
+        );
+        for invalid in [json!(7), json!(true), json!(["high"]), json!("")] {
+            let mut effort = declared.clone();
+            effort["default_reasoning_effort"] = invalid;
+            let error = Bootstrap::load(&effort.to_string(), &manifest)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("default_reasoning_effort"), "{error}");
+        }
+        let mut unset = declared.clone();
+        unset["default_reasoning_effort"] = Value::Null;
+        assert_eq!(
+            Bootstrap::load(&unset.to_string(), &manifest)
+                .unwrap()
+                .frontend
+                .default_reasoning_effort(),
+            None
         );
 
         // Preloading a config that omits `template_defaults` must not cause a cache hit when a

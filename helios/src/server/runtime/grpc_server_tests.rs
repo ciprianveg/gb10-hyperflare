@@ -746,6 +746,79 @@ fn turn_template_options_carry_the_declared_default_reasoning_effort() {
     assert_eq!(template["reasoning_effort"], json!("max"));
 }
 
+#[test]
+fn turn_template_options_carry_the_configured_default_reasoning_effort() {
+    let fixture = grpc_tool_fixture();
+    // A configured default replaces the declared one; a turn that already disabled thinking
+    // keeps it.
+    let configured = fixture
+        .frontend
+        .with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "max".into()],
+            default_value: "max".into(),
+        }))
+        .with_default_reasoning_effort(Some("low".into()));
+    configured.validate_default_reasoning_effort().unwrap();
+    assert_eq!(configured.default_reasoning_effort(), Some("low"));
+    let mut template = serde_json::Map::new();
+    crate::server::request::insert_default_reasoning_effort(&configured, &mut template);
+    assert_eq!(template["reasoning_effort"], json!("low"));
+    let mut disabled = serde_json::Map::new();
+    disabled.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    crate::server::request::insert_default_reasoning_effort(&configured, &mut disabled);
+    assert!(!disabled.contains_key("reasoning_effort"));
+
+    // A configured level outside the declared vocabulary is rejected.
+    let invalid = grpc_tool_fixture()
+        .frontend
+        .with_reasoning_effort(Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "max".into()],
+            default_value: "max".into(),
+        }))
+        .with_default_reasoning_effort(Some("high".into()));
+    let error = invalid.validate_default_reasoning_effort().err().unwrap();
+    assert!(error.to_string().contains("\"high\""), "{error}");
+    assert!(error.to_string().contains("low, max"), "{error}");
+}
+
+#[tokio::test]
+async fn get_capabilities_reports_the_configured_default_reasoning_effort() {
+    let mut fixture = grpc_tool_fixture();
+    let (frontend, _eos) = chatml_frontend(&format!(
+        "{GRPC_TOOL_TEMPLATE}{}",
+        concat!(
+            "{% if reasoning_effort is defined and reasoning_effort %}",
+            "effort={{ reasoning_effort }}{% else %}effort=high{% endif %}"
+        )
+    ));
+    fixture.frontend = frontend.with_default_reasoning_effort(Some("low".into()));
+    let (addr, _frontend, _receiver, server_task) = spawn_grpc_http_server_from(
+        fixture,
+        None,
+        vec!["effort-configured".into()],
+        true,
+        None,
+    )
+    .await;
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = ContinuationServiceClient::new(channel);
+    let caps = client
+        .get_capabilities(GetCapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        caps.reasoning_efforts,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(caps.default_reasoning_effort, "low");
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn get_capabilities_reports_the_declared_reasoning_effort_vocabulary() {
     let (addr, _frontend, _receiver, server_task) = spawn_grpc_http_server(

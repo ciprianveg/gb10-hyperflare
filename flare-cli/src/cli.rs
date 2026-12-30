@@ -1523,6 +1523,11 @@ pub struct CoreOptions {
     #[arg(long, value_name = "P", help_heading = "Serving options")]
     pub sampling_top_p: Option<f64>,
 
+    /// Reasoning effort served to requests that name none; must be a level the model accepts.
+    /// Request values still win.
+    #[arg(long, value_name = "LEVEL", help_heading = "Serving options")]
+    pub default_reasoning_effort: Option<String>,
+
     /// Storage for auxiliary embedding tables (PLE/Engram): auto, disk, or ram
     /// [default: model/default configuration, else auto].
     /// `disk` promotes complete tables to RAM in ascending layer order while they fit inside
@@ -1853,6 +1858,9 @@ impl ServingOptions {
         }
         if let Some(top_p) = self.sampling_top_p {
             options.extend(["--sampling-top-p".into(), top_p.to_string()]);
+        }
+        if let Some(level) = &self.default_reasoning_effort {
+            options.extend(["--default-reasoning-effort".into(), level.clone()]);
         }
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
@@ -2534,6 +2542,46 @@ mod tests {
             "model.safetensors",
             "--prefill-pipeline",
             "off"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn default_reasoning_effort_reaches_the_server_config_and_remote_ranks() {
+        let defaults = run(&["flare", "run", "model.safetensors"]);
+        assert_eq!(defaults.default_reasoning_effort, None);
+        assert!(!defaults
+            .rank_options()
+            .iter()
+            .any(|option| option == "--default-reasoning-effort"));
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--default-reasoning-effort",
+            "high",
+        ]);
+        assert_eq!(args.default_reasoning_effort, Some("high".into()));
+        let options = args.rank_options();
+        assert!(options
+            .windows(2)
+            .any(|pair| pair == ["--default-reasoning-effort", "high"]));
+
+        // The level is validated against the loaded model's vocabulary, so any word parses.
+        let unusual = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--default-reasoning-effort",
+            "ultra",
+        ]);
+        assert_eq!(unusual.default_reasoning_effort, Some("ultra".into()));
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--default-reasoning-effort"
         ])
         .is_err());
     }

@@ -1110,7 +1110,8 @@ fn insert_effort_level(template: &mut Map<String, Value>, level: &str) {
     }
 }
 
-/// Adds the core-declared default `reasoning_effort` to a turn's template options.
+/// Adds the default `reasoning_effort` to a turn's template options: the server-configured
+/// level (`--default-reasoning-effort`), else the core-declared one.
 ///
 /// A request that names no effort is served the level `GetCapabilities` reports as
 /// `default_reasoning_effort`. A request that already disabled thinking names `none`, which no
@@ -1122,11 +1123,7 @@ pub(in crate::server) fn insert_default_reasoning_effort(
     if template.get("enable_thinking") == Some(&Value::Bool(false)) {
         return;
     }
-    if let Some(default) = frontend
-        .declared_reasoning_effort()
-        .map(|declared| declared.default_value.as_str())
-        .filter(|default| !default.is_empty())
-    {
+    if let Some(default) = frontend.default_reasoning_effort() {
         insert_effort_level(template, default);
     }
 }

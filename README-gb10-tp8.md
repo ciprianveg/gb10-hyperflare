@@ -44,6 +44,14 @@ its generation was 66 completion tokens, so no sustained tg rate is reported.
 `temperature=0`, `reasoning_effort=low`, `max_tokens=2000`; 1,702 completion
 tokens, 29.3 s wall). C=4 aggregate: **116.07 tok/s**.
 
+A repeat on the current runtime binary with `max_tokens=4000` measured
+**58.62 tok/s** at C=1 (same prompt, `temperature=0`, `reasoning_effort=low`;
+1,653 completion tokens, 28.20 s wall).
+
+All speeds above were measured with greedy decoding (`temperature=0`). Requests
+that rely on the sampled defaults below may generate more slowly; that has not
+been measured.
+
 ### Game-bench prompt
 
 ```text
@@ -58,18 +66,22 @@ The legacy `flare-linux-x86_64` filename is kept in sync for compatibility. The 
 carries the GB10 TP8 dual-rail RoCE transport customizations this core requires —
 upstream Flare binaries fail trust verification or transport connection against this core.
 
-Binary: sha256 `696fd9a26bf366e51d9490dd1d611cbbdb25b86fbb48e9735c1b7c99c98923e6`,
-md5 `91a2a8de7a4ed9d333045e77ffb2ca43`.
+Binary: sha256 `91249f8755a68754d8084564c018dde6ee6a71b6572fb3dda4fa78262d490963`,
+md5 `b304047b7f23d10839575e121cc6b548`.
+
+The previous binary (sha256 `696fd9a26bf366e51d9490dd1d611cbbdb25b86fbb48e9735c1b7c99c98923e6`,
+md5 `91a2a8de7a4ed9d333045e77ffb2ca43`, tag `v1`) serves this core too, but it
+has no `--default-reasoning-effort`.
 
 The exact serving source this binary was built from:
-`github.com/ciprianveg/gb10-hyperflare` branch `glm54-gb10-tp8` (tag `v1`).
+`github.com/ciprianveg/gb10-hyperflare` branch `glm54-gb10-tp8` (tag `v2`).
 
 To build the serving binary from git:
 
 ```sh
 git clone --branch glm54-gb10-tp8 https://github.com/ciprianveg/gb10-hyperflare.git
 cd gb10-hyperflare
-git checkout v1
+git checkout v2
 cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --features roce --bin flare
 # install target/release/flare as /usr/local/bin/flare on all 8 nodes
 ```
@@ -92,7 +104,7 @@ HEAD node (the one others connect to), pick a rendezvous port (e.g. 29911):
 flare run ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8 \
   --rank 0 --rendezvous HEAD_IP:29911 --host 0.0.0.0 --port 8000 --gpus 0 --memory-limit=-2G \
   --kv-cache-limit auto --max-concurrency 4 --scheduler-policy throughput \
-  --mtp-draft-tokens 6 --no-history-drafts
+  --mtp-draft-tokens 6 --no-history-drafts --default-reasoning-effort high
 ```
 
 On each of the 7 PEER nodes (HEAD_IP = the head node's IP):
@@ -101,11 +113,24 @@ On each of the 7 PEER nodes (HEAD_IP = the head node's IP):
 flare run ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
   --kv-cache-limit auto --max-concurrency 4 --scheduler-policy throughput \
-  --mtp-draft-tokens 6 --no-history-drafts
+  --mtp-draft-tokens 6 --no-history-drafts --default-reasoning-effort high
 ```
 
 with `--rank` 1..7, one rank per node. Rank 0 serves the OpenAI-compatible API
 on `:8000`.
+
+### Defaults for requests that omit them
+
+| Setting | Default | How it is set |
+|---|---|---|
+| `temperature` | 1.0 | core default |
+| `top_p` | 0.95 | core default |
+| `reasoning_effort` | `high` | `--default-reasoning-effort high` on every node |
+
+A request that names any of these gets the value it asked for. Without
+`--default-reasoning-effort`, an unspecified effort is `max`, which is the
+model's own default. GLM-5.4 supports `low`, `high` and `max` and cannot turn
+thinking off: `none` is served as `max`.
 
 ### Publisher acceptance (first load)
 
@@ -118,6 +143,7 @@ key fingerprint for review on first load. Accept it once on each node.
 - **Disable speculation:** replace `--mtp-draft-tokens 6 --no-history-drafts` with
   `--mtp-draft-tokens 0`.
 - **Server-side greedy default:** add `--sampling-top-k 1` on every node.
+- **Model-default reasoning effort (`max`):** omit `--default-reasoning-effort`.
 
 ## RoCE rails
 

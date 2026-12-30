@@ -827,6 +827,14 @@ impl ContinuationService for ContinuationsGrpc {
             })
             .collect();
         let efforts = self.state.frontend.reasoning_effort_vocabulary();
+        // A configured default (`--default-reasoning-effort`) is what requests that name no
+        // effort are served, so it is what the capability reports.
+        let default_reasoning_effort = self
+            .state
+            .frontend
+            .default_reasoning_effort()
+            .unwrap_or(efforts.default_value.as_str())
+            .to_owned();
 
         Ok(Response::new(CapabilitiesResponse {
             model_id: config.model_id.clone(),
@@ -859,7 +867,7 @@ impl ContinuationService for ContinuationsGrpc {
                 .as_ref()
                 .map_or(0, |p| p.limits().max_images.min(u32::MAX as usize) as u32),
             reasoning_efforts: efforts.values,
-            default_reasoning_effort: efforts.default_value,
+            default_reasoning_effort,
         }))
     }
 

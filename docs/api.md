@@ -967,6 +967,17 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   prompt encoder or prepared chat template implements, and both fields are empty
   when it implements no level. A turn names its own level through
   `StartTurn.reasoning_effort`. No OpenAI route carries the vocabulary.
+  A server started with `flare run --default-reasoning-effort <LEVEL>` serves
+  that level instead to every request that names no effort, on Chat, Responses,
+  Messages and the continuation service alike; explicit request values
+  (including `none`) still win, and a template that already sets
+  `enable_thinking=false` keeps thinking off. The level must be one the model
+  accepts (`GetCapabilities.reasoning_efforts` for a declared vocabulary, else
+  the levels its encoder or chat template implements); any other value fails
+  the load with an error naming the level and the accepted values.
+  `GetCapabilities.default_reasoning_effort` reports the configured level.
+  Without the flag, a request that names no effort is served the declared or
+  template default, as before.
 - **Multiple chat choices (`n`).** `POST /v1/chat/completions` accepts positive
   integer `n` (`best_of`, when present, must equal `n`), returning `choices[0..n]`
   with advancing seed (`seed + choice_index`, wrapping on `u64` overflow),

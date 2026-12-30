@@ -511,6 +511,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(top_p) = args.serving.sampling_top_p {
         config["sampling_defaults"]["top_p"] = top_p.into();
     }
+    if let Some(level) = &args.serving.default_reasoning_effort {
+        config["default_reasoning_effort"] = level.clone().into();
+    }
     config["scheduler_policy"] = args.server.scheduler_policy.into();
     if let Some(fraction) = configuration.server.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();

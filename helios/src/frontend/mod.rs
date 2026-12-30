@@ -1145,6 +1145,9 @@ pub struct Frontend {
     bos_token_id: Option<u32>,
     /// Accepted `reasoning_effort` values declared by the core, when it declares them.
     reasoning_effort: Option<crate::model::contract::EnumValues>,
+    /// Server-configured `reasoning_effort` served to requests that name none; it replaces the
+    /// declared or template default while explicit request values keep winning.
+    default_reasoning_effort: Option<String>,
     template_efforts: std::sync::OnceLock<TemplateEfforts>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
@@ -1239,6 +1242,37 @@ impl Frontend {
     /// Accepted `reasoning_effort` values declared by the core, when it declares them.
     pub fn declared_reasoning_effort(&self) -> Option<&crate::model::contract::EnumValues> {
         self.reasoning_effort.as_ref()
+    }
+    /// Records the server-configured `reasoning_effort` served to requests that name none.
+    pub fn with_default_reasoning_effort(mut self, default: Option<String>) -> Self {
+        self.default_reasoning_effort = default;
+        self
+    }
+    /// The `reasoning_effort` a request that names none is served: the server-configured
+    /// level, else the core-declared default, else none (the template's own default applies).
+    pub fn default_reasoning_effort(&self) -> Option<&str> {
+        self.default_reasoning_effort
+            .as_deref()
+            .or_else(|| Some(self.declared_reasoning_effort()?.default_value.as_str()))
+            .filter(|default| !default.is_empty())
+    }
+    /// Rejects a server-configured default `reasoning_effort` the loaded core cannot serve.
+    pub fn validate_default_reasoning_effort(&self) -> Result<()> {
+        let Some(level) = &self.default_reasoning_effort else {
+            return Ok(());
+        };
+        if self.resolve_effort(&[level.as_str()]).is_ok() {
+            return Ok(());
+        }
+        let accepted = self.reasoning_effort_vocabulary().values;
+        let accepted = if accepted.is_empty() {
+            "this model accepts no reasoning effort level".to_owned()
+        } else {
+            format!("accepted values: {}", accepted.join(", "))
+        };
+        Err(Error::frontend(FrontendError::Input(Failure::new(format!(
+            "default reasoning effort {level:?} is not accepted by this model; {accepted}"
+        )))))
     }
     /// Rejects declared `reasoning_effort` values that the loaded native encoder cannot encode.
     pub fn validate_declared_reasoning_effort(&self) -> Result<()> {
@@ -1911,6 +1945,7 @@ impl Frontend {
             bos_token_id,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
+            default_reasoning_effort: None,
             template_efforts: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
@@ -3281,6 +3316,7 @@ mod tests {
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
+            default_reasoning_effort: None,
             template_efforts: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),
@@ -3392,6 +3428,7 @@ mod tests {
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
+                default_reasoning_effort: None,
                 template_efforts: Default::default(),
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
@@ -3554,6 +3591,7 @@ mod tests {
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 reasoning_effort: None,
+                default_reasoning_effort: None,
                 template_efforts: Default::default(),
                 inline_system_messages: Default::default(),
                 json_template_support: Default::default(),
@@ -3778,6 +3816,7 @@ mod tests {
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             reasoning_effort: None,
+            default_reasoning_effort: None,
             template_efforts: Default::default(),
             inline_system_messages: Default::default(),
             json_template_support: Default::default(),

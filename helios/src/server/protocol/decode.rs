@@ -3168,6 +3168,78 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn configured_default_reasoning_effort_is_served_only_to_requests_that_name_none() {
+        // GLM-style fallback template (`['low', 'high'] else 'max'`), which declares no
+        // vocabulary: an unconfigured server serves the template's own `max`.
+        let glm_template = concat!(
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}",
+            "effort={{ eff }};think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let build = || {
+            let (frontend, compiler, mut config) = renderer(
+                PromptEncoder::Jinja,
+                Some(glm_template),
+                TemplateEncoding::Text,
+            );
+            config.contract.frontend.rejected_tokens.clear();
+            (frontend, compiler, config)
+        };
+        let (unconfigured, compiler, config) = build();
+        let (configured, _, _) = build();
+        let configured = configured.with_default_reasoning_effort(Some("high".into()));
+        configured.validate_default_reasoning_effort().unwrap();
+        let (invalid, _, _) = build();
+        let (unset, _, _) = build();
+
+        let prepare = |frontend: &Frontend, extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+
+        // Omitted: the configured level replaces the template default; unconfigured is unchanged.
+        assert!(prepare(&unconfigured, json!({})).starts_with("effort=max;think=true;"));
+        assert!(prepare(&configured, json!({})).starts_with("effort=high;think=true;"));
+        assert!(prepare(&configured, json!({"reasoning_effort": null})).starts_with("effort=high;think=true;"));
+
+        // Explicit request values win over the configured default, including `none`.
+        assert!(prepare(&configured, json!({"reasoning_effort": "max"})).starts_with("effort=max;think=true;"));
+        assert!(prepare(&configured, json!({"reasoning_effort": "low"})).starts_with("effort=low;think=true;"));
+        assert!(prepare(&configured, json!({"reasoning_effort": "none"})).starts_with("effort=max;think=false;"));
+        assert!(prepare(&configured, json!({"reasoning_effort": "high"})).starts_with("effort=high;think=true;"));
+
+        // A template that already disabled thinking keeps no effort default.
+        let mut disabled = serde_json::Map::new();
+        disabled.insert("enable_thinking".into(), Value::Bool(false));
+        crate::server::request::insert_default_reasoning_effort(&configured, &mut disabled);
+        assert!(!disabled.contains_key("reasoning_effort"));
+        assert_eq!(disabled["enable_thinking"], Value::Bool(false));
+
+        // A configured level the model cannot serve is rejected, naming the level and the
+        // accepted values.
+        let invalid = invalid.with_default_reasoning_effort(Some("ultra".into()));
+        let error = invalid.validate_default_reasoning_effort().err().unwrap();
+        let error = error.to_string();
+        assert!(error.contains("\"ultra\""), "{error}");
+        assert!(error.contains("low") && error.contains("high"), "{error}");
+        assert!(unset.with_default_reasoning_effort(None).validate_default_reasoning_effort().is_ok());
+    }
+
+    #[test]
     fn declared_reasoning_effort_vocabulary_sets_the_served_default_and_admits_only_its_values() {
         let template = concat!(
             "effort={{ reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'unset' }};",
