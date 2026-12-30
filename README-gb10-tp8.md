@@ -74,14 +74,14 @@ md5 `91a2a8de7a4ed9d333045e77ffb2ca43`, tag `v1`) serves this core too, but it
 has no `--default-reasoning-effort`.
 
 The exact serving source this binary was built from:
-`github.com/ciprianveg/gb10-hyperflare` branch `glm54-gb10-tp8` (tag `v2`).
+`github.com/ciprianveg/gb10-hyperflare` branch `glm54-gb10-tp8` (tag `glm54-tp8-v2`).
 
 To build the serving binary from git:
 
 ```sh
 git clone --branch glm54-gb10-tp8 https://github.com/ciprianveg/gb10-hyperflare.git
 cd gb10-hyperflare
-git checkout v2
+git checkout glm54-tp8-v2
 cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --features roce --bin flare
 # install target/release/flare as /usr/local/bin/flare on all 8 nodes
 ```
