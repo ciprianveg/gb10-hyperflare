@@ -611,7 +611,7 @@ body = {"model": model_name,
         "stream_options": {"include_usage": True}}
 if mode == "no-temp":
     body.pop("temperature", None)
-if effort and effort != "none":
+if effort:  # an explicit "none" is sent: on cores that honour reasoning_effort it turns reasoning off
     body["reasoning_effort"] = effort
 payload = json.dumps(body).encode()
 
@@ -748,7 +748,7 @@ body["max_tokens"] = max_tokens
 if mode == "no-temp":
     body.pop("temperature", None)
 body["seed"] = 0
-if effort and effort != "none":
+if effort:  # an explicit "none" is sent: on cores that honour reasoning_effort it turns reasoning off
     body["reasoning_effort"] = effort
 with open(out, "w") as stream:
     json.dump(body, stream)
