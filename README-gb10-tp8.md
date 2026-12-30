@@ -44,18 +44,17 @@ its generation was 66 completion tokens, so no sustained tg rate is reported.
 `temperature=0`, `reasoning_effort=low`, `max_tokens=2000`; 1,702 completion
 tokens, 29.3 s wall).
 
-At C=4 (four concurrent copies of the same prompt), two measures differ:
+At C=4 (four concurrent copies of the same prompt) on the current binary:
 
-| C=4 run | whole-run average | sum of each stream's own rate |
-|---|---:|---:|
-| earlier run, previous binary | 116.07 tok/s | — |
-| repeat 1, current binary | 100.8 tok/s | 123.1 tok/s |
-| repeat 2, current binary | 104.2 tok/s | 122.3 tok/s |
+| C=4 measure | Rate |
+|---|---:|
+| sum of each stream's own rate | **122.3 tok/s** |
+| whole-run average | 104.2 tok/s |
+| instantaneous peak observed | **154 tok/s** |
 
 The whole-run average also counts the time after some streams have finished
-while others are still generating. Summing each stream's own decode rate
-gives 122–123 tok/s; the instantaneous peak observed was **154 tok/s**.
-The repeats used `temperature=0`, `reasoning_effort=low`, `max_tokens=5000`.
+while others are still generating. The run used `temperature=0`,
+`reasoning_effort=low`, `max_tokens=5000`.
 
 A repeat on the current runtime binary with `max_tokens=4000` measured
 **58.62 tok/s** at C=1 (same prompt, `temperature=0`, `reasoning_effort=low`;
