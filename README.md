@@ -1,94 +1,77 @@
 ---
 license: other
-license_name: glm-5.4
-license_link: https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8/blob/2c3a081fb2d8281bbb5549aa27c7a7d2fca0de70/LICENSE
-base_model: Inferact/GLM-5.4-MXFP4-FP8
-draft_model: Inferact/GLM-5.4-DFlash2
+license_name: mistral-5-ecosystem-open-weight-license
+license_link: https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/418b84aa0a1f4c912fe220f544f515a44b259389/LICENSE.md
+base_model: mistralai/NemoChonk-Flash-422B-A24B-Preview
 tags:
 - flare
-- glm
-- glm-5.4
+- mistral
+- nemochonk
+- mistral-5-flash
 - gb10
 - sm121
-- tp8
+- tp4
 - roce
 - dgx-spark
 library_name: flare
 pipeline_tag: text-generation
 ---
 
-# GLM-5.4-MXFP4-FP8 — Flare runtime for 8x DGX Spark GB10 (TP8 over RoCE)
+# NemoChonk-Flash-422B-A24B — Flare runtime for 4x DGX Spark GB10 (TP4 over RoCE)
 
 > **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
 
-GLM-5.4-MXFP4-FP8 prepared as a Flare runtime core for an 8-node NVIDIA DGX Spark
-(GB10 / SM121) cluster serving tensor-parallel 8 over the RoCE fabric. The core includes
-the DFlash2 speculative drafter and native multimodal vision/video support.
+NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) prepared as a Flare runtime
+core for a 4-node NVIDIA DGX Spark (GB10 / SM121) cluster serving tensor-parallel 4
+over the RoCE fabric, one rank per node. The core carries the model's own
+multi-token-proposal drafter, so speculative decoding needs no separate draft
+checkpoint, and it supports the model's image input.
 
 ## Performance
 
-Measured with llama-benchy 0.4.0 (latency mode, C=1, 1,024-token generations).
-The core provides a **~1.2M-token KV context pool** with max concurrency **4 streams**.
+No performance figures are published for this core. This card makes no speed or
+quality claims; measured results will be added here in a later revision.
 
-| prompt tokens | TTFT | pp t/s | tg t/s | peak tg t/s |
-|---:|---:|---:|---:|---:|
-| 4,096 | 3.29 s | 1245.7 | 40.62 | 41.0 |
-| 64,000 | 58.77 s | 1089.2 | 39.96 | 40.0 |
-| 100,000 | 90.14 s | 1109.4 | 42.45 | 43.0 |
-| 200,000 | 185.29 s | 1079.5 | 36.52 | 37.0 |
-| 300,000 | 288.91 s | 1038.4 | 36.41 | 37.0 |
-| 400,070 (NIAH) | 367.06 s | 1089.8 | — | — |
+## What is in this core
 
-The 400k row is the needle-in-a-haystack test (`BLUE-HERON-7429`, cached=0, PASS);
-its generation was 66 completion tokens, so no sustained tg rate is reported.
+| Property | Value |
+|---|---|
+| Checkpoint | `mistralai/NemoChonk-Flash-422B-A24B-Preview` at revision `418b84aa` |
+| Parallelism | tensor parallel 4, one rank per node, no context parallelism |
+| Context | 1,048,576 tokens per request |
+| Prefill chunk | 16,384 tokens |
+| Concurrency | 8 requests (4 with images) |
+| Speculation | drafter widths 1, 2, 3, 4, 5, 8; `--mtp-draft-tokens` accepts 0 to 7 (7 is the exported maximum) |
+| Precision | routed experts as shipped (MXFP4); grouped-dot-product attention projections, dense projections (dense feed-forward, shared experts, latent down/up, part of the sparse attention) and the drafter head quantized to MXFP8 while loading |
+| Fixed per rank | about 67 GiB of device memory; on a 128 GiB GB10 the remaining memory gives a KV pool of about 5.2 million tokens per rank |
+| Graphs | 110 compiled execution graphs |
 
-**Coding / game-bench:** **58.08 tok/s** at C=1 (Snake-game prompt,
-`temperature=0`, `reasoning_effort=low`, `max_tokens=2000`; 1,702 completion
-tokens, 29.3 s wall).
+## Sampling is fixed in this core
 
-At C=4 (four concurrent copies of the same prompt) on the current binary:
+The core serves the model's recommended settings and does not change them per
+request: `temperature` 1.0, `top_p` 1.0, `min_p` 0.005. A request may still send
+`temperature` or `top_p`, but the values are ignored. In particular
+`temperature: 0` does **not** produce greedy output on this core.
 
-| C=4 measure | Rate |
-|---|---:|
-| sum of each stream's own rate | **122.3 tok/s** |
-| whole-run average | 104.2 tok/s |
-| instantaneous peak observed | **154 tok/s** |
-
-The whole-run average also counts the time after some streams have finished
-while others are still generating. The run used `temperature=0`,
-`reasoning_effort=low`, `max_tokens=5000`.
-
-A repeat on the current runtime binary with `max_tokens=4000` measured
-**58.62 tok/s** at C=1 (same prompt, `temperature=0`, `reasoning_effort=low`;
-1,653 completion tokens, 28.20 s wall).
-
-All speeds above were measured with greedy decoding (`temperature=0`). Requests
-that rely on the sampled defaults below may generate more slowly; that has not
-been measured.
-
-### Game-bench prompt
-
-```text
-Create a complete, playable Snake game in a single HTML file using JavaScript and the canvas API. Include score tracking, increasing speed, and game-over handling. Write the full code.
-```
+`reasoning_effort` is accepted but has no effect: this model's front end defines a
+single effort level. The model always reasons before answering; reasoning text is
+returned as `reasoning_content` and counted in `completion_tokens`.
 
 ## Runtime binary
 
 Download `flare-linux-aarch64` from this repository and install it as `flare` on
-**every one of the 8 nodes** (`chmod +x flare-linux-aarch64 && sudo cp flare-linux-aarch64 /usr/local/bin/flare`).
-The legacy `flare-linux-x86_64` filename is kept in sync for compatibility. The binary
-carries the GB10 TP8 dual-rail RoCE transport customizations this core requires —
-upstream Flare binaries fail trust verification or transport connection against this core.
+**every one of the 4 nodes** (`chmod +x flare-linux-aarch64 && sudo cp flare-linux-aarch64 /usr/local/bin/flare`).
+The binary carries the GB10 dual-rail RoCE transport this core requires; upstream
+Flare binaries fail trust verification or transport connection against this core.
 
 Binary: sha256 `91249f8755a68754d8084564c018dde6ee6a71b6572fb3dda4fa78262d490963`,
-md5 `b304047b7f23d10839575e121cc6b548`.
-
-The previous binary (sha256 `696fd9a26bf366e51d9490dd1d611cbbdb25b86fbb48e9735c1b7c99c98923e6`,
-md5 `91a2a8de7a4ed9d333045e77ffb2ca43`, tag `v1`) serves this core too, but it
-has no `--default-reasoning-effort`.
+md5 `b304047b7f23d10839575e121cc6b548`. It is the same runtime binary as the
+GLM-5.4 GB10 release.
 
 The exact serving source this binary was built from:
 `github.com/ciprianveg/gb10-hyperflare` branch `glm54-gb10-tp8` (tag `glm54-tp8-v2`).
+Branch `nemochonk-gb10-tp4` of the same repository holds that source together with
+the export recipe and launch files used for this core (see `README-gb10-tp4.md`).
 
 To build the serving binary from git:
 
@@ -97,54 +80,42 @@ git clone --branch glm54-gb10-tp8 https://github.com/ciprianveg/gb10-hyperflare.
 cd gb10-hyperflare
 git checkout glm54-tp8-v2
 cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --features roce --bin flare
-# install target/release/flare as /usr/local/bin/flare on all 8 nodes
+# install target/release/flare as /usr/local/bin/flare on all 4 nodes
 ```
 
 ## Download
 
 ```sh
-flare download ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8
+flare download ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4
 ```
 
-Run this on ONE node (or all — the package is cached under `~/.cache/flare` and
-shared via NFS if your cluster mounts a common models directory).
+Run this on ONE node (or all; the package is cached under `~/.cache/flare` and
+shared via NFS if your cluster mounts a common models directory). The package is
+about 242 GiB.
 
-## Run — 8-node launch
+## Run — 4-node launch
 
 Multi-host serving needs one head command and one peer command per node. On the
-HEAD node (the one others connect to), pick a rendezvous port (e.g. 29911):
+HEAD node (the one the others connect to), pick a rendezvous port (for example 29911):
 
 ```sh
-flare run ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8 \
+flare run ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4 \
   --rank 0 --rendezvous HEAD_IP:29911 --host 0.0.0.0 --port 8000 --gpus 0 --memory-limit=-2G \
-  --kv-cache-limit auto --max-concurrency 4 --scheduler-policy throughput \
-  --mtp-draft-tokens 6 --no-history-drafts --default-reasoning-effort high
+  --kv-cache-limit auto --max-concurrency 8 --scheduler-policy throughput \
+  --mtp-draft-tokens 7 --no-history-drafts
 ```
 
-On each of the 7 PEER nodes (HEAD_IP = the head node's IP):
+On each of the 3 PEER nodes (HEAD_IP is the head node's IP):
 
 ```sh
-flare run ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8 \
+flare run ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4 \
   --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
-  --kv-cache-limit auto --max-concurrency 4 --scheduler-policy throughput \
-  --mtp-draft-tokens 6 --no-history-drafts --default-reasoning-effort high
+  --kv-cache-limit auto --max-concurrency 8 --scheduler-policy throughput \
+  --mtp-draft-tokens 7 --no-history-drafts
 ```
 
-with `--rank` 1..7, one rank per node. Rank 0 serves the OpenAI-compatible API
-on `:8000`.
-
-### Defaults for requests that omit them
-
-| Setting | Default | How it is set |
-|---|---|---|
-| `temperature` | 1.0 | core default |
-| `top_p` | 0.95 | core default |
-| `reasoning_effort` | `high` | `--default-reasoning-effort high` on every node |
-
-A request that names any of these gets the value it asked for. Without
-`--default-reasoning-effort`, an unspecified effort is `max`, which is the
-model's own default. GLM-5.4 supports `low`, `high` and `max` and cannot turn
-thinking off: `none` is served as `max`.
+with `--rank` 1, 2 and 3, one rank per node. Rank 0 serves the OpenAI-compatible
+API on `:8000`. The model id in requests is `NemoChonk-Flash-422B-A24B-Preview`.
 
 ### Publisher acceptance (first load)
 
@@ -154,18 +125,18 @@ key fingerprint for review on first load. Accept it once on each node.
 
 ## Run — optional variants
 
-- **Disable speculation:** replace `--mtp-draft-tokens 6 --no-history-drafts` with
-  `--mtp-draft-tokens 0`.
-- **Server-side greedy default:** add `--sampling-top-k 1` on every node.
-- **Model-default reasoning effort (`max`):** omit `--default-reasoning-effort`.
+- **Disable speculation:** replace `--mtp-draft-tokens 7 --no-history-drafts` with
+  `--mtp-draft-tokens 0` on every node. Each request then decodes one token per
+  step.
+- **Smaller draft:** `--mtp-draft-tokens 3` on every node.
 
 ## RoCE rails
 
 The published core was exported on a **dual-rail** fabric (`hca_count=2`) and requires
-two configured HCAs per host. All speeds above were measured on two 100 Gbit rails
-(`rocep1s0f1`, `roceP2p1s0f0`). On a single 200 Gbit rail, set the HCAs to
-`rocep1s0f1,roceP2p1s0f1` instead. If the host does not autodiscover the intended devices,
-select them per host in `~/.config/flare/config.toml`:
+two configured HCAs per host, for example two 100 Gbit rails (`rocep1s0f1`,
+`roceP2p1s0f0`) or a single 200 Gbit rail addressed as `rocep1s0f1,roceP2p1s0f1`.
+If the host does not autodiscover the intended devices, select them per host in
+`~/.config/flare/config.toml`:
 
 ```toml
 [roce]
@@ -175,9 +146,15 @@ devices = ["rocep1s0f1", "roceP2p1s0f0"]  # dual 100 Gbit rails; single 200 Gbit
 Every rank must make the same rail-count choice. Changing the rail count requires
 re-exporting the core.
 
+## Re-exporting from the checkpoint
+
+See `README-gb10-tp4.md` in branch `nemochonk-gb10-tp4` of
+`github.com/ciprianveg/gb10-hyperflare` for the exact export command, the recipes
+commit it was run with, and example launch files.
+
 ## Credits
 
-- **Model**: [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) (original model) and [Inferact/GLM-5.4-MXFP4-FP8](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8) (the MXFP4/FP8 checkpoint this preparation builds on).
-- **Draft**: [Inferact/GLM-5.4-DFlash2](https://huggingface.co/Inferact/GLM-5.4-DFlash2) (the DFlash2 draft/preview checkpoint the speculative preparation builds on).
-- **Upstream runtime**: [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (the hyperflare git — the Flare runtime this preparation was built with; our fork carries serving customizations on top).
-- **LIL**: local-inference-lab (the recipes/FlashInfer ecosystem the preparation pipeline draws from).
+- **Model**: [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) (Mistral 5 Flash Preview; the checkpoint and its drafter this preparation is built from), under the Mistral 5 Ecosystem Open Weight License.
+- **Upstream runtime**: [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (the Flare runtime this preparation was built with; our fork carries serving customizations for GB10).
+- **local-inference-lab**: the recipes and FlashInfer b12x ecosystem the preparation pipeline draws on; the Mistral 5 recipe used here is included in the release branch with its license and notice.
+- **[MiaAI-Lab/NemoChonk-Engine](https://github.com/MiaAI-Lab/NemoChonk-Engine)**: an independent GB10 engine for this model; its published design and measurements informed two settings of this core, MXFP8 dense projections and a 16,384-token prefill chunk.

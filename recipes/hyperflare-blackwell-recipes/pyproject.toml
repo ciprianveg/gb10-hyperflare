@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hyperflare-recipes"
+version = "0.1.0"
+description = "Official model recipes and reusable b12x model components for Flare/Helios"
+license = "Apache-2.0"
+license-files = [
+    "LICENSE",
+    "NOTICE",
+    "hyperflare_recipes/components/mega_attention_kernel/LICENSE.ds41",
+    "hyperflare_recipes/components/mega_attention_kernel/NOTICE",
+    "hyperflare_recipes/components/mega_attention_kernel/NOTICE.upstream",
+    "hyperflare_recipes/components/megamoe_kernel/LICENSE.vllm",
+    "hyperflare_recipes/recipes/deepseek41/assets/LICENSE",
+]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ignition[prepare]",
+]
+
+[project.scripts]
+ignition = "hyperflare_recipes.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest>=9,<10", "tiktoken>=0.12,<1"]
+api-test = ["pytest>=9,<10", "openai>=2,<3", "anthropic>=0.70,<1"]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv]
+# Pin Linux cuBLAS past cuda-toolkit's 13.4.1.3 constraint.
+override-dependencies = [
+    "nvidia-cublas==13.11.0.59; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+ignition = { git = "https://github.com/NVIDIA/hyperflare-inference.git", branch = "main" }
+flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", branch = "main" }
+
+[tool.setuptools.packages.find]
+include = ["hyperflare_recipes*"]
+
+[tool.setuptools.package-data]
+"hyperflare_recipes.components" = ["csrc/*.cu"]
+"hyperflare_recipes.components.mega_attention_kernel" = [
+    "LICENSE.ds41",
+    "NOTICE",
+    "NOTICE.upstream",
+    "csrc/*.cu",
+    "include/w1/*.cuh",
+    "include/w7/*.cuh",
+    "include/w8/*.cuh",
+]
+"hyperflare_recipes.components.megamoe_kernel" = ["LICENSE.vllm"]
+"hyperflare_recipes.components.sm103_router_kernel" = ["csrc/*.cu"]
+"hyperflare_recipes.components.sm103_swizzle_kernel" = ["csrc/*.cu", "csrc/*.cuh"]
+"hyperflare_recipes.components.tiered_moe_kernel" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.cpp"]
+"hyperflare_recipes.recipes.deepseek41" = ["assets/*"]
+"hyperflare_recipes.recipes.deepseek4" = ["assets/*"]
+"hyperflare_recipes.recipes.gemma4" = ["assets/*"]
+"hyperflare_recipes.recipes.kimi3" = ["assets/*"]
+"hyperflare_recipes.recipes.kimi31" = ["assets/*"]
+"hyperflare_recipes.recipes.glm53" = ["assets/*"]
+"hyperflare_recipes.recipes.glm54" = ["assets/*"]
+"hyperflare_recipes.recipes.ling33" = ["assets/*"]
+"hyperflare_recipes.components.sm103_mover_kernel" = ["mover_kernels.cu"]
+"hyperflare_recipes.components.sm103_nvfp4_csf_kernel" = ["nvfp4_csf_kernels.cu"]
+"hyperflare_recipes.components.sm103_inkling2_seams_kernel" = ["csrc/*.cu"]
+"hyperflare_recipes.recipes.inkling2_parallax.sm103_dspark_kernel" = ["dspark_kernels.cu"]
+"hyperflare_recipes.recipes.mimo_v2" = ["assets/*"]
+"hyperflare_recipes.recipes.nemotron_h" = ["assets/*"]
+"hyperflare_recipes.recipes.nemotron_parse" = ["assets/*"]
+"hyperflare_recipes.recipes.qwen38" = ["assets/*"]
+"hyperflare_recipes.recipes.qwen38_dense" = ["assets/*"]
+"hyperflare_recipes.recipes.step5" = ["assets/*"]
+"hyperflare_recipes.recipes.muse_glimmer" = ["assets/*"]
+"hyperflare_recipes.recipes.muse_spark" = ["assets/*"]
+"hyperflare_recipes.recipes.minimax_m3" = ["assets/*"]
+"hyperflare_recipes.recipes.ergo" = ["assets/*"]
+"hyperflare_recipes.recipes.ergo_parallax" = ["assets/*"]
+"hyperflare_recipes.recipes.mistral5" = ["assets/*"]
+"hyperflare_recipes.recipes.ovis_ocr3" = ["assets/*"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+pythonpath = ["."]

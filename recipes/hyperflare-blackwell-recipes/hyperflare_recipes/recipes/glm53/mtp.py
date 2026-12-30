@@ -1,0 +1,451 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Learned GLM draft layer and target-feedback cache absorption."""
+
+from copy import deepcopy
+from dataclasses import dataclass
+
+import torch
+import triton
+import triton.language as tl
+from b12x.attention.dsa_indexer import glm_pool
+from b12x.gemm.blockscaled import NVFP4LinearWeight
+from flashinfer.triton.norm import rms_norm, rms_norm_add_residual
+
+from hyperflare_recipes.components.collectives import (
+    PreparedAllReduce,
+    PreparedAllReduceRMSNorm,
+    PreparedGatherShards,
+)
+from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
+from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+
+from .indexer import IndexMetadata
+from .mla import MLAScratch, PreparedGlmMLA
+from .moe import MoeScratch, PreparedGlmMoe
+
+
+@dataclass(frozen=True)
+class MTPScratch:
+    """Draft-layer intermediates that serial draft and absorption passes can share."""
+
+    embedded: torch.Tensor
+    joined: torch.Tensor
+    residual: torch.Tensor
+    normalized: torch.Tensor
+    attention_output: torch.Tensor
+    mlp_output: torch.Tensor
+    hidden: torch.Tensor
+    attention: MLAScratch
+    moe: MoeScratch | None
+
+    @classmethod
+    def allocate(cls, tokens, world_size, blocks, mode, device, *, moe=True, context_ranks=1, remote=False):
+        def buffer(width):
+            return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
+        return cls(buffer(4096), buffer(8192), buffer(4096), buffer(4096), buffer(4096), buffer(4096), buffer(4096),
+                   MLAScratch.allocate(tokens, 64 // world_size, blocks, mode, device, context_ranks=context_ranks,
+                                       remote=remote),
+                   MoeScratch.allocate(tokens, world_size, device) if moe else None)
+
+    @classmethod
+    def absorbing(cls, decoder):
+        """Views of decoder prefill scratch for cache absorption, which runs after the target prefill.
+
+        Absorption reads only its own metadata and the separately owned target feedback, so the
+        decoder's intermediates are dead by then. It writes no attention, MLP or hidden outputs.
+        """
+        tokens = decoder.embedding.shape[0]
+        joined = decoder.residual.view(-1)[:tokens * 8192].view(tokens, 8192)
+        return cls(decoder.embedding, joined, decoder.attention_output, decoder.mlp_output,
+                   decoder.attention_output, decoder.mlp_output, decoder.embedding, decoder.mla, None)
+
+    def rows(self, tokens, mode):
+        if type(tokens) is not int or not 0 < tokens <= self.hidden.shape[0]:
+            raise ValueError("GLM draft rows exceed scratch capacity")
+        views = {name: getattr(self, name)[:tokens] for name in (
+            "embedded", "joined", "residual", "normalized", "attention_output", "mlp_output", "hidden")}
+        return MTPScratch(**views, attention=self.attention.rows(tokens, mode),
+                          moe=None if self.moe is None else self.moe.rows(tokens))
+
+
+@triton.jit
+def _draft_metadata(Lengths, Starts, Slots, Tokens, Hidden, Tables, StateRows, Rank, TokenIds, HiddenOut, Output,
+                    NumTokens, QueryStart, StateSlots, Requests, Positions, BlockTable, TokenSlots,
+                    token_stride_row, token_stride_column, hidden_stride_row, hidden_stride_column,
+                    table_rows, state_stride, blocks,
+                    REQUESTS: tl.constexpr, REQUEST_BLOCK: tl.constexpr, CAPACITY: tl.constexpr, ROWS: tl.constexpr,
+                    SLOT_LIMIT: tl.constexpr, WORLD: tl.constexpr, HIDDEN: tl.constexpr, COLUMN_BLOCK: tl.constexpr):
+    # Programs below ROWS place one draft row: its request, source token and hidden state, position and cache
+    # slot. Later programs fill one request's output index, state slot, query start and page table.
+    program = tl.program_id(0)
+    request = tl.arange(0, REQUEST_BLOCK)
+    lengths = tl.load(Lengths + request, mask=request < REQUESTS, other=0)
+    ends = tl.cumsum(lengths, 0)
+    total = tl.sum(lengths, 0)
+    if program < ROWS:
+        row = tl.minimum(tl.sum(((program >= ends) & (request < REQUESTS)).to(tl.int32), 0), REQUESTS - 1)
+        row_length = tl.sum(tl.where(request == row, lengths, 0), 0)
+        begin = tl.sum(tl.where(request == row, ends, 0), 0) - row_length
+        local = program - begin
+        active = (program < total) & (row_length > 0)
+        source_row = tl.minimum(tl.maximum(row * CAPACITY + local, 0), SLOT_LIMIT - 1)
+        source_request, source_column = source_row // CAPACITY, source_row % CAPACITY
+        token = tl.load(Tokens + source_request * token_stride_row + source_column * token_stride_column)
+        tl.store(TokenIds + program, token)
+        channel = tl.arange(0, HIDDEN)
+        value = tl.load(Hidden + source_request * hidden_stride_row + source_column * hidden_stride_column + channel)
+        tl.store(HiddenOut + program * HIDDEN + channel, tl.where(active, value, 0.).to(value.dtype))
+        tl.store(Requests + program, tl.where(active, row, 0).to(tl.int32))
+        position = tl.load(Starts + row) + local
+        tl.store(Positions + program, tl.where(active, position, -1))
+        owner = (position // 4) % WORLD
+        index = (position // (4 * WORLD)) * 4 + position % 4
+        column = tl.minimum(tl.maximum(index // 256, 0), blocks - 1)
+        slot_row = tl.minimum(tl.maximum(tl.load(Slots + row), 0), table_rows - 1)
+        page = tl.load(Tables + slot_row * blocks + column).to(tl.int64)
+        live = active & (position >= 0) & (page >= 0)
+        if WORLD > 1:
+            live &= owner == tl.load(Rank)
+        tl.store(TokenSlots + program, tl.where(live, page * 256 + index % 256, -1))
+    else:
+        r = program - ROWS
+        length = tl.sum(tl.where(request == r, lengths, 0), 0)
+        end = tl.sum(tl.where(request == r, ends, 0), 0)
+        tl.store(Output + r, tl.minimum(tl.maximum(end - 1, 0), ROWS - 1))
+        slot_row = tl.minimum(tl.maximum(tl.load(Slots + r), 0), table_rows - 1)
+        state = tl.load(StateRows + slot_row * state_stride)
+        tl.store(StateSlots + r, tl.where(length > 0, state, -1))
+        tl.store(QueryStart + 1 + r, end.to(tl.int32))
+        if r == 0:
+            tl.store(QueryStart, 0)
+            tl.store(NumTokens, total.to(tl.int32))
+        for start in tl.range(0, blocks, COLUMN_BLOCK):
+            offsets = start + tl.arange(0, COLUMN_BLOCK)
+            inside = offsets < blocks
+            values = tl.load(Tables + slot_row * blocks + offsets, mask=inside)
+            tl.store(BlockTable + r * blocks + offsets, values, mask=inside)
+
+
+@dataclass(init=False)
+class DraftMetadata:
+    shards: object
+    indexed: IndexMetadata
+    token_ids: torch.Tensor
+    hidden: torch.Tensor
+    indices: torch.Tensor
+    output_indices: torch.Tensor
+    num_tokens: torch.Tensor
+
+    def __init__(self, tokens, rows, blocks, device, *, shards=None, hidden=None):
+        from .dcp import ContextShards
+
+        self.shards = ContextShards() if shards is None else shards
+        self.indexed = IndexMetadata.allocate(tokens, rows, blocks, device)
+        self.token_ids = torch.zeros(tokens, dtype=torch.int64, device=device)
+        if hidden is None:
+            hidden = torch.zeros((tokens, 4096), dtype=torch.bfloat16, device=device)
+        if (hidden.shape != (tokens, 4096) or hidden.dtype != torch.bfloat16
+                or hidden.device != self.token_ids.device or not hidden.is_contiguous()):
+            raise ValueError("GLM draft hidden storage must be contiguous BF16 [tokens, 4096] on the metadata device")
+        self.hidden = hidden
+        self.indices = torch.arange(tokens, device=device)
+        self.output_indices = torch.zeros(rows, dtype=torch.int64, device=device)
+        self.num_tokens = torch.zeros(1, dtype=torch.int32, device=device)
+
+    @classmethod
+    def pack(cls, slots, lengths, starts, tokens, hidden, tables, *, capacity, state_rows, shards=None):
+        metadata = cls(lengths.numel() * capacity, lengths.numel(), tables.shape[1], tokens.device, shards=shards)
+        metadata.set(slots, lengths, starts, tokens, hidden, tables, capacity=capacity, state_rows=state_rows)
+        return metadata
+
+    def set(self, slots, lengths, starts, tokens, hidden, tables, *, capacity, state_rows):
+        """Place each request's draft rows in one kernel: tokens, hidden states, positions, slots and tables."""
+        from .dcp import _launch
+
+        if self.token_ids.device.type != "cuda":
+            return self.set_reference(slots, lengths, starts, tokens, hidden, tables, capacity=capacity,
+                                      state_rows=state_rows)
+        m = self.indexed
+        requests, rows = lengths.numel(), self.indices.numel()
+        tokens = tokens.reshape(requests, -1)
+        hidden = hidden.reshape(requests, -1, 4096)
+        if (tokens.shape[1] != capacity or hidden.shape[1] != capacity or m.block_table.shape != (requests, tables.shape[1])
+                or rows != requests * capacity or tables.stride(1) != 1 or hidden.stride(2) != 1):
+            raise ValueError("draft metadata requires [requests, capacity] tokens, hidden states and page tables")
+        rank = self.shards.index if self.shards.world > 1 else self.output_indices
+        _launch(_draft_metadata, (rows + requests,), (lengths, starts, slots, tokens, hidden, tables, state_rows,
+                rank, self.token_ids, self.hidden, self.output_indices, self.num_tokens, m.query_start_loc,
+                m.state_slots, m.requests, m.positions, m.block_table, m.token_slots, tokens.stride(0),
+                tokens.stride(1), hidden.stride(0), hidden.stride(1), tables.shape[0], state_rows.stride(0),
+                tables.shape[1]), REQUESTS=requests, REQUEST_BLOCK=triton.next_power_of_2(requests), CAPACITY=capacity, ROWS=rows,
+                SLOT_LIMIT=requests * capacity, WORLD=self.shards.world, HIDDEN=4096, COLUMN_BLOCK=1024, num_warps=4)
+
+    def set_reference(self, slots, lengths, starts, tokens, hidden, tables, *, capacity, state_rows):
+        m = self.indexed
+        ends = lengths.cumsum(0)
+        begins = ends - lengths
+        self.output_indices.copy_((ends - 1).clamp(0, self.indices.numel() - 1))
+        row = (self.indices[:, None] >= ends[None]).sum(1).clamp_max(lengths.numel() - 1)
+        local = self.indices - begins[row]
+        active = (self.indices < ends[-1]) & (lengths[row] > 0)
+        source = (row * capacity + local).clamp(0, tokens.numel() - 1)
+        self.token_ids.copy_(tokens.reshape(-1)[source])
+        self.hidden.copy_(hidden.reshape(-1, 4096)[source])
+        self.hidden.masked_fill_(~active[:, None], 0)
+        self.num_tokens.copy_(ends[-1:])
+        m.query_start_loc[0].zero_()
+        m.query_start_loc[1:].copy_(ends)
+        m.state_slots.copy_(torch.where(lengths > 0, state_rows[slots.long().clamp(0, tables.shape[0] - 1), 0], -1))
+        m.requests.copy_(torch.where(active, row, 0))
+        position = starts[row] + local
+        m.positions.copy_(torch.where(active, position, -1))
+        m.block_table.copy_(tables[slots.long().clamp(0, tables.shape[0] - 1)])
+        m.token_slots.copy_(torch.where(active, self.shards.token_slots(position, m.block_table[row]), -1))
+
+
+@triton.jit
+def _draft_input_norm(Embedded, Hidden, Positions, ENorm, HNorm, Joined, EPS: tl.constexpr):
+    row = tl.program_id(0)
+    half = tl.program_id(1)
+    cols = tl.arange(0, 4096)
+    offsets = row * 4096 + cols
+    if half == 0:
+        x = tl.load(Embedded + offsets, mask=tl.load(Positions + row) != 0, other=0.).to(tl.float32)
+        weight = tl.load(ENorm + cols).to(tl.float32)
+    else:
+        x = tl.load(Hidden + offsets).to(tl.float32)
+        weight = tl.load(HNorm + cols).to(tl.float32)
+    # Each half has independent FP32 statistics. GLM rounds before applying the gain.
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / 4096 + EPS)
+    normalized = (x * inv_rms).to(tl.bfloat16).to(tl.float32)
+    tl.store(Joined + row * 8192 + half * 4096 + cols, normalized * weight)
+
+
+def _draft_inputs(embedded, hidden, positions, weights, eps, *, fused):
+    joined = embedded.new_empty((embedded.shape[0], 8192))
+    if fused:
+        from .dcp import _launch
+
+        _launch(_draft_input_norm, (embedded.shape[0], 2),
+                (embedded, hidden, positions, weights["enorm"], weights["hnorm"], joined),
+                EPS=eps, num_warps=16)
+    else:
+        embedded = embedded.masked_fill((positions == 0)[:, None], 0)
+        rms_norm(embedded, weights["enorm"], joined[:, :4096], eps, round_before_weight=True)
+        rms_norm(hidden, weights["hnorm"], joined[:, 4096:], eps, round_before_weight=True)
+    return joined
+
+
+class PreparedMTP:
+    """Shared embedding, normalized feedback, MLA, residual MoE and shared head.
+
+    Cache absorption stops after input normalization, latent KV and C4 writes.
+    The target's normalized output and the next token occupy the preceding
+    target position in the draft cache. Position zero masks the token embedding.
+    """
+
+    def __init__(self, weights, state, metadata, *, mode, session, name, workspace,
+                 runtime, vocabulary_runtime, coordinator, cache_only=False, max_cache_pages=None, scratch=None,
+                 context=None, row_shard_runtime=None, vocabulary_parallel=False):
+        from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextAttention, Glm5NextTextMoE
+
+        config = deepcopy(weights.tree.config.text_config)
+        config.indexer_types = [*config.indexer_types, "full"]
+        with torch.device("meta"):
+            attention = Glm5NextTextAttention(config, 45).eval()
+            moe = Glm5NextTextMoE(config).eval()
+        self.metadata, self.weights, self.cache_only = metadata, weights.mtp, cache_only
+        if getattr(getattr(weights.mtp, "mlp", None), "trellismx_release", None) is not None:
+            from .weights import MoEWeights
+
+            # Layer 45's sidecars are shape-identical to the routed layers': its draft MoE must
+            # cover the same experts and the same rank's intermediate slice as the target.
+            target = next((layer.mlp for layer in reversed(weights.layers)
+                           if isinstance(layer.mlp, MoEWeights)), None)
+            if (target is None or target.trellismx_release is None
+                    or (target.experts.num_experts, target.experts.hidden_size,
+                        target.experts.intermediate_size)
+                    != (weights.mtp.mlp.experts.num_experts, weights.mtp.mlp.experts.hidden_size,
+                        weights.mtp.mlp.experts.intermediate_size)):
+                raise ValueError("GLM TrellisMX draft layer 45 must match the target's routed expert geometry")
+        self.eps = config.rms_norm_eps
+        rows, device = metadata.token_ids.numel(), metadata.hidden.device
+        self.fused_input_norm = (mode == "decode" and rows <= 8 and device.type == "cuda"
+                                 and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)))
+        def buffer(*shape):
+            return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+        if scratch is None:
+            scratch = MTPScratch.allocate(rows, weights.shard.world_size, metadata.indexed.block_table.shape[1],
+                                          mode, device, moe=not cache_only,
+                                          context_ranks=1 if context is None else context.shards.world,
+                                          remote=context is not None and context.remote)
+        self.embedded, self.joined = scratch.embedded, scratch.joined
+        self.residual, self.normalized = scratch.residual, scratch.normalized
+        self.attention_output, self.mlp_output = scratch.attention_output, scratch.mlp_output
+        self.hidden = scratch.hidden
+        world = weights.shard.world_size
+        self.row_shard = False
+        self.shard_rows = rows
+        self.shard_qkv_a_proj = self.shard_gate_proj = self.cache_gather = None
+        if cache_only and row_shard_runtime is not None and world > 1 and rows % world == 0:
+            s_rows = rows // world
+            cache_sh = buffer(s_rows, 768)
+            cache_full = buffer(rows, 768)
+            if PreparedGatherShards.fits(row_shard_runtime, cache_sh, cache_full):
+                self.row_shard = True
+                self.shard_rows = s_rows
+                self.cache_gather = PreparedGatherShards(cache_sh, cache_full,
+                    runtime=row_shard_runtime, coordinator=coordinator, session=session,
+                    name=f"{name}.cache_gather")
+        s_rows = self.shard_rows
+        self.embedding = PreparedEmbedding(weights.tree.model.language_model.embed_tokens.weight,
+            metadata.token_ids[:s_rows], self.embedded[:s_rows], num_rows=metadata.num_tokens,
+            session=session, name=f"{name}.embedding")
+        eh_proj = weights.mtp.tensors["eh_proj"]
+        eh_activation_mode = (
+            "a16" if isinstance(eh_proj, NVFP4LinearWeight) and getattr(eh_proj, "activation_global_scale", None) is None
+            else "auto"
+        )
+        self.projection = prepare_projection(self.joined[:s_rows], eh_proj,
+            self.residual[:s_rows], session=session, name=f"{name}.eh_proj",
+            activation_mode=eh_activation_mode, workspace=workspace)
+        if self.row_shard:
+            self.shard_qkv_a_proj = prepare_projection(self.normalized[:s_rows],
+                weights.mtp.attention["qkv_a_proj"], scratch.attention.projected_input[:s_rows],
+                session=session, name=f"{name}.shard_qkv_a_proj", workspace=workspace, activation_mode="auto",
+                staging=scratch.attention.output[:s_rows])
+            self.shard_gate_proj = UnquantizedProjection(self.normalized[:s_rows],
+                weights.mtp.attention["indexer.index_kpool_compress_gate"],
+                scratch.attention.index.gate[:s_rows], session=session, name=f"{name}.shard_gate")
+        self.attention = PreparedGlmMLA(attention, weights.mtp.attention, self.normalized, scratch.attention,
+            state, metadata.indexed, mode=mode, session=session, name=f"{name}.mla", workspace=workspace,
+            max_cache_pages=max_cache_pages, context=context)
+        if not cache_only:
+            self.fused_attention_reduce = PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
+            if self.fused_attention_reduce:
+                self.attention_reduce = PreparedAllReduceRMSNorm(scratch.attention.output, self.residual,
+                    weights.mtp.tensors["post_attention_layernorm"], self.normalized,
+                    eps=self.eps, runtime=runtime, coordinator=coordinator, session=session,
+                    name=f"{name}.attention_reduce_norm")
+            else:
+                self.attention_reduce = PreparedAllReduce(scratch.attention.output, self.attention_output,
+                    runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.attention_reduce")
+            self.moe = PreparedGlmMoe(moe, self.normalized, weights.mtp.mlp,
+                scratch.moe, session=session, name=f"{name}.moe", workspace=workspace,
+                num_valid_tokens=metadata.num_tokens)
+            self.fused_mlp_reduce = PreparedAllReduceRMSNorm.fits(runtime, scratch.moe.routed)
+            if self.fused_mlp_reduce:
+                self.mlp_reduce = PreparedAllReduceRMSNorm(scratch.moe.routed, self.residual,
+                    weights.mtp.tensors["shared_head.norm"], self.hidden,
+                    eps=self.eps, runtime=runtime, coordinator=coordinator, session=session,
+                    name=f"{name}.mlp_reduce_norm", input_addend=scratch.moe.shared.output)
+            else:
+                self.mlp_reduce = PreparedAllReduce(scratch.moe.routed, self.mlp_output,
+                    runtime=runtime, coordinator=coordinator, session=session, name=f"{name}.mlp_reduce",
+                    has_addend=True)
+            if hasattr(self.moe, "set_schedule_combine_output"):
+                self.moe.set_schedule_combine_output(
+                    session,
+                    combine_output=not (
+                        self.fused_mlp_reduce or getattr(self.mlp_reduce, "fused_addend", False)
+                    ),
+                )
+            self.local_logits = buffer(rows, 154880 // weights.shard.world_size)
+            self.logits = self.local_logits if vocabulary_parallel else buffer(rows, 154880)
+            head = weights.mtp.draft_head if weights.mtp.draft_head is not None else weights.head
+            self.head = PreparedVocabularyProjection(self.hidden, head,
+                self.local_logits, self.logits, gather=not vocabulary_parallel,
+                runtime=vocabulary_runtime, coordinator=coordinator,
+                session=session, name=f"{name}.lm_head", workspace=workspace)
+
+    def rebind_pages(self):
+        self.attention.rebind_pages()
+
+    def functional(self, *, session):
+        self.embedding.functional(session=session, dynamic_inputs=True)
+        self.projection.functional(session=session)
+        if self.shard_qkv_a_proj is not None:
+            self.shard_qkv_a_proj.functional(session=session)
+        if self.shard_gate_proj is not None:
+            self.shard_gate_proj.functional(session=session)
+        if self.cache_gather is not None:
+            self.cache_gather.functional(session=session)
+        self.attention.functional(session=session)
+        if not self.cache_only:
+            self.attention_reduce.functional(session=session)
+            self.moe.functional(session=session)
+            self.mlp_reduce.functional(session=session)
+            self.head.functional(session=session)
+            self.local_logits = self.logits = None
+        self.metadata = self.embedded = self.joined = self.residual = self.normalized = None
+        self.attention_output = self.mlp_output = self.hidden = None
+        return self
+
+    def __call__(self, metadata):
+        w, m = self.weights.tensors, metadata
+        embedded = self.embedding(token_ids=m.token_ids, num_rows=m.num_tokens)
+        joined = _draft_inputs(embedded, m.hidden, m.indexed.positions, w, self.eps, fused=self.fused_input_norm)
+        residual = self.projection(joined)
+        normalized = torch.empty_like(residual)
+        rms_norm(residual, w["input_layernorm"], normalized, self.eps, round_before_weight=True)
+        if self.cache_only:
+            a = self.attention
+            projected = a.projections["qkv_a_proj"](normalized)
+            latent = torch.empty((embedded.shape[0], 512), dtype=embedded.dtype, device=embedded.device)
+            rms_norm(projected[:, 1536:2048], a.module.kv_a_layernorm.weight, latent,
+                self.eps, round_before_weight=True)
+            a.writer(latent, m.indexed.token_slots)
+            index = a.indexer
+            key = index.module.k_norm(projected[:, 2048:2176])
+            gate = index.gate_projection(normalized)
+            glm_pool.update_pools(index.cache, index.state.tail, m.indexed.state_slots,
+                m.indexed.query_start_loc, key, gate, index.ape, m.indexed.token_slots,
+                m.indexed.positions, plan=index.pool_plan)
+            return
+        if getattr(self, "fused_attention_reduce", False):
+            normalized = self.attention_reduce(self.attention(normalized, m.indexed), residual)
+        else:
+            attended = self.attention_reduce(self.attention(normalized, m.indexed))
+            rms_norm_add_residual(attended, residual, w["post_attention_layernorm"], self.eps, x_out=normalized)
+        if getattr(self, "fused_mlp_reduce", False):
+            routed, shared = self.moe(normalized, num_valid_tokens=m.num_tokens, combine_output=False)
+            hidden = self.mlp_reduce(routed, residual, input_addend=shared)
+        elif getattr(self.mlp_reduce, "fused_addend", False):
+            routed, shared = self.moe(normalized, num_valid_tokens=m.num_tokens, combine_output=False)
+            mlp = self.mlp_reduce(routed, addend=shared)
+            hidden = torch.empty_like(normalized)
+            rms_norm_add_residual(mlp, residual, w["shared_head.norm"], self.eps, x_out=hidden)
+        else:
+            mlp = self.mlp_reduce(self.moe(normalized, num_valid_tokens=m.num_tokens))
+            hidden = torch.empty_like(normalized)
+            rms_norm_add_residual(mlp, residual, w["shared_head.norm"], self.eps, x_out=hidden)
+        return hidden, self.head(hidden)
+
+    def absorb_sharded(self, indexed, token_ids_sh, positions_sh, hidden_sh, num_tokens_sh):
+        """Run row-sharded MTP cache absorption across TP ranks and gather only the 768-col cache payload."""
+        w = self.weights.tensors
+        a = self.attention
+        index = a.indexer
+        rows = token_ids_sh.shape[0]
+        device = token_ids_sh.device
+        embedded = self.embedding(token_ids=token_ids_sh, num_rows=num_tokens_sh)
+        joined = _draft_inputs(embedded, hidden_sh, positions_sh, w, self.eps, fused=False)
+        residual = self.projection(joined)
+        normalized = torch.empty_like(residual)
+        rms_norm(residual, w["input_layernorm"], normalized, self.eps, round_before_weight=True)
+        projected = self.shard_qkv_a_proj(normalized)
+        cache_sh = torch.empty((rows, 768), dtype=embedded.dtype, device=device)
+        rms_norm(projected[:, 1536:2048], a.module.kv_a_layernorm.weight, cache_sh[:, :512],
+            self.eps, round_before_weight=True)
+        cache_sh[:, 512:640].copy_(index.module.k_norm(projected[:, 2048:2176]))
+        cache_sh[:, 640:768].copy_(self.shard_gate_proj(normalized))
+        cache_all = self.cache_gather(cache_sh)
+        a.writer(cache_all[:, :512].contiguous(), indexed.token_slots)
+        glm_pool.update_pools(index.cache, index.state.tail, indexed.state_slots,
+            indexed.query_start_loc, cache_all[:, 512:640].contiguous(),
+            cache_all[:, 640:768].contiguous(), index.ape, indexed.token_slots,
+            indexed.positions, plan=index.pool_plan)
