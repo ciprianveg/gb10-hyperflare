@@ -29,8 +29,19 @@ checkpoint, and it supports the model's image input.
 
 ## Performance
 
-No performance figures are published for this core. This card makes no speed or
-quality claims; measured results will be added here in a later revision.
+Measured by the publisher on four GB10 nodes with the core in this repository,
+one request at a time, with draft tokens set to 7. Each figure is from a single
+run and is indicative, not a guaranteed result.
+
+| Workload | Speed |
+|---|---|
+| Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 81 tokens/s |
+| Prose generation | about 60 tokens/s |
+| Prefill of a 16,384-token prompt | about 3,750 tokens/s |
+
+With reasoning left on, output tokens are mostly reasoning text; see
+[Sampling is fixed in this core](#sampling-is-fixed-in-this-core) for how to
+turn reasoning off.
 
 ## What is in this core
 
