@@ -42,7 +42,20 @@ its generation was 66 completion tokens, so no sustained tg rate is reported.
 
 **Coding / game-bench:** **58.08 tok/s** at C=1 (Snake-game prompt,
 `temperature=0`, `reasoning_effort=low`, `max_tokens=2000`; 1,702 completion
-tokens, 29.3 s wall). C=4 aggregate: **116.07 tok/s**.
+tokens, 29.3 s wall).
+
+At C=4 (four concurrent copies of the same prompt), two measures differ:
+
+| C=4 run | whole-run average | sum of each stream's own rate |
+|---|---:|---:|
+| earlier run, previous binary | 116.07 tok/s | — |
+| repeat 1, current binary | 100.8 tok/s | 123.1 tok/s |
+| repeat 2, current binary | 104.2 tok/s | 122.3 tok/s |
+
+The whole-run average also counts the time after some streams have finished
+while others are still generating. Summing each stream's own decode rate
+gives 122–123 tok/s; the instantaneous peak observed was **154 tok/s**.
+The repeats used `temperature=0`, `reasoning_effort=low`, `max_tokens=5000`.
 
 A repeat on the current runtime binary with `max_tokens=4000` measured
 **58.62 tok/s** at C=1 (same prompt, `temperature=0`, `reasoning_effort=low`;
@@ -148,12 +161,14 @@ key fingerprint for review on first load. Accept it once on each node.
 ## RoCE rails
 
 The published core was exported on a **dual-rail** fabric (`hca_count=2`) and requires
-two configured HCAs per host. If the host does not autodiscover the intended devices,
+two configured HCAs per host. All speeds above were measured on two 100 Gbit rails
+(`rocep1s0f1`, `roceP2p1s0f0`). On a single 200 Gbit rail, set the HCAs to
+`rocep1s0f1,roceP2p1s0f1` instead. If the host does not autodiscover the intended devices,
 select them per host in `~/.config/flare/config.toml`:
 
 ```toml
 [roce]
-devices = ["<hca-a>", "<hca-b>"]
+devices = ["rocep1s0f1", "roceP2p1s0f0"]  # dual 100 Gbit rails; single 200 Gbit rail: ["rocep1s0f1", "roceP2p1s0f1"]
 ```
 
 Every rank must make the same rail-count choice. Changing the rail count requires
