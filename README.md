@@ -53,9 +53,12 @@ request: `temperature` 1.0, `top_p` 1.0, `min_p` 0.005. A request may still send
 `temperature` or `top_p`, but the values are ignored. In particular
 `temperature: 0` does **not** produce greedy output on this core.
 
-`reasoning_effort` is accepted but has no effect: this model's front end defines a
-single effort level. The model always reasons before answering; reasoning text is
-returned as `reasoning_content` and counted in `completion_tokens`.
+`reasoning_effort` is honoured. Sending `none`, or `enable_thinking: false`, turns
+reasoning off and `minimal` shortens it. Sending `high` or `low` gave the same
+result as omitting it.
+Sending `thinking: {"type": "disabled"}` has no effect. Unless reasoning is turned
+off, the model reasons before answering; reasoning text is returned as
+`reasoning_content` and counted in `completion_tokens`.
 
 ## Runtime binary
 
