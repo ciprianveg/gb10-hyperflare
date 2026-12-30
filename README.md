@@ -19,6 +19,8 @@ pipeline_tag: text-generation
 
 # GLM-5.4-MXFP4-FP8 — Flare runtime for 8x DGX Spark GB10 (TP8 over RoCE)
 
+> **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
+
 GLM-5.4-MXFP4-FP8 prepared as a Flare runtime core for an 8-node NVIDIA DGX Spark
 (GB10 / SM121) cluster serving tensor-parallel 8 over the RoCE fabric. The core includes
 the DFlash2 speculative drafter and native multimodal vision/video support.
