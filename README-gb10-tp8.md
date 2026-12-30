@@ -25,8 +25,30 @@ the DFlash2 speculative drafter and native multimodal vision/video support.
 
 ## Performance
 
-Speed benchmarks will be published in a follow-up update. The core provides a
-**~1.2M-token KV context pool** with max concurrency **4 streams**.
+Measured with llama-benchy 0.4.0 (latency mode, C=1, 1,024-token generations).
+The core provides a **~1.2M-token KV context pool** with max concurrency **4 streams**.
+
+| prompt tokens | TTFT | pp t/s | tg t/s | peak tg t/s |
+|---:|---:|---:|---:|---:|
+| 4,096 | 3.29 s | 1245.7 | 40.62 | 41.0 |
+| 64,000 | 58.77 s | 1089.2 | 39.96 | 40.0 |
+| 100,000 | 90.14 s | 1109.4 | 42.45 | 43.0 |
+| 200,000 | 185.29 s | 1079.5 | 36.52 | 37.0 |
+| 300,000 | 288.91 s | 1038.4 | 36.41 | 37.0 |
+| 400,070 (NIAH) | 367.06 s | 1089.8 | — | — |
+
+The 400k row is the needle-in-a-haystack test (`BLUE-HERON-7429`, cached=0, PASS);
+its generation was 66 completion tokens, so no sustained tg rate is reported.
+
+**Coding / game-bench:** **58.08 tok/s** at C=1 (Snake-game prompt,
+`temperature=0`, `reasoning_effort=low`, `max_tokens=2000`; 1,702 completion
+tokens, 29.3 s wall). C=4 aggregate: **116.07 tok/s**.
+
+### Game-bench prompt
+
+```text
+Create a complete, playable Snake game in a single HTML file using JavaScript and the canvas API. Include score tracking, increasing speed, and game-over handling. Write the full code.
+```
 
 ## Runtime binary
 
