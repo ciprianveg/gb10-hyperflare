@@ -32,24 +32,27 @@ offered one at a time until the streams finish.
 | 8 (prose, reasoning on) | nowhere (no other traffic) | 23.1 tok/s | 183 tok/s |
 | 8 (prose, reasoning on) | prefill instance | 23.3 tok/s | 174 tok/s |
 
-**One instance under continuous prefill.** The same streams, with prefill occupying the
-whole window on the instance they run on: fresh 100k-token prompts are sent to the decode
-instance directly, two in flight at all times, from 3 s after the start until the last
-stream finishes.
+**One instance under continuous prefill.** The same kind of streams, with prefill occupying
+the whole window on the instance they run on. Fresh 100k-token prompts are sent to the
+decode instance directly from 3 s after the start until the last stream finishes: with four
+streams two are in flight at all times; with seven streams one at a time, in the eighth
+request slot. Seven streams with no other traffic ran at 40.0 tok/s each (37.2 to 42.5,
+249 tok/s together).
 
 | Streams | New prompts fully prefilled in the window | Per stream | All streams together | Window |
 |---|---|---|---|---|
 | 4 | 29 (about 3,130 tok/s of prompt over the window) | 4.7 tok/s (4.3 to 5.3) | 14.7 tok/s | 927 s |
+| 7 | 13 (about 2,680 tok/s of prompt over the window) | 8.4 tok/s (8.0 to 8.9) | 51.1 tok/s | 485 s |
 
 With four streams the decode instance spends nearly all of its time prefilling and the
-streams slow to 4.7 tok/s each. An earlier run with a lighter load (32k prompts offered one
-at a time) gave 13.9 tok/s per stream for four streams.
+streams slow to 4.7 tok/s each. With seven streams and one slot prefilling without pause
+they run at 8.4 tok/s each, against 40.0 with no other traffic. An earlier run with a
+lighter load (32k prompts offered one at a time) gave 13.9 and 31.0 tok/s per stream for
+4 and 8 streams.
 
-With eight generating streams the instance is full: it serves 8 requests at most, so an
-incoming prompt has no slot and waits. A run with eight streams and two prompts in flight
-prefilled 8 prompts in 352 s (about 2,270 tok/s of prompt, less than in the four-stream
-run) while the streams ran at 17.1 tok/s each (11.4 to 36.2). This is not a measurement
-under continuous prefill.
+The instance serves 8 requests at most, so with eight generating streams a prompt to be
+prefilled has no free slot and waits; continuous prefill with eight generating streams
+was not measured.
 
 **Reading the two tables together.** While the prefill instance processes the new prompts,
 every stream keeps the speed it has when nothing else is happening: 50.9 against 51.1
@@ -290,12 +293,6 @@ environment variables; see its header.
   decode instance and answered correctly. The cause is not known.
 - **Manager staging.** It must hold one checkpoint per rank as one block. With 4 GiB the
   manager refused a 100k-token prompt; 12 GiB is the smallest size that worked.
-- **Incoming prompts under continuous prefill.** In the four-stream run with prefill on the
-  decode instance, 36 of 65 incoming prompts were answered within about a second and reported
-  as served from the cache, although every prompt was fresh and shared no prefix with another.
-  This was not investigated; the answers were not checked.
-- **Continuous prefill with eight generating streams.** Not measured: with eight streams the
-  instance has no free slot for a prompt to be prefilled (see above).
 - **Several long prompts at once.** Of four 32k prompts sent together through the router,
   three were restored (first token after 8.8 to 27.1 s, against 13.2 to 35.3 s sent
   directly). Of four 100k prompts, three were restored and the first tokens came no

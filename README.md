@@ -39,8 +39,9 @@ Both modes serve the same API address and enforce the same API key.
 Streams that are generating keep their speed while new long prompts are prefilled on the
 other instance. Each row is one run (2026-12-31, NemoChonk-Flash-422B-A24B core, 4,000
 tokens of code per stream, reasoning off). The first six rows were measured with new
-32k-token prompts offered one at a time; the last one with fresh 100k-token prompts sent to the decode instance directly, two in flight
-for the whole window, so that prefill occupies it continuously (tokens of code per stream, reasoning off). The first six rows were measured with new
+32k-token prompts offered one at a time; the last two with fresh 100k-token prompts sent to the decode instance directly for the whole
+window, so that prefill occupies it continuously (with seven streams, one at a time in the
+eighth request slot; seven streams with no other traffic ran at 40.0 tok/s per stream) (tokens of code per stream, reasoning off). The first six rows were measured with new
 32k-token prompts offered one at a time; the last two with fresh 100k-token prompts sent
 to the decode instance directly, two in flight for the whole window, so that prefill
 occupies it continuously:
@@ -50,13 +51,14 @@ occupies it continuously:
 | 4 | code, reasoning off | nowhere | 51.1 tok/s | 189 tok/s |
 | 4 | code, reasoning off | prefill instance | 50.9 tok/s | 191 tok/s |
 | 4 | code, reasoning off | decode instance, continuous prefill | 4.7 tok/s | 14.7 tok/s |
+| 7 | code, reasoning off | decode instance, continuous prefill in the eighth slot | 8.4 tok/s | 51 tok/s |
 | 8 | code, reasoning off | nowhere | 39.7 tok/s | 265 tok/s |
 | 8 | code, reasoning off | prefill instance | 38.7 tok/s | 273 tok/s |
 | 8 | prose, reasoning on | prefill instance | 23.3 tok/s | 174 tok/s |
 
 With one instance, new prompts are prefilled on the same instance as the generating
-streams and slow them down: four streams run at 4.7 tok/s per stream while the instance
-prefills continuously.
+streams and slow them down while the instance prefills continuously: to 4.7 tok/s per
+stream for four streams and to 8.4 for seven, which ran at 40.0 with no other traffic.
 With two instances they are computed elsewhere and handed over, so the generating streams
 run close to the speed they have with no other traffic. The guide states the loads of the
 two measurements and a single run that gave a lower figure. A single request on an idle
