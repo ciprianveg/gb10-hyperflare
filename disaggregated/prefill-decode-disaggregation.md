@@ -83,9 +83,10 @@ of a single instance (about 3,600 tokens/s for this core). The gain is that this
 no longer interrupts generation. Benchmarks that send one request at a time (RigMark,
 for example) therefore show the same results as in normal mode.
 
-**It costs a little capacity on the decode instance.** The cache store reduces its KV
-pool from 5,169,152 to 4,964,352 tokens per rank (3.8%) and changes neither generation
-speed nor prefill speed (measured: 47.0 against 46.8 tok/s for one stream, equal prefill
+**It costs nothing on the decode instance.** Started with the pool only, as in this
+guide, the decode instance keeps a KV pool of 4.97 million tokens per rank, the same as
+with a disk cache (4.96 million), and changes neither generation speed nor prefill speed
+(measured with the disk cache: 47.0 against 46.8 tok/s for one stream, equal prefill
 times).
 
 ## How it works
@@ -97,16 +98,18 @@ things that the runtime already provides, plus a small router.
 prompt as a checkpoint in GPU memory, taken at the end of the prompt. If the same prompt
 arrives again, the checkpoint is restored and only the new tokens are computed.
 
-**2. Handover to a second instance.** With the cache store enabled, each instance also
-writes its checkpoints to a directory on the local disk of every rank node and registers
-them with a **pool manager** (the `selene` program of the Flare source tree). When the
+**2. Handover to a second instance.** The prefill instance also writes its checkpoints to
+a directory on the local disk of every rank node and registers them with a **pool
+manager** (the `selene` program of the Flare source tree). When the
 decode instance receives a prompt it does not have, it looks the prompt up in the pool,
 and the instance that holds the checkpoint sends it over the network. The decode instance
 then restores it instead of computing the prompt again.
 
-- Rank nodes on separate hosts cannot keep checkpoints in host memory, so each rank
-  needs a local-disk cache directory. This is why the cache store is switched on in split
-  mode only.
+- Rank nodes on separate hosts cannot keep checkpoints in host memory, and an instance
+  can hand a checkpoint to the pool only from a local record file. The prefill instance
+  therefore needs a local-disk cache directory on every rank node. The decode instance
+  only restores from the pool: it keeps what it receives in GPU memory and writes
+  nothing to disk.
 - The data goes directly from the holding instance to the requesting one, over TCP (the
   manager's port plus one). The manager only keeps the index and grants the transfers. A
   checkpoint is sent in windows, so the manager needs room for a small part of it at a
@@ -156,10 +159,10 @@ prefill instance is unreachable, everything is served by the decode instance alo
 - Both instances load the same core, binary, image and draft setting.
 - Every rank node must reach the pool manager's host on two TCP ports (9400 and 9401 by
   default).
-- On every rank node: a directory on **local** disk (NVMe, not network storage) for the
-  cache, with a size limit of 60 GiB in the example. Each instance writes a prompt to it
-  once per node when it first holds the prompt, about 0.9 GiB per node for a 100k-token
-  prompt, whether the prompt was prefilled there or restored from the other instance.
+- On every rank node of the prefill instance: a directory on **local** disk (NVMe, not
+  network storage) for the cache, with a size limit of 60 GiB in the example. The prefill
+  instance writes each prompt there once per node: about 2.4 GiB per node for a
+  450k-token prompt. The decode instance needs no cache directory in this setup.
 - On the pool manager's host: 18 GiB free in `/dev/shm` (16 GiB of memory and 2 GiB of
   staging in the example) and `selene` (see step 1). The manager has no disk store and
   writes nothing to disk. To add one, set `PD_POOL_NVME` (for example `128G`) before the
@@ -218,15 +221,20 @@ each without `.example`. Replace every `<PLACEHOLDER>`; the values are the ones 
 - **`<MODEL>.env`** (normal mode): unchanged from the 4-node setup. The four nodes are
   the decode instance. Its port (5001) is the public API port in both modes.
 - **`<MODEL>-DECODE.env`**: the same, plus `FLARE_PORT="5003"` (the engine's own port
-  behind the router), `FLARE_PREFIX_CACHE_DIR="<LOCAL_CACHE_DIR>"` and
-  `FLARE_EXTRA_ARGS="--prefix-cache-disk /prefix-cache --prefix-cache-disk-limit 60G --prefix-cache-pool <POOL_HOST>:9400"`.
+  behind the router) and `FLARE_EXTRA_ARGS="--prefix-cache-pool <POOL_HOST>:9400"`. It
+  then restores from the pool and keeps what it receives in GPU memory, without writing
+  to disk. To keep its checkpoints on disk as well, add
+  `FLARE_PREFIX_CACHE_DIR="<LOCAL_CACHE_DIR>"` and the two `--prefix-cache-disk`
+  arguments of the prefill configuration: its four nodes then write every checkpoint they
+  hold to disk, and a follow-up request whose earlier turns have left GPU memory is
+  restored from disk instead of being computed again.
 - **`<MODEL>-PREFILL.env`**: a copy of the decode configuration for four **other** nodes,
   with its own `FLARE_HOSTS` and `FLARE_HEAD`, `FLARE_PORT="5001"`, a different
   rendezvous port (29962 in the example), and its own state directories (they must not be
   shared with the decode instance). Keep the cache directory setting and the pool address.
 
-`<LOCAL_CACHE_DIR>` must be the same path on every rank node, on local disk; create it on
-all eight nodes. `<POOL_HOST>` is the manager host. The launcher starts the containers of an
+`<LOCAL_CACHE_DIR>` must be the same path on every rank node of the prefill instance, on
+local disk; create it on those four nodes. `<POOL_HOST>` is the manager host. The launcher starts the containers of an
 instance with a cache directory with Docker's default syscall filter switched off, because
 that filter blocks the calls the cache store makes.
 
@@ -326,7 +334,12 @@ for eight (184 together), and 43 tok/s for one stream after a 450k-token prompt.
 The pool manager ran in memory only (16 GiB of memory, 2 GiB of staging). During the
 prompt tests each of the eight nodes wrote about 36.5 GiB to its own local cache disk, the
 pool manager's node as much as the others: the manager itself wrote nothing. With a disk
-store of the previous kind it had written 109 GiB after a similar set of prompts.
+store of the previous kind it had written 109 GiB after a similar set of prompts. With
+the decode instance started with the pool only, its four nodes wrote less than 0.2 GiB
+each while two 450k prompts were prefilled and handed over; the prefill nodes wrote 4.8 GiB
+each. In that run the decode instance kept 4.97 million tokens per rank, a repeated
+450k prompt was answered at once, and the second turn of a conversation with a
+100k-token context was answered in 1 s from memory.
 
 ## Technical references in the Flare source
 
