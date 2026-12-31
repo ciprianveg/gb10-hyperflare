@@ -351,8 +351,9 @@ With checkpoint compression on for both instances, the prefill nodes wrote 3.1 G
 each in that test instead of 4.8 GiB. Fresh prompts of 100k, 300k, 450k and 800k tokens
 were handed over on first send in 31, 100, 156 and 309 s, against 31, 99, 161 and 308 s
 without compression, and answered correctly. Generation ran at 49 tok/s for one stream
-(46 without) and 173 tok/s together for eight (184 without); these are single runs, and
-the difference for eight streams was not confirmed by a repeat. The token pools were
+(46 without). Eight streams together ran at 173, 178 and 204 tok/s in three runs with
+compression and at 184 in one run without, so no difference is visible beyond the spread
+between runs. The token pools were
 4.98 and 2.74 million tokens per rank (4.97 and 2.73 without).
 
 ## Technical references in the Flare source
