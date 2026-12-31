@@ -167,7 +167,8 @@ docker_cmd() { # $1 = rank, $2 = flare args
   local rank="$1" args="$2"
   local dev=""
   for d in uverbs0 uverbs1 uverbs2 uverbs3 rdma_cm; do dev="$dev --device /dev/infiniband/$d"; done
-  echo "docker rm -f $NAME >/dev/null 2>&1; docker run -d --name $NAME \
+  # Every directory mounted into the container must exist on the node before docker runs.
+  echo "for p in $MODELS2B_MOUNT_SRC $MODELS11_MOUNT_SRC $PATCHED $TRUST_MOUNT_SRC ${FLARE_PREFIX_CACHE_DIR:-}; do [ -n \"\$p\" ] && [ ! -e \"\$p\" ] && { echo \"manage-flare-model: \$p does not exist on \$(hostname); it is the source of a directory mounted into the container\" >&2; exit 2; }; done; docker rm -f $NAME >/dev/null 2>&1; docker run -d --name $NAME \
 --network host --restart=no --stop-timeout 60 \
 --gpus 'device=0,capabilities=compute' \
 --ulimit memlock=-1:-1 --ulimit nofile=65536:65536 --cap-add IPC_LOCK \
@@ -322,6 +323,10 @@ start() {
     ) &
   done
   wait
+  if grep -q -E '^(docker: |manage-flare-model: )' "$LOG_FILE" 2>/dev/null; then  # the launch command failed on the head node
+    echo "launch FAILED on $HEAD; all containers are removed again:"; grep -E '^(docker: |manage-flare-model: )' "$LOG_FILE" | head -3
+    stop; return 1
+  fi
   echo "$!" > "$PID_FILE"
   echo "== all ranks launched =="
   echo "Waiting for health (staged local shares: ~40-60s; unstaged/NFS core: minutes)"

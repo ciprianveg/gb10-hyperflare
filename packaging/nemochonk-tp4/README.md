@@ -10,6 +10,11 @@ Put the three files in one directory as `packaging/nemochonk-tp4/` (the wrapper 
 `FLARE_MODEL_CFG=<config>`), then run `./manageNemoChonkFlare.sh start 7 0` on the head node; the launcher starts the
 peers over SSH. The runtime binary, the container image and the signed core must already be present on every node as
 described in the top-level `README.md`.
+- The launcher mounts two storage directories into every container. Set both before starting (environment
+  variables on the host that runs the launcher, or in the configuration file): `FLARE_MODELS11_MOUNT_SRC`, the
+  directory that holds the core (mounted as `/models11`; the configuration refers to it as `/models11/...`), and
+  `FLARE_MODELS2B_MOUNT_SRC` (mounted as `/models2b`; this core does not use it, any existing directory will do).
+  If one of them is missing on a node, the launcher names the missing path and starts nothing.
 - `game-bench-thinking-none.sh`: sends the Snake-game coding prompt with `reasoning_effort: none` (reasoning off) and
   prints per-stream and aggregate token rates. Run it against a serving endpoint; the first argument is the number of
   concurrent streams (1 to 8):

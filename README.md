@@ -27,6 +27,9 @@ pipeline_tag: text-generation
 > Files: [deployments/gb10-tp4-prefill-decode](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4/tree/main/deployments/gb10-tp4-prefill-decode) on Hugging Face.
 
 > **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
+>
+> **How to run:** [standalone 4-node cluster](#run--4-node-launch) (standard). The
+> [split prefill/decode setup](#optional-split-prefilldecode-on-8-nodes) is optional and needs 8 nodes.
 
 NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) prepared as a Flare runtime
 core for a 4-node NVIDIA DGX Spark (GB10 / SM121) cluster serving tensor-parallel 4
@@ -192,6 +195,9 @@ about 242 GiB.
 
 ## Run — 4-node launch
 
+**Standalone cluster deployment.** This is the standard setup and the one to follow for
+a 4-node cluster; nothing else on this page is needed to run it.
+
 Multi-host serving needs one head command and one peer command per node. On the
 HEAD node (the one the others connect to), pick a rendezvous port (for example 29911):
 
@@ -219,6 +225,14 @@ API on `:8000`. The model id in requests is `NemoChonk-Flash-422B-A24B-Preview`.
 This core is signed with the production key. The signer is `ciprianv`; its public
 profile ships as `publisher.json` at this repository's root, and Flare displays the
 key fingerprint for review on first load. Accept it once on each node.
+
+### Start scripts (optional)
+
+Instead of the commands above, the example files in
+[`deployments/gb10-tp4-standalone`](deployments/gb10-tp4-standalone) start and stop the
+4-node cluster with one command (`./manageNemoChonkFlare.sh start 7 0`): the launcher,
+a configuration to fill in (every `<PLACEHOLDER>`), and a README. Before starting, set
+`FLARE_MODELS11_MOUNT_SRC` and `FLARE_MODELS2B_MOUNT_SRC` as described there.
 
 ## Run — optional variants
 
@@ -248,6 +262,56 @@ re-exporting the core.
 See `README-gb10-tp4.md` in branch `nemochonk-gb10-tp4` of
 `github.com/ciprianveg/gb10-hyperflare` for the exact export command, the recipes
 commit it was run with, and example launch files.
+
+## Optional: split prefill/decode on 8 nodes
+
+> **Not for a standalone cluster.** This setup needs eight DGX Spark nodes and is optional.
+> For a 4-node cluster, use [Run — 4-node launch](#run--4-node-launch) and the files in
+> [`deployments/gb10-tp4-standalone`](deployments/gb10-tp4-standalone). The folder
+> [`deployments/gb10-tp4-prefill-decode`](deployments/gb10-tp4-prefill-decode) is only for
+> this 8-node setup: its start scripts expect a second instance and a pool manager and
+> cannot start with four nodes.
+
+On eight DGX Spark nodes the same core can run as two instances: four nodes generate
+(the decode instance) and four prefill long prompts (the prefill instance). A prompt
+prefilled on one instance is handed to the other through a shared prefix-cache pool and
+is not computed again. Generation keeps its speed while new long prompts arrive:
+
+**Concurrent streams while new long prompts keep arriving.** Each stream generates 4,000
+tokens; new 32k-token prompts are sent one after another while the streams run. Each row
+is one run.
+
+| Streams | Generating | New prompts prefilled on | Per stream | Together |
+|---|---|---|---|---|
+| 4 | code, reasoning off | nowhere | 51.1 tok/s | 189 tok/s |
+| 4 | code, reasoning off | prefill instance | 50.9 tok/s | 191 tok/s |
+| 4 | code, reasoning off | decode instance | 13.9 tok/s | 49 tok/s |
+| 8 | code, reasoning off | nowhere | 39.7 tok/s | 265 tok/s |
+| 8 | code, reasoning off | prefill instance | 38.7 tok/s | 273 tok/s |
+| 8 | code, reasoning off | decode instance | 31.0 tok/s | 162 tok/s |
+| 8 | prose, reasoning on | prefill instance | 23.3 tok/s | 174 tok/s |
+
+**Generation speed does not depend on other requests being prefilled.** While the prefill
+instance processes the new prompts, every stream keeps the speed it has when nothing else
+is happening (50.9 against 51.1 tok/s for four streams, 38.7 against 39.7 for eight). On
+one instance the same traffic slows the running streams to 13.9 tok/s per stream instead
+of 51, and to 31.0 instead of 40.
+
+A single request on an idle service is not faster; the cache store costs 3.8% of the
+decode instance's KV pool. Prompts up to 150k tokens were handed over; a 200k-token
+prompt was computed again on the decode instance.
+
+- **Guide (how it works, setup, operating, limits):**
+  [github.com/ciprianveg/gb10-hyperflare, `disaggregated/prefill-decode-disaggregation.md`](https://github.com/ciprianveg/gb10-hyperflare/blob/disaggregated-gb10/disaggregated/prefill-decode-disaggregation.md)
+  on branch `disaggregated-gb10`.
+- **Files:** [`deployments/gb10-tp4-prefill-decode`](deployments/gb10-tp4-prefill-decode) in
+  this repository: start scripts, router, launcher, example configurations and the
+  prebuilt pool manager (`selene`, Linux aarch64). The runtime binary is the same
+  `flare-linux-aarch64` as for 4 nodes.
+
+The rank containers of an instance with the cache store run with Docker's default
+syscall filter disabled. Measured on 2026-12-31 on eight nodes with one run per figure;
+the guide lists what was not tested.
 
 ## Credits
 
