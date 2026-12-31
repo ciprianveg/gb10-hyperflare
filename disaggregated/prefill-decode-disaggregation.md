@@ -19,41 +19,52 @@ needs one Flare core that runs identically on both instances.
 Measured on 2026-12-31 with the core `gb10-tp4-202612302144`, eight GB10 nodes, draft
 tokens 7. Each row is one run, except where two runs are listed.
 
-**Concurrent streams while new long prompts keep arriving.** Each stream generates
-4,000 tokens. While the streams run, new 32k-token prompts are sent one after another until
-they finish. The new prompts are prefilled either on the decode instance, which is what one
-instance does, or on the prefill instance, through the router.
+**Concurrent streams while new long prompts arrive.** Each stream generates 4,000 tokens
+of code with reasoning off. The first table was measured with new 32k-token prompts
+offered one at a time until the streams finish.
 
-| Streams | Generating | New prompts prefilled on | Per stream | All streams together |
+| Streams | New prompts prefilled on | Per stream | All streams together |
+|---|---|---|---|
+| 4 | nowhere (no other traffic) | 51.1 tok/s | 189 tok/s |
+| 4 | prefill instance | 50.9 tok/s | 191 tok/s |
+| 8 | nowhere (no other traffic) | 39.7 tok/s | 265 tok/s |
+| 8 | prefill instance | 38.7 tok/s | 273 tok/s |
+| 8 (prose, reasoning on) | nowhere (no other traffic) | 23.1 tok/s | 183 tok/s |
+| 8 (prose, reasoning on) | prefill instance | 23.3 tok/s | 174 tok/s |
+
+**One instance under continuous prefill.** The same streams, with prefill occupying the
+whole window on the instance they run on: fresh 100k-token prompts are sent to the decode
+instance directly, two in flight at all times, from 3 s after the start until the last
+stream finishes.
+
+| Streams | New prompts fully prefilled in the window | Per stream | All streams together | Window |
 |---|---|---|---|---|
-| 4 | code, reasoning off | nowhere (no other traffic) | 51.1 tok/s | 189 tok/s |
-| 4 | code, reasoning off | prefill instance | 50.9 tok/s | 191 tok/s |
-| 4 | code, reasoning off | decode instance | 13.9 tok/s | 49 tok/s |
-| 8 | code, reasoning off | nowhere (no other traffic) | 39.7 tok/s | 265 tok/s |
-| 8 | code, reasoning off | prefill instance | 38.7 tok/s | 273 tok/s |
-| 8 | code, reasoning off | decode instance | 31.0 tok/s | 162 tok/s |
-| 8 | prose, reasoning on | nowhere (no other traffic) | 23.1 tok/s | 183 tok/s |
-| 8 | prose, reasoning on | prefill instance | 23.3 tok/s | 174 tok/s |
+| 4 | 29 (about 3,130 tok/s of prompt over the window) | 4.7 tok/s (4.3 to 5.3) | 14.7 tok/s | 927 s |
+| 8 | 8 (about 2,270 tok/s of prompt over the window) | 17.1 tok/s (11.4 to 36.2) | 85.9 tok/s | 352 s |
 
-**Generation speed does not depend on other requests being prefilled.** While the prefill
-instance processes the new prompts, every stream keeps the speed it has when nothing else
-is happening: 50.9 against 51.1 tok/s for four streams, 38.7 against 39.7 for eight, 23.3
-against 23.1 for prose with reasoning on. On one instance the same traffic takes most of
-the speed away from the running streams: 13.9 tok/s per stream instead of 51, and 31.0
-instead of 40.
+With four streams the decode instance spends nearly all of its time prefilling and the
+streams slow to 4.7 tok/s each. With eight streams the instance is full: an incoming prompt
+waits for a free slot before it is prefilled, so fewer prompts are processed in the window
+and the streams keep more of their speed, with a wide spread between them. An earlier run
+with a lighter load (32k prompts offered one at a time) gave 13.9 and 31.0 tok/s per stream
+for 4 and 8 streams.
 
-Every new prompt sent through the router in these runs was restored on the decode instance
-instead of being computed there (7, 4 and 4 prompts). With eight streams the decode
-instance is full, so an incoming prompt is prefilled on the other instance while it waits
-for a free slot. The runs with prefill on the decode instance lasted longer, so more
-prompts arrived in them (31 and 12); the per-stream speed is what compares.
+**Reading the two tables together.** While the prefill instance processes the new prompts,
+every stream keeps the speed it has when nothing else is happening: 50.9 against 51.1
+tok/s for four streams, 38.7 against 39.7 for eight, 23.3 against 23.1 for prose with
+reasoning on. On one instance, prefill work takes compute away from the streams, down to
+4.7 tok/s per stream when it runs continuously.
 
-This was measured with 4 and 8 streams (8 is this core's number of concurrent request
-slots), new prompts of 32k tokens arriving one after another, and the single new prompts
-of the next table. Each row is one run. The together figures of eight streams differ by
-8 to 9 tok/s between the rows (265 and 273 tok/s; 183 and 174), which is within the
-spread between repeated runs of the same measurement (45.1 to 47.0 tok/s for one prose
-stream).
+The tables were not measured under the same load. The prefill-instance rows carry the
+32k prompts offered one at a time; they were not repeated with the continuous 100k load.
+One run of four streams with that continuous load sent through the router gave 40.5 tok/s
+per stream (34.8 to 49.6), below the 50.9 of the table; it was not repeated.
+
+Every new prompt sent through the router in the runs of the first table was restored on
+the decode instance instead of being computed there (7, 4 and 4 prompts). Each row is one
+run. The together figures of eight streams differ by 8 to 9 tok/s between rows of the first
+table (265 and 273 tok/s; 183 and 174), which is within the spread between repeated runs
+of the same measurement (45.1 to 47.0 tok/s for one prose stream).
 
 **Running streams barely slow down for one new long prompt:**
 
@@ -277,6 +288,10 @@ environment variables; see its header.
   decode instance and answered correctly. The cause is not known.
 - **Manager staging.** It must hold one checkpoint per rank as one block. With 4 GiB the
   manager refused a 100k-token prompt; 12 GiB is the smallest size that worked.
+- **Incoming prompts under continuous prefill.** In the four-stream run with prefill on the
+  decode instance, 36 of 65 incoming prompts were answered within about a second and reported
+  as served from the cache, although every prompt was fresh and shared no prefix with another.
+  This was not investigated; the answers were not checked.
 - **Several long prompts at once.** Of four 32k prompts sent together through the router,
   three were restored (first token after 8.8 to 27.1 s, against 13.2 to 35.3 s sent
   directly). Of four 100k prompts, three were restored and the first tokens came no
