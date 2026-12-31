@@ -114,6 +114,10 @@ then restores it instead of computing the prompt again.
   manager's port plus one). The manager only keeps the index and grants the transfers. A
   checkpoint is sent in windows, so the manager needs room for a small part of it at a
   time: a prompt of 800k tokens (about 27 GiB) is handed over like one of 1k.
+- Both instances compress checkpoints on the CPU (`--lossless-kv-compression cpu`)
+  before they are stored, which reduces what the prefill instance writes to disk by
+  about a third. It reserves no GPU memory and did not change the time of long prompts
+  in the runs made (see "What was verified").
 - The pool manager runs in memory only and writes nothing to disk. A checkpoint that fits
   in its memory (16 GiB holds one of about 400k tokens) is kept there too; a larger one
   stays on the local cache disks of the instance that prefilled the prompt, until that
@@ -161,8 +165,9 @@ prefill instance is unreachable, everything is served by the decode instance alo
   default).
 - On every rank node of the prefill instance: a directory on **local** disk (NVMe, not
   network storage) for the cache, with a size limit of 60 GiB in the example. The prefill
-  instance writes each prompt there once per node: about 2.4 GiB per node for a
-  450k-token prompt. The decode instance needs no cache directory in this setup.
+  instance writes each prompt there once per node: about 1.55 GiB per node for a
+  450k-token prompt with checkpoint compression on (2.4 GiB without it). The decode
+  instance needs no cache directory in this setup.
 - On the pool manager's host: 18 GiB free in `/dev/shm` (16 GiB of memory and 2 GiB of
   staging in the example) and `selene` (see step 1). The manager has no disk store and
   writes nothing to disk. To add one, set `PD_POOL_NVME` (for example `128G`) before the
@@ -221,7 +226,8 @@ each without `.example`. Replace every `<PLACEHOLDER>`; the values are the ones 
 - **`<MODEL>.env`** (normal mode): unchanged from the 4-node setup. The four nodes are
   the decode instance. Its port (5001) is the public API port in both modes.
 - **`<MODEL>-DECODE.env`**: the same, plus `FLARE_PORT="5003"` (the engine's own port
-  behind the router) and `FLARE_EXTRA_ARGS="--prefix-cache-pool <POOL_HOST>:9400"`. It
+  behind the router) and
+  `FLARE_EXTRA_ARGS="--prefix-cache-pool <POOL_HOST>:9400 --lossless-kv-compression cpu"`. It
   then restores from the pool and keeps what it receives in GPU memory, without writing
   to disk. To keep its checkpoints on disk as well, add
   `FLARE_PREFIX_CACHE_DIR="<LOCAL_CACHE_DIR>"` and the two `--prefix-cache-disk`
@@ -340,6 +346,14 @@ each while two 450k prompts were prefilled and handed over; the prefill nodes wr
 each. In that run the decode instance kept 4.97 million tokens per rank, a repeated
 450k prompt was answered at once, and the second turn of a conversation with a
 100k-token context was answered in 1 s from memory.
+
+With checkpoint compression on for both instances, the prefill nodes wrote 3.1 GiB
+each in that test instead of 4.8 GiB. Fresh prompts of 100k, 300k, 450k and 800k tokens
+were handed over on first send in 31, 100, 156 and 309 s, against 31, 99, 161 and 308 s
+without compression, and answered correctly. Generation ran at 49 tok/s for one stream
+(46 without) and 173 tok/s together for eight (184 without); these are single runs, and
+the difference for eight streams was not confirmed by a repeat. The token pools were
+4.98 and 2.74 million tokens per rank (4.97 and 2.73 without).
 
 ## Technical references in the Flare source
 
