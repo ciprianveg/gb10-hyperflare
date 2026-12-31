@@ -156,14 +156,14 @@ prefill instance is unreachable, everything is served by the decode instance alo
   cache, with a size limit of 60 GiB in the example. A newly prefilled prompt is written to
   it once, about 0.85 GiB per node for a 100k-token prompt; a prompt that is sent again is
   not written again.
-- On the pool manager's host: 36 GiB free in `/dev/shm` (4 GiB of memory and 32 GiB of
+- On the pool manager's host: 24 GiB free in `/dev/shm` (4 GiB of memory and 20 GiB of
   staging in the example), a local disk for its store, and `selene` (see step 1). The store
   keeps the prompts handed over since the manager was started and starts empty at every
   manager start; the disk needs room for its budget, 128 GiB in the example, which keeps the store below the free space of that disk.
 - The host where you run the start scripts must reach the head nodes of both instances
   over SSH without a password, as for the 4-node setup.
 
-**Where the manager runs matters.** Its 36 GiB of shared memory sit on its host, and an
+**Where the manager runs matters.** Its 24 GiB of shared memory sit on its host, and an
 instance sizes its KV pool by its smallest rank. Put it on a node of the **prefill**
 instance, whose pool only needs to hold prompts being prefilled. With the manager on a
 prefill node the decode instance keeps a KV pool of 4,964,352 tokens per rank; on a decode
@@ -286,7 +286,7 @@ environment variables; see its header.
   on the decode instance instead; it is answered correctly and takes longer, about one minute
   of prefill per 100k tokens. The pool manager's staging area must be large enough for this:
   12 GiB handed over prompts of up to 150k tokens and 16 GiB up to 200k, so the example's
-  32 GiB leaves room.
+  20 GiB leaves room.
 - **Prompts sent at once.** Of four long prompts sent together through the router, three were
   handed over in the runs made; the fourth was computed on the decode instance.
 - **Benchmarks that send one request at a time** (RigMark, for example) do not exercise the
