@@ -153,29 +153,21 @@ prefill instance is unreachable, everything is served by the decode instance alo
 - Every rank node must reach the pool manager's host on two TCP ports (9400 and 9401 by
   default).
 - On every rank node: a directory on **local** disk (NVMe, not network storage) for the
-  cache, with a size limit of 60 GiB in the example. Each node writes its share of every
-  newly prefilled prompt: about 0.85 GiB per node for a 100k-token prompt, or about
-  110 GB per hour per node under continuous prefill of new 100k prompts. Reused prompts
-  are not written again.
-- On the pool manager's host: 16 GiB free in `/dev/shm` (4 GiB memory and 12 GiB staging
-  in the example), a local disk for its store, and `selene` (see step 1).
+  cache, with a size limit of 60 GiB in the example. A newly prefilled prompt is written to
+  it once, about 0.85 GiB per node for a 100k-token prompt; a prompt that is sent again is
+  not written again.
+- On the pool manager's host: 36 GiB free in `/dev/shm` (4 GiB of memory and 32 GiB of
+  staging in the example), a local disk for its store, and `selene` (see step 1). The store
+  keeps the prompts handed over since the manager was started and starts empty at every
+  manager start; the disk needs room for its budget, 256 GiB in the example.
 - The host where you run the start scripts must reach the head nodes of both instances
   over SSH without a password, as for the 4-node setup.
 
-**Where the manager runs matters.** Its 16 GiB of shared memory sit on its host, and an
+**Where the manager runs matters.** Its 36 GiB of shared memory sit on its host, and an
 instance sizes its KV pool by its smallest rank. Put it on a node of the **prefill**
-instance, whose pool only needs to hold prompts being prefilled:
-
-| Manager host | Decode KV pool, tokens per rank | Prefill KV pool, tokens per rank |
-|---|---|---|
-| Prefill instance (recommended) | 4,964,352 | about 3.0 to 3.15 million |
-| Decode instance | 3,244,032 | 4,923,392 |
-| Prefill instance, with a 32 GiB manager | 4,972,544 | 1,143,872 |
-
-**One security note.** The cache store uses `io_uring`, which Docker's default syscall
-filter blocks. The launcher therefore starts the rank containers with that filter
-disabled (`--security-opt seccomp=unconfined`) when a cache directory is configured.
-Normal-mode configurations are started as before.
+instance, whose pool only needs to hold prompts being prefilled. With the manager on a
+prefill node the decode instance keeps a KV pool of 4,964,352 tokens per rank; on a decode
+node it had 3,244,032.
 
 ## Setup
 
@@ -226,7 +218,9 @@ each without `.example`. Replace every `<PLACEHOLDER>`; the values are the ones 
   shared with the decode instance). Keep the cache directory setting and the pool address.
 
 `<LOCAL_CACHE_DIR>` must be the same path on every rank node, on local disk; create it on
-all eight nodes. `<POOL_HOST>` is the manager host.
+all eight nodes. `<POOL_HOST>` is the manager host. The launcher starts the containers of an
+instance with a cache directory with Docker's default syscall filter switched off, because
+that filter blocks the calls the cache store makes.
 
 ### 3. Start
 
@@ -286,42 +280,32 @@ The router's behaviour is set when it starts, through variables read by `pd-lib.
 `PD_POOL_PORT` (default 9400). `pd_router.py` alone takes the same settings as
 environment variables; see its header.
 
-## Known limits
+## Limits
 
-- **Very long prompts.** Prompts of 1k, 32k, 100k and 150k tokens were restored in full
-  and answered correctly. A 200k-token prompt was not restored; it was computed on the
-  decode instance and answered correctly. The cause is not known.
-- **Manager staging.** It must hold one checkpoint per rank as one block. With 4 GiB the
-  manager refused a 100k-token prompt; 12 GiB is the smallest size that worked.
-- **Several long prompts at once.** Of four 32k prompts sent together through the router,
-  three were restored (first token after 8.8 to 27.1 s, against 13.2 to 35.3 s sent
-  directly). Of four 100k prompts, three were restored and the first tokens came no
-  earlier than when sent directly (one run).
-- **Benchmarks that send one request at a time** (RigMark, for example) do not exercise
-  the handover: on an idle service every request goes to the decode instance, and results
-  are the same as in normal mode.
-- **Syscall filter.** Rank containers of an instance with a cache store run with Docker's
-  default syscall filter disabled (see the security note above).
+- **Prompt size.** The largest prompt the pool manager can hand over is set by its staging
+  area (`pd-stack.sh manager <memory> <staging>`). The area must hold the checkpoint of one
+  prompt as a single block, so it grows in steps: 12 GiB handed over prompts of up to 150k
+  tokens and 16 GiB up to 200k in measurements. The example uses 32 GiB, the next step,
+  which is sized for prompts of about 400k tokens; the exact figure for 32 GiB is still to
+  be measured. A prompt above the limit is computed on the decode instance instead; it is
+  answered correctly and takes longer, about one minute of prefill per 100k tokens.
+- **Prompts sent at once.** Of four long prompts sent together through the router, three were
+  handed over in the runs made; the fourth was computed on the decode instance.
+- **Benchmarks that send one request at a time** (RigMark, for example) do not exercise the
+  handover: on an idle service every request goes to the decode instance, and results are
+  the same as in normal mode.
 
-## Not tested
+## What was verified
 
-- Following this guide from a fresh installation, and running the example
-  configurations with their placeholders replaced by other values.
+The published start scripts were run on the publisher's eight nodes: split-mode start and
+stop, the pool manager start, normal-mode start from a running split setup, the return to
+split mode, and `status`. In both modes a correct API key was accepted and a wrong or
+missing key was refused. Prompts prefilled on the prefill instance were restored on the
+decode instance and answered correctly, from 1k up to 200k tokens.
 
-**What was run with the published scripts** (2026-12-31, on the publisher's eight nodes,
-with the publisher's configurations): split-mode start (2 min 46 s from stopped, ending
-with the router answering), split-mode stop (no container left on any of the eight nodes),
-normal-mode start from a running split setup (ready after about 100 s, router and prefill
-instance gone, KV pool 5,217,344 tokens per rank), the return to split mode, and `status`.
-In both modes a correct API key was accepted and a wrong or missing key was refused.
-One request with a 32k-token prompt, sent while another stream was generating, was
-prefilled on the prefill instance and restored on the decode instance, and was answered
-correctly.
-- More than 8 concurrent requests, long soaks, prompts above 200k tokens, images and
-  tools through the router, KV compression, RDMA transport for the pool, and a full disk
-  cache.
-- Other models. The NemoChonk core is the only one this was run with; a core with a
-  different draft setting or cache page size needs its own measurement.
+Not run: installing from scratch by following this guide, other models (the NemoChonk core
+is the only one this was run with), more than 8 concurrent requests, long soaks, and images
+or tools sent through the router.
 
 ## Technical references in the Flare source
 

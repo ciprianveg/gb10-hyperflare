@@ -56,15 +56,18 @@ pd_manager_ensure() {  # started only if it is not listening; a manager restart 
     pd_ssh "$PD_MANAGER" "mkdir -p $work" >/dev/null 2>&1
     scp -q -o BatchMode=yes "$PD_ROOT/pd-stack.sh" "$PD_MANAGER:$work/.pd-stack.sh.new" && \
       pd_ssh "$PD_MANAGER" "mv $work/.pd-stack.sh.new $work/pd-stack.sh" >/dev/null 2>&1
-    pd_ssh "$PD_MANAGER" "PD_WORK=$work bash $work/pd-stack.sh manager ${PD_MANAGER_MEMORY:-4G} ${PD_MANAGER_STAGING:-12G}" 2>&1 | tail -2; fi
+    pd_ssh "$PD_MANAGER" "PD_WORK=$work bash $work/pd-stack.sh manager ${PD_MANAGER_MEMORY:-4G} ${PD_MANAGER_STAGING:-32G}" 2>&1 | tail -2; fi
 }
 pd_nodes_clear() {  # before a start: no container, no GPU process and at least 100 GiB free on each listed node
-  local h r ok=1
+  local h r ok=1 min
   for h in "$@"; do
+    # a node hosting the pool manager has its shared memory reserved, so less free memory is expected there
+    min=100; [ "$h" = "${PD_MANAGER:-}" ] && min=$((100 - $(numfmt --from=iec "${PD_MANAGER_MEMORY:-4G}") / 1073741824 - $(numfmt --from=iec "${PD_MANAGER_STAGING:-32G}") / 1073741824))
     r="$(pd_ssh "$h" 'echo "$(docker ps -q | wc -l)/$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l)/$(awk "/MemAvailable/{printf \"%.0f\",\$2/1048576}" /proc/meminfo)"' 2>/dev/null)"
-    case "$r" in 0/0/1[0-9][0-9]|0/0/[2-9][0-9][0-9]) ;; *) echo "  $h not clear: $r (containers/gpu processes/GiB free)"; ok=0 ;; esac
+    case "$r" in 0/0/*) [ "${r#0/0/}" -ge "$min" ] 2>/dev/null && continue ;; esac
+    case "$r" in *) echo "  $h not clear: $r (containers/gpu processes/GiB free)"; ok=0 ;; esac
   done
-  [ "$ok" = 1 ] || { echo "nodes not clear; nothing started. If memory does not return, report it before retrying."; return 1; }
+  [ "$ok" = 1 ] || { echo "(each node needs no container, no GPU process and 100 GiB free, less the pool manager's shared memory on its host)"; echo "nodes not clear; nothing started. If memory does not return, report it before retrying."; return 1; }
 }
 pd_code() { curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Authorization: Bearer $PD_API_KEY" "$1" 2>/dev/null; }
 pd_wait() { local i; for i in $(seq 1 "${2:-36}"); do [ "$(pd_code "$1")" = 200 ] && { echo "ready after ~$((i * 10))s"; return 0; }; sleep 10; done; echo "NOT ready after ~$((i * 10))s (see status and: docker logs flare-<container> on the nodes)"; return 1; }

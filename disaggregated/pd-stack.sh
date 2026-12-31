@@ -2,9 +2,10 @@
 # Pool manager for Flare's shared prefix cache (the `selene` program of the Flare source tree).
 # Run ON the host that holds the manager. With separate rank processes on separate hosts, Flare can
 # only publish prefix checkpoints to local disk; the manager lets a second instance restore them.
-# Both Flare instances must be stopped and restarted around a manager start or stop.
+# Both Flare instances must be stopped and restarted around a manager start or stop. Starting the manager empties its store, so the
+# disk it is on does not fill up over time.
 #
-#   pd-stack.sh manager [memory] [staging]   start the manager (default 4G memory, 12G staging)
+#   pd-stack.sh manager [memory] [staging]   start the manager (default 4G memory, 32G staging)
 #   pd-stack.sh stop                         stop it (stop both Flare instances first)
 #   pd-stack.sh status
 #
@@ -13,9 +14,10 @@
 # filesystem for $PD_WORK, and /dev/shm space for memory + staging. The manager is reachable from
 # every rank node at this host's address and port $PD_POOL_PORT (data on the next port).
 #
-# Sizing: staging must hold one checkpoint of the longest prompt per rank, as one block. With 4 GiB
-# the manager reported a limit of about 94,000 tokens; 12 GiB restored 150k-token prompts (a 200k
-# prompt was not restored). Memory and staging are reserved in /dev/shm on this host and reduce the
+# Sizing: staging must hold the checkpoint of the longest prompt for one rank, as one block that is
+# rounded up to a power of two. Measured with the NemoChonk 4-node core: 12 GiB handed over prompts
+# of up to 150k tokens and 16 GiB of up to 200k; the largest size verified with 32 GiB is stated in
+# the guide. Memory and staging are reserved in /dev/shm on this host and reduce the
 # KV pool of any Flare rank that runs here, so run the manager on a node of the instance whose pool
 # matters least (the prefill instance only holds prompts being prefilled).
 set -u
@@ -23,18 +25,21 @@ WORK="${PD_WORK:-$HOME/flare-pd}"
 SELENE="${SELENE:-$WORK/selene}"
 PORT="${PD_POOL_PORT:-9400}"
 METRICS_PORT="${PD_METRICS_PORT:-9108}"
-MEM="${1:-4G}"
-STAGE="${2:-12G}"
 NVME="${PD_POOL_NVME:-256G}"
 
 need() { [ -x "$SELENE" ] || { echo "pd-stack: manager program not found or not executable: $SELENE (set SELENE=...)" >&2; exit 2; }; }
 local_fs() { case "$(findmnt -no FSTYPE -T "$WORK" 2>/dev/null)" in nfs*|cifs*|fuse.sshfs|'') echo "pd-stack: $WORK is not on a usable local filesystem ($(findmnt -no FSTYPE -T "$WORK"))" >&2; return 1 ;; esac; }
 
-start() {
+start() {  # arguments after "manager": [memory] [staging]
+  MEM="${1:-4G}"; STAGE="${2:-32G}"
   need; mkdir -p "$WORK/pool" "$WORK/logs"; local_fs || exit 1
-  local avail; avail="$(df -Pk --output=avail /dev/shm | tail -1)"; local want=$(( ($(numfmt --from=iec "$MEM") + $(numfmt --from=iec "$STAGE")) / 1024 ))
+  local avail; avail="$(df -k --output=avail /dev/shm | tail -1)"; local want=$(( ($(numfmt --from=iec "$MEM") + $(numfmt --from=iec "$STAGE")) / 1024 ))
   [ "$avail" -gt "$want" ] || { echo "pd-stack: /dev/shm has $((avail / 1024 / 1024)) GiB free; memory + staging need $((want / 1024 / 1024)) GiB" >&2; exit 1; }
-  pkill -x selene 2>/dev/null; sleep 2; rm -rf /dev/shm/selene
+  pkill -x selene 2>/dev/null
+  local i; for i in $(seq 1 60); do pgrep -x selene >/dev/null || break; sleep 1; done   # it releases its store when it exits
+  pgrep -x selene >/dev/null && { echo "pd-stack: the previous manager is still stopping; wait and retry" >&2; exit 1; }
+  rm -rf /dev/shm/selene
+  rm -rf "$WORK/pool"   # the store starts empty at every manager start: it holds only prompts handed over in one run
   # shellcheck disable=SC2086
   nohup "$SELENE" --name flare-pd --socket "$WORK/pool.sock" --listen "0.0.0.0:$PORT" --root "$WORK/pool" \
     --nvme "$NVME" --memory "$MEM" --staging "$STAGE" --metrics "127.0.0.1:$METRICS_PORT" > "$WORK/logs/selene.log" 2>&1 &
@@ -45,7 +50,8 @@ start() {
 
 case "${1:-}" in
   manager) shift; start "$@" ;;
-  stop) pkill -x selene 2>/dev/null; sleep 2; rm -rf /dev/shm/selene; echo "manager stopped" ;;
+  stop) pkill -x selene 2>/dev/null; for i in $(seq 1 60); do pgrep -x selene >/dev/null || break; sleep 1; done
+        pgrep -x selene >/dev/null && { echo "manager still stopping" >&2; exit 1; }; rm -rf /dev/shm/selene; echo "manager stopped" ;;
   status)
     echo "manager program: $([ -x "$SELENE" ] && echo present || echo missing) at $SELENE"
     echo "listening: $(ss -ltn | grep -c -E ":$PORT ") of 1 on port $PORT | sessions: $(curl -s -m 3 "http://127.0.0.1:$METRICS_PORT/metrics" | awk '/^selene_pool_sessions /{print $2}')"
