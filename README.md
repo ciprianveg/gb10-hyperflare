@@ -280,12 +280,12 @@ code with reasoning off; each row is one run.
 | 8 | nowhere | 39.7 tok/s | 265 tok/s |
 | 8 | prefill instance | 38.7 tok/s | 273 tok/s |
 | 4 | decode instance, prefill running continuously | 4.7 tok/s | 14.7 tok/s |
-| 8 | decode instance, prefill running continuously | 17.1 tok/s | 85.9 tok/s |
 
 The first four rows were measured with new 32k-token prompts offered one at a time. The
-last two used fresh 100k-token prompts sent to the decode instance directly, two in flight
-for the whole window; with eight streams the instance is full and incoming prompts wait
-for a free slot, so fewer are prefilled and the streams keep more speed.
+last row used fresh 100k-token prompts sent to the decode instance directly, two in flight
+for the whole window, so that prefill runs continuously on it. With eight generating
+streams the instance is full and a prompt to be prefilled has no free slot; that case is
+not measured.
 
 **Generation speed does not depend on other requests being prefilled.** While the prefill
 instance processes the new prompts, every stream keeps the speed it has when nothing else
