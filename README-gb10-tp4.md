@@ -14,6 +14,22 @@ The serving source in this branch is identical to branch `glm54-gb10-tp8`
 (tag `glm54-tp8-v2`); the runtime binary is shared with the GLM-5.4 GB10 release
 (sha256 `91249f8755a68754d8084564c018dde6ee6a71b6572fb3dda4fa78262d490963`).
 
+## Reproducing the code-generation benchmark
+
+`packaging/nemochonk-tp4/game-bench-thinking-none.sh` runs the Snake-game coding
+benchmark with reasoning off (`reasoning_effort: none`) against a running server
+and prints per-stream and aggregate token rates. The first argument is the number
+of concurrent streams (1 to 8):
+
+```sh
+BASE_URL=http://HEAD_IP:8000/v1 API_KEY=YOUR_KEY \
+  packaging/nemochonk-tp4/game-bench-thinking-none.sh 8
+```
+
+Optional environment: `MAX_TOKENS` (default 4000), `SEED` (default 500),
+`MODEL` (default `NemoChonk-Flash-422B-A24B-Preview`). `API_KEY` may be omitted
+when the server has no key.
+
 ## Hardware and software assumed
 
 - 4x NVIDIA DGX Spark (GB10, SM121), one rank per node, connected by a dual-rail

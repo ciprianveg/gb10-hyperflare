@@ -10,4 +10,14 @@ Put the three files in one directory as `packaging/nemochonk-tp4/` (the wrapper 
 `FLARE_MODEL_CFG=<config>`), then run `./manageNemoChonkFlare.sh start 7 0` on the head node; the launcher starts the
 peers over SSH. The runtime binary, the container image and the signed core must already be present on every node as
 described in the top-level `README.md`.
-- `game-bench-thinking-none.sh`: sends the Snake-game coding prompt with `reasoning_effort: none` (reasoning off) and prints per-stream and aggregate token rates; set `BASE_URL`, `API_KEY` and optionally `STREAMS`, `MAX_TOKENS`, `SEED`.
+- `game-bench-thinking-none.sh`: sends the Snake-game coding prompt with `reasoning_effort: none` (reasoning off) and
+  prints per-stream and aggregate token rates. Run it against a serving endpoint; the first argument is the number of
+  concurrent streams (1 to 8):
+
+  ```sh
+  BASE_URL=http://HEAD_IP:8000/v1 API_KEY=YOUR_KEY ./game-bench-thinking-none.sh 8
+  ```
+
+  Optional environment: `STREAMS` (alternative to the argument, default 1), `MAX_TOKENS` (default 4000), `SEED`
+  (default 500), `MODEL` (default `NemoChonk-Flash-422B-A24B-Preview`). `API_KEY` can be omitted when the server has
+  no key.

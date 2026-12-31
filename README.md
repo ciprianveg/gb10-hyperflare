@@ -45,9 +45,23 @@ guaranteed result.
 
 The core accepts up to 8 concurrent requests. The prose figures at 4 and 8 requests
 were measured through the publisher's request router in a configuration where it
-passes requests straight to the engine. `packaging/nemochonk-tp4/game-bench-thinking-none.sh`
-in branch `nemochonk-gb10-tp4` reproduces the code-generation benchmark (reasoning
-off) at one to eight concurrent requests.
+passes requests straight to the engine.
+
+### Reproducing the code-generation benchmark
+
+`packaging/nemochonk-tp4/game-bench-thinking-none.sh` in branch `nemochonk-gb10-tp4`
+of `github.com/ciprianveg/gb10-hyperflare` runs the Snake-game prompt with
+`reasoning_effort: none` against a running server and prints per-stream and total
+token rates. Pass the number of concurrent streams (1 to 8) as the argument:
+
+```sh
+BASE_URL=http://HEAD_IP:8000/v1 API_KEY=YOUR_KEY \
+  packaging/nemochonk-tp4/game-bench-thinking-none.sh 8
+```
+
+Optional environment variables: `MAX_TOKENS` (default 4000), `SEED` (default 500),
+`MODEL` (default `NemoChonk-Flash-422B-A24B-Preview`). `API_KEY` may be omitted
+when the server has no key.
 
 With reasoning left on, output tokens are mostly reasoning text; see
 [Sampling is fixed in this core](#sampling-is-fixed-in-this-core) for how to
