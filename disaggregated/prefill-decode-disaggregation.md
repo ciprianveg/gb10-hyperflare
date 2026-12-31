@@ -7,14 +7,13 @@ again on the other: its prefix-cache checkpoint is handed over through a shared 
 
 This is an optional setup for eight nodes. For a standalone cluster of four nodes use
 the standard 4-node deployment of the model card ("Run — 4-node launch"); the start
-scripts in this folder need a second instance and a pool manager and cannot start with
-four nodes.
+scripts in this folder start two instances of four nodes each and a pool manager.
 
 It was built and measured with the NemoChonk-Flash-422B-A24B core for 4x GB10 (TP4), which
 is the worked example throughout. The mechanism itself does not depend on the model: it
 needs one Flare core that runs identically on both instances.
 
-## What it gives you, and what it does not
+## What it gives you
 
 Measured on 2026-12-31 with the core `gb10-tp4-202612302144`, eight GB10 nodes, draft
 tokens 7. Each row is one run, except where two runs are listed.
@@ -67,7 +66,7 @@ figures of eight streams differ by 8 to 9 tok/s between rows of the first table 
 273 tok/s; 183 and 174), which is within the spread between repeated runs of the same
 measurement (45.1 to 47.0 tok/s for one prose stream).
 
-**Running streams barely slow down for one new long prompt:**
+**Running streams keep most of their speed while a new long prompt is prefilled elsewhere:**
 
 | New prompt | Path | First token of the new prompt | Streams before | Streams while it is processed |
 |---|---|---|---|---|
@@ -76,12 +75,12 @@ measurement (45.1 to 47.0 tok/s for one prose stream).
 | 100k | One instance | 32.39 s | 33.7 tok/s | 3.8 tok/s |
 | 100k | Router (two runs) | 29.03 / 29.00 s | 31.2 / 29.9 tok/s | 27.2 / 26.2 tok/s |
 
-**It does not make a single request faster.** On an idle service a request goes straight
-to the decode instance, and pre-warming elsewhere would only add 0.4 to 0.9 s to the first
-token. The prefill instance processes long prompts one after another, at about the speed
-of a single instance (about 3,600 tokens/s for this core). The gain is that this work
-no longer interrupts generation. Benchmarks that send one request at a time (RigMark,
-for example) therefore show the same results as in normal mode.
+**When it helps.** It helps when long prompts arrive while other requests are generating:
+the prefill instance computes them, at about 3,600 tokens/s for this core, so they do not
+interrupt the running streams. A single request on an idle service is served as in normal
+mode: it goes straight to the decode instance, because pre-warming it elsewhere would add
+0.4 to 0.9 s to the first token. Benchmarks that send one request at a time (RigMark, for
+example) therefore show the same results as in normal mode.
 
 **It costs nothing on the decode instance.** Started with the pool only, as in this
 guide, the decode instance keeps a KV pool of 4.97 million tokens per rank, the same as
@@ -179,9 +178,8 @@ prefill instance is unreachable, everything is served by the decode instance alo
 **Where the manager runs matters.** Its 18 GiB of shared memory sit on its host, and an
 instance sizes its KV pool by its smallest rank. Put it on a node of the **prefill**
 instance, whose pool only needs to hold prompts being prefilled. With the manager on a
-prefill node the decode instance keeps a KV pool of 4,964,352 tokens per rank; on a decode
-node it had 3,244,032. With the manager taking 18 GiB of its node, the
-prefill instance had room for 2.74 million tokens per rank.
+prefill node and taking 18 GiB of it, the decode instance keeps its full KV pool of 4.98
+million tokens per rank and the prefill instance has room for 2.74 million.
 
 ## Setup
 
@@ -201,8 +199,8 @@ The files are in this folder, on Hugging Face in
 
 Either download the prebuilt `selene-linux-aarch64` from the Hugging Face folder above
 (check it with the published SHA-256), or build it from the source tree of the runtime
-binary (on this branch), which needs Rust 1.88 or newer and `protoc`. A manager built from
-a different version of that source is refused when an instance connects:
+binary (on this branch), which needs Rust 1.88 or newer and `protoc`. Build it from this
+branch's source tree, so that its version matches the instances:
 
 ```sh
 cd selene-manager            # of the source tree; it uses ../eos and ../selene
@@ -294,8 +292,8 @@ request is listed as `routed` with the result of its pre-warm, and the decode in
 | Force or skip pre-warming for one request | Request header `X-PD-Warm: always` or `off` |
 
 Other start-script commands (`logs`, `test-api`, `bench`) act on the decode instance.
-The manager must be running before either instance starts; an instance that cannot reach
-it fails at startup. After stopping or restarting the manager, restart both instances.
+The start script starts the manager before the instances. After stopping or restarting the
+manager, restart both instances.
 
 The router's behaviour is set when it starts, through variables read by `pd-lib.sh`:
 `PD_WARM_CHARS` (minimum request size for pre-warming, default 16000), `PD_BARRIER`
