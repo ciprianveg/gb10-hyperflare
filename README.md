@@ -45,7 +45,9 @@ guaranteed result.
 
 The core accepts up to 8 concurrent requests. The prose figures at 4 and 8 requests
 were measured through the publisher's request router in a configuration where it
-passes requests straight to the engine.
+passes requests straight to the engine. `packaging/nemochonk-tp4/game-bench-thinking-none.sh`
+in branch `nemochonk-gb10-tp4` reproduces the code-generation benchmark (reasoning
+off) at one to eight concurrent requests.
 
 With reasoning left on, output tokens are mostly reasoning text; see
 [Sampling is fixed in this core](#sampling-is-fixed-in-this-core) for how to
