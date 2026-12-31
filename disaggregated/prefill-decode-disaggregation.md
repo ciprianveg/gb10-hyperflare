@@ -14,18 +14,41 @@ needs one Flare core that runs identically on both instances.
 Measured on 2026-12-31 with the core `gb10-tp4-202612302144`, eight GB10 nodes, draft
 tokens 7. Each row is one run, except where two runs are listed.
 
-**Generation keeps its speed while long prompts arrive.** Four streams generating code
-(reasoning off), with new 32k-token prompts arriving one after another:
+**Concurrent streams while new long prompts keep arriving.** Each stream generates
+4,000 tokens. While the streams run, new 32k-token prompts are sent one after another until
+they finish. The new prompts are prefilled either on the decode instance, which is what one
+instance does, or on the prefill instance, through the router.
 
-| Where the new prompts are prefilled | Per stream | All streams together |
-|---|---|---|
-| Nowhere (no other traffic) | 51.1 tok/s | 189 tok/s |
-| Prefill instance | 50.9 tok/s | 191 tok/s |
-| Decode instance (single-instance behaviour) | 13.9 tok/s | 49 tok/s |
+| Streams | Generating | New prompts prefilled on | Per stream | All streams together |
+|---|---|---|---|---|
+| 4 | code, reasoning off | nowhere (no other traffic) | 51.1 tok/s | 189 tok/s |
+| 4 | code, reasoning off | prefill instance | 50.9 tok/s | 191 tok/s |
+| 4 | code, reasoning off | decode instance | 13.9 tok/s | 49 tok/s |
+| 8 | code, reasoning off | nowhere (no other traffic) | 39.7 tok/s | 265 tok/s |
+| 8 | code, reasoning off | prefill instance | 38.7 tok/s | 273 tok/s |
+| 8 | code, reasoning off | decode instance | 31.0 tok/s | 162 tok/s |
+| 8 | prose, reasoning on | nowhere (no other traffic) | 23.1 tok/s | 183 tok/s |
+| 8 | prose, reasoning on | prefill instance | 23.3 tok/s | 174 tok/s |
 
-With eight streams: 39.7 tok/s per stream with no other traffic, 38.7 with prefill on
-the other instance, 31.0 when the decode instance prefills them itself. With eight prose
-streams (reasoning on): 23.1 and 23.3 tok/s per stream.
+**Generation speed does not depend on other requests being prefilled.** While the prefill
+instance processes the new prompts, every stream keeps the speed it has when nothing else
+is happening: 50.9 against 51.1 tok/s for four streams, 38.7 against 39.7 for eight, 23.3
+against 23.1 for prose with reasoning on. On one instance the same traffic takes most of
+the speed away from the running streams: 13.9 tok/s per stream instead of 51, and 31.0
+instead of 40.
+
+Every new prompt sent through the router in these runs was restored on the decode instance
+instead of being computed there (7, 4 and 4 prompts). With eight streams the decode
+instance is full, so an incoming prompt is prefilled on the other instance while it waits
+for a free slot. The runs with prefill on the decode instance lasted longer, so more
+prompts arrived in them (31 and 12); the per-stream speed is what compares.
+
+This was measured with 4 and 8 streams (8 is this core's number of concurrent request
+slots), new prompts of 32k tokens arriving one after another, and the single new prompts
+of the next table. Each row is one run. The together figures of eight streams differ by
+8 to 9 tok/s between the rows (265 and 273 tok/s; 183 and 174), which is within the
+spread between repeated runs of the same measurement (45.1 to 47.0 tok/s for one prose
+stream).
 
 **Running streams barely slow down for one new long prompt:**
 
@@ -192,7 +215,19 @@ From the host that reaches all nodes over SSH:
 ./manage-model-pd.sh start 7 0
 ```
 
-The two arguments are the draft setting of the 4-node setup. This starts, in this order:
+The two arguments are the draft setting of the 4-node setup.
+
+The launcher mounts two storage directories into every container. Set both before
+starting, on the host where you run the scripts (or in the configuration files):
+
+- `FLARE_MODELS11_MOUNT_SRC`: the directory that holds the core. It is mounted as
+  `/models11` in the containers, and the example configurations refer to it as
+  `/models11/flare-cores/...`.
+- `FLARE_MODELS2B_MOUNT_SRC`: mounted as `/models2b`. This core does not use it; any
+  existing directory of the 4-node setup will do.
+
+If one of them does not exist on a node, the launcher stops before starting anything and
+names the missing path. This starts, in this order:
 the pool manager if it is not running, the decode instance, the prefill instance, and the
 router. It takes about three minutes. Before starting, it checks that each node has no
 container and no GPU process left and at least 100 GiB of memory free.
@@ -249,9 +284,18 @@ environment variables; see its header.
 
 ## Not tested
 
-- Following this guide from a fresh installation. The setup was run on the publisher's
-  own eight nodes, with the same scripts in the form published here, except that
-  `start` and `stop` were exercised in the publisher's site-specific version.
+- Following this guide from a fresh installation, and running the example
+  configurations with their placeholders replaced by other values.
+
+**What was run with the published scripts** (2026-12-31, on the publisher's eight nodes,
+with the publisher's configurations): split-mode start (2 min 46 s from stopped, ending
+with the router answering), split-mode stop (no container left on any of the eight nodes),
+normal-mode start from a running split setup (ready after about 100 s, router and prefill
+instance gone, KV pool 5,217,344 tokens per rank), the return to split mode, and `status`.
+In both modes a correct API key was accepted and a wrong or missing key was refused.
+One request with a 32k-token prompt, sent while another stream was generating, was
+prefilled on the prefill instance and restored on the decode instance, and was answered
+correctly.
 - More than 8 concurrent requests, long soaks, prompts above 200k tokens, images and
   tools through the router, KV compression, RDMA transport for the pool, and a full disk
   cache.

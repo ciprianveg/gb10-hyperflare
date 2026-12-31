@@ -32,24 +32,31 @@ pd_ssh() { timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=8 "$@"; }
 pd_engine() { PD_INNER=1 FLARE_MODEL_CFG="$1" "$PD_LAUNCHER" "${@:2}"; }        # launcher call that skips the wrappers' mode switching
 
 pd_router_stop() { [ -n "${PD_ROUTER_HOST:-}" ] && pd_ssh "$PD_ROUTER_HOST" "pkill -f '[p]d_router.py'; sleep 1" >/dev/null 2>&1; return 0; }
+pd_remote_work() { pd_ssh "$1" "echo $PD_WORK" 2>/dev/null | tail -1; }   # the working directory as an absolute path on that host
 pd_router_start() {
   pd_router_stop
-  pd_ssh "$PD_ROUTER_HOST" "mkdir -p $PD_WORK $PD_WORK/logs" >/dev/null 2>&1
-  scp -q -o BatchMode=yes "$PD_ROOT/pd_router.py" "$PD_ROUTER_HOST:$PD_WORK/.pd_router.py.new" && \
-    pd_ssh "$PD_ROUTER_HOST" "mv $PD_WORK/.pd_router.py.new $PD_WORK/pd_router.py" >/dev/null 2>&1
+  local work; work="$(pd_remote_work "$PD_ROUTER_HOST")"
+  [ -n "$work" ] || { echo "router not started: no SSH access to $PD_ROUTER_HOST" >&2; return 1; }
+  pd_ssh "$PD_ROUTER_HOST" "mkdir -p $work $work/logs" >/dev/null 2>&1
+  scp -q -o BatchMode=yes "$PD_ROOT/pd_router.py" "$PD_ROUTER_HOST:$work/.pd_router.py.new" && \
+    pd_ssh "$PD_ROUTER_HOST" "mv $work/.pd_router.py.new $work/pd_router.py" || { echo "router not started: pd_router.py could not be copied to $PD_ROUTER_HOST:$work" >&2; return 1; }
   # launched in its own remote command: a stop by name inside the same command would match the launch itself
   pd_ssh "$PD_ROUTER_HOST" "P_URL=http://$PD_P_HEAD:$PD_PRE_PORT D_URL=http://$PD_ROUTER_HOST:$PD_ENGINE_PORT \
       API_KEY=$PD_API_KEY WARM=busy WARM_CHARS=$PD_WARM_CHARS BARRIER=$PD_BARRIER LISTEN=0.0.0.0:$PD_PORT \
-      LOG=$PD_WORK/logs/router.log nohup python3 $PD_WORK/pd_router.py > $PD_WORK/logs/router.out 2>&1 & \
-      sleep 2; tail -1 $PD_WORK/logs/router.out" 2>&1 | tail -1 | cut -c1-150
+      LOG=$work/logs/router.log nohup python3 $work/pd_router.py > $work/logs/router.out 2>&1 & \
+      sleep 2; tail -1 $work/logs/router.out" 2>&1 | tail -1 | cut -c1-150
+  [ "$(pd_code "http://$PD_ROUTER_HOST:$PD_PORT/v1/models")" = 200 ] && return 0
+  echo "router not started: no answer on $PD_ROUTER_HOST:$PD_PORT (see $work/logs/router.out there)" >&2; return 1
 }
 pd_manager_ensure() {  # started only if it is not listening; a manager restart needs both instances restarted
-  local up; up="$(pd_ssh "$PD_MANAGER" "ss -ltn | grep -c -E \":$PD_POOL_PORT \"" 2>/dev/null | tr -d '[:space:]')"
+  local up work; work="$(pd_remote_work "$PD_MANAGER")"
+  up="$(pd_ssh "$PD_MANAGER" "ss -ltn | grep -c -E \":$PD_POOL_PORT \"" 2>/dev/null | tr -d '[:space:]')"
   if [ "$up" = 1 ]; then echo "pool manager listening on $PD_MANAGER"; else
-    pd_ssh "$PD_MANAGER" "mkdir -p $PD_WORK" >/dev/null 2>&1
-    scp -q -o BatchMode=yes "$PD_ROOT/pd-stack.sh" "$PD_MANAGER:$PD_WORK/.pd-stack.sh.new" && \
-      pd_ssh "$PD_MANAGER" "mv $PD_WORK/.pd-stack.sh.new $PD_WORK/pd-stack.sh" >/dev/null 2>&1
-    pd_ssh "$PD_MANAGER" "bash $PD_WORK/pd-stack.sh manager ${PD_MANAGER_MEMORY:-4G} ${PD_MANAGER_STAGING:-12G}" 2>&1 | tail -2; fi
+    [ -n "$work" ] || { echo "pool manager not started: no SSH access to $PD_MANAGER" >&2; return 1; }
+    pd_ssh "$PD_MANAGER" "mkdir -p $work" >/dev/null 2>&1
+    scp -q -o BatchMode=yes "$PD_ROOT/pd-stack.sh" "$PD_MANAGER:$work/.pd-stack.sh.new" && \
+      pd_ssh "$PD_MANAGER" "mv $work/.pd-stack.sh.new $work/pd-stack.sh" >/dev/null 2>&1
+    pd_ssh "$PD_MANAGER" "PD_WORK=$work bash $work/pd-stack.sh manager ${PD_MANAGER_MEMORY:-4G} ${PD_MANAGER_STAGING:-12G}" 2>&1 | tail -2; fi
 }
 pd_nodes_clear() {  # before a start: no container, no GPU process and at least 100 GiB free on each listed node
   local h r ok=1
@@ -90,7 +97,7 @@ pd_leave_split() {
 pd_start() {
   pd_split_files_ok || return 1; pd_load
   echo "== split mode: pool manager ($PD_MANAGER), decode instance (${PD_DEC_HOSTS[*]}), prefill instance (${PD_PRE_HOSTS[*]}), router ($PD_ROUTER_HOST:$PD_PORT)"
-  pd_manager_ensure
+  pd_manager_ensure || return 1
   pd_router_stop
   pd_engine "$PD_DEC_SPLIT" stop >/dev/null 2>&1
   pd_engine "$PD_DEC_PLAIN" stop >/dev/null 2>&1
@@ -100,7 +107,7 @@ pd_start() {
   [ "$(pd_code "http://$PD_P_HEAD:$PD_PORT/health")" = 200 ] || pd_engine "$PD_PRE" start "$@" >/dev/null 2>&1
   echo "decode instance (port $PD_ENGINE_PORT): $(pd_wait "http://$PD_ROUTER_HOST:$PD_ENGINE_PORT/health")"
   echo "prefill instance: $(pd_wait "http://$PD_P_HEAD:$PD_PRE_PORT/health")"
-  pd_router_start >/dev/null
+  pd_router_start >/dev/null || { echo "split mode incomplete: both instances are up, the router is not, and port $PD_PORT is closed" >&2; return 1; }
   [ "$(pd_code "http://$PD_ROUTER_HOST:$PD_PORT/v1/models")" = 200 ] && echo "split mode up: API http://$PD_ROUTER_HOST:$PD_PORT/v1 (the router pre-warms long prompts on the prefill instance only while the decode instance is busy)"
 }
 pd_stop() {
