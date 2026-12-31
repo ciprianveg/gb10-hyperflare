@@ -38,7 +38,7 @@ guaranteed result.
 | Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 1 | 81 tokens/s | 81 tokens/s |
 | | 4 | 51 tokens/s | 189 tokens/s |
 | | 8 | 40 tokens/s | 265 tokens/s |
-| Prose generation (llama-benchy, 1,024 generated tokens per request) | 1 | about 60 tokens/s | about 60 tokens/s |
+| Prose generation (llama-benchy, 1,024 generated tokens per request) | 1 | 56 tokens/s | 56 tokens/s |
 | | 4 | 33 tokens/s | 124 tokens/s |
 | | 8 | 26 tokens/s | 195 tokens/s |
 | Prefill of a 16,384-token prompt | 1 | 3,750 tokens/s | |
@@ -46,6 +46,17 @@ guaranteed result.
 The core accepts up to 8 concurrent requests. The prose figures at 4 and 8 requests
 were measured through the publisher's request router in a configuration where it
 passes requests straight to the engine.
+
+### llama-benchy 0.4.0 (latency mode, API)
+
+One request at a time, 1,024 generated tokens per request, draft tokens set to 7,
+measured 2026-12-31 09:03:31. `ctx` (cached context depth) is 0 for every row.
+
+| prompt tokens | prefill tokens/s | generation tokens/s | peak generation tokens/s | time to first token |
+|---:|---:|---:|---:|---:|
+| 16,384 | 3,774.7 | 55.89 | 56.0 | 4.34 s |
+| 65,000 | 3,632.6 | 57.64 | 58.0 | 17.90 s |
+| 163,840 | 3,495.5 | 58.49 | 59.0 | 46.88 s |
 
 ### Reproducing the code-generation benchmark
 
