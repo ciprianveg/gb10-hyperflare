@@ -282,13 +282,11 @@ environment variables; see its header.
 
 ## Limits
 
-- **Prompt size.** The largest prompt the pool manager can hand over is set by its staging
-  area (`pd-stack.sh manager <memory> <staging>`). The area must hold the checkpoint of one
-  prompt as a single block, so it grows in steps: 12 GiB handed over prompts of up to 150k
-  tokens and 16 GiB up to 200k in measurements. The example uses 32 GiB, the next step,
-  which is sized for prompts of about 400k tokens; the exact figure for 32 GiB is still to
-  be measured. A prompt above the limit is computed on the decode instance instead; it is
-  answered correctly and takes longer, about one minute of prefill per 100k tokens.
+- **Prompt size.** Prompts of up to 200k tokens are handed over. A longer prompt is computed
+  on the decode instance instead; it is answered correctly and takes longer, about one minute
+  of prefill per 100k tokens. The pool manager's staging area must be large enough for this:
+  12 GiB handed over prompts of up to 150k tokens and 16 GiB up to 200k, so the example's
+  32 GiB leaves room.
 - **Prompts sent at once.** Of four long prompts sent together through the router, three were
   handed over in the runs made; the fourth was computed on the decode instance.
 - **Benchmarks that send one request at a time** (RigMark, for example) do not exercise the

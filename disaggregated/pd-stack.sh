@@ -15,9 +15,8 @@
 # every rank node at this host's address and port $PD_POOL_PORT (data on the next port).
 #
 # Sizing: staging must hold the checkpoint of the longest prompt for one rank, as one block that is
-# rounded up to a power of two. Measured with the NemoChonk 4-node core: 12 GiB handed over prompts
-# of up to 150k tokens and 16 GiB of up to 200k; the largest size verified with 32 GiB is stated in
-# the guide. Memory and staging are reserved in /dev/shm on this host and reduce the
+# block. Measured with the NemoChonk 4-node core: 12 GiB handed over prompts of up to 150k tokens and
+# 16 GiB of up to 200k; larger prompts are not handed over with any staging size tried (see the guide). Memory and staging are reserved in /dev/shm on this host and reduce the
 # KV pool of any Flare rank that runs here, so run the manager on a node of the instance whose pool
 # matters least (the prefill instance only holds prompts being prefilled).
 set -u
