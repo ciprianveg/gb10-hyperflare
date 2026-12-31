@@ -9,6 +9,7 @@ the pieces needed to reproduce the export and to launch it:
 | `README.md` | model card (mirrored on the Hugging Face repository) |
 | `recipes/hyperflare-blackwell-recipes/` | snapshot of the `hyperflare_recipes` package (with its `LICENSE`, `NOTICE` and `pyproject.toml`) that the core was exported with: upstream `local-inference-lab/hyperflare-blackwell-recipes` at commit `d26b37ab4b4f602905a3297703b22435f5eccb05`. Only the `mistral5` recipe is used here. |
 | `packaging/nemochonk-tp4/` | example launch files with placeholders instead of local paths and keys, and `game-bench-thinking-none.sh` (reproduces the Snake-game coding benchmark with reasoning off) |
+| `benchmarks/rigmark/` | RigMark protocol 1.3.0 receipt, share card, metadata and the command used for the published performance cells |
 
 The serving source in this branch is identical to branch `glm54-gb10-tp8`
 (tag `glm54-tp8-v2`); the runtime binary is shared with the GLM-5.4 GB10 release

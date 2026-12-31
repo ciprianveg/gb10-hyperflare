@@ -1,0 +1,15 @@
+{
+  "hardware": "4x NVIDIA DGX Spark (GB10, SM121), 128 GB unified memory each",
+  "topology": "TP4, one rank per node across 4 nodes, dual-rail RoCEv2 switched fabric",
+  "negotiated_link_speed": "100 Gb/s per rail, 2 rails per peer (rocep1s0f1, roceP2p1s0f0)",
+  "model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+  "model_revision": "418b84aa0a1f4c912fe220f544f515a44b259389",
+  "quantisation": "MXFP4 routed experts as shipped; MXFP8 grouped-dot-product attention projections, dense projections and drafter head",
+  "kv_cache_dtype": "FP8 E4M3 with block-128 scales",
+  "serving_engine": "Flare (hyperflare-inference fork v0.7.11-6-g83698298c), flare binary sha256 91249f8755a68754d8084564c018dde6ee6a71b6572fb3dda4fa78262d490963",
+  "serving_image": "sha256:4d668f11127fe0f245b23bb26737951d6cbbcb0ca2ec6f17b33ef9745f12bed6",
+  "drafter": "built-in MTP depth 3, adaptive draft widths 1,2,3,4,5,8; served with --mtp-draft-tokens 7",
+  "context_limit": 1048576,
+  "scheduler": "max_concurrency 8, prefill chunk 16384, scheduler policy throughput, --no-history-drafts, --memory-limit=-2G, --kv-cache-limit auto",
+  "competing_traffic": "none on the TP4 nodes (.111-.114); the separate 8-node GLM-5.4 deployment on .11-.18 shares only the fabric switch"
+}

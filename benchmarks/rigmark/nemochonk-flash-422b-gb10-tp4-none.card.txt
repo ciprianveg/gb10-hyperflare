@@ -1,0 +1,67 @@
+╭────────────────────────────────────────────────────────────────────────╮
+│                                                                        │
+│  R I G M A R K   //   AGENT WORKLOAD RECEIPT                           │
+│  BENCHMARKS LOCAL AI HOW CODING AGENTS ACTUALLY USE IT                 │
+│  ●  15/15 BASIC OUTPUT GATES PASSED                                    │
+│                                                                        │
+├─ MODEL ────────────────────────────────────────────────────────────────┤
+│                                                                        │
+│  NemoChonk-Flash-422B-A24B-Preview                                     │
+│                                                                        │
+├─ SINGLE STREAM ────────────────────────────────────────────────────────┤
+│                                                                        │
+│  WORKLOAD         tok/s       Range tok/s   Last (s)    Checks         │
+│  PROSE             45.1         43.5–46.4       15.3     ✓ 5/5         │
+│  CODE              74.1         72.0–76.6       30.9     ✓ 5/5         │
+│  STRUCTURED*       97.4         89.0–98.4        7.1     ✓ 5/5         │
+│                                                                        │
+│  * Predictable JSON ceiling; not general agent performance.            │
+│  Decode medians are estimates; rates include streamed reasoning.       │
+│                                                                        │
+├─ PREFILL ──────────────────────────────────────────────────────────────┤
+│                                                                        │
+│  DEPTH       Cold tok/s      Cold TTFT (s)    Replay TTFT (s)          │
+│  8K               3,697               2.22               0.02          │
+│  32K              3,659               8.96               0.02          │
+│  64K              3,608              18.16               0.02          │
+│  Medians; replay is an immediate repeat, not a proven hit.             │
+│                                                                        │
+├─ CAPPED CONCURRENT GENERATION ─────────────────────────────────────────┤
+│                                                                        │
+│  Aggregate tok/s: C1 62.8 | C2 100.1 | C4 148.7                        │
+│  C4: 0/12 normal stops; 12/12 with visible output.                     │
+│  Capped throughput includes reasoning; not completed agent tasks.      │
+│                                                                        │
+├─ APPLIANCE ────────────────────────────────────────────────────────────┤
+│                                                                        │
+│  Hardware: 4x NVIDIA DGX Spark (GB10, SM121), 128 GB unified memory    │
+│    each                                                                │
+│  Topology: TP4, one rank per node across 4 nodes, dual-rail RoCEv2     │
+│    switched fabric                                                     │
+│  Checkpoint: mistralai/NemoChonk-Flash-422B-A24B-Preview @ 418b84aa0a1f│
+│  Quantisation: MXFP4 routed experts as shipped; MXFP8                  │
+│    grouped-dot-product attention projections, dense projections and    │
+│    drafter head                                                        │
+│  KV cache: FP8 E4M3 with block-128 scales                              │
+│  Engine: Flare (hyperflare-inference fork v0.7.11-6-g83698298c), flare │
+│    binary sha256                                                       │
+│    91249f8755a68754d8084564c018dde6ee6a71b6572fb3dda4fa78262d490963    │
+│                                                                        │
+├─ SETTINGS ─────────────────────────────────────────────────────────────┤
+│                                                                        │
+│  SUITE: DEFAULT SETTINGS                                               │
+│  REQUEST: {"reasoning_effort": "none"}                                 │
+│  Temperature 0.0 | top_p 1.0 | seed 20260905 | protocol 1.3.0          │
+│  Decode: 5 runs, 8192-token cap | Prefill: 8K/32K/64K, 3 pairs         │
+│  Concurrency: C1/C2/C4, 3 rounds, 256-token cap; workload code         │
+│  Cache isolation: random-salt-per-pair                                 │
+│  Comparison ID: nemochonk-gb10-tp4-20261231-none                       │
+│                                                                        │
+├─ RECEIPT ──────────────────────────────────────────────────────────────┤
+│                                                                        │
+│  SOURCE     git:218c8ae89a87  •  clean                                 │
+│  JSON sha256:1d0ccb9c34869373…                                         │
+│  SHARE THE CARD • LINK THE JSON RECEIPT • #RIGMARK                     │
+│  github.com/alexellis/rigmark                                          │
+│                                                                        │
+╰────────────────────────────────────────────────────────────────────────╯

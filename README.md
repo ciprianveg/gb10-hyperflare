@@ -58,6 +58,27 @@ measured 2026-12-31 09:03:31. `ctx` (cached context depth) is 0 for every row.
 | 65,000 | 3,632.6 | 57.64 | 58.0 | 17.90 s |
 | 163,840 | 3,495.5 | 58.49 | 59.0 | 46.88 s |
 
+### RigMark 0.0.4 (protocol 1.3.0)
+
+One 4-node TP4 instance, draft tokens 7, quiet endpoint, reasoning turned off with
+`reasoning_effort: none`, 8,192-token cap per decode sample, five runs per workload,
+comparison ID `nemochonk-gb10-tp4-20261231-none`. Receipt and card:
+`benchmarks/rigmark/` in branch `nemochonk-gb10-tp4`.
+
+| RigMark cell | Result (median) |
+|---|---|
+| Decode, one stream — prose | 45.1 tokens/s (range 43.5–46.4) |
+| Decode, one stream — code | 74.1 tokens/s (range 72.0–76.6) |
+| Decode, one stream — structured JSON | 97.4 tokens/s (range 89.0–98.4) |
+| Cold prefill 8K / 32K / 64K | 3,697 / 3,659 / 3,608 tokens/s |
+| Time to first token, 8K / 32K / 64K | 2.22 / 8.96 / 18.16 s (replay 0.02 s) |
+| Capped concurrency (code, 256 tokens) | C1 62.8, C2 100.1, C4 148.7 tokens/s together |
+| Basic output gates | 15/15 passed |
+
+RigMark measures agent-shaped prompts; its prose cell is lower than the llama-benchy
+prose row above because the prompt, output length and thinking setting differ. The core
+fixes sampling, so RigMark's temperature/top_p request values are ignored.
+
 ### Reproducing the code-generation benchmark
 
 `packaging/nemochonk-tp4/game-bench-thinking-none.sh` in branch `nemochonk-gb10-tp4`
