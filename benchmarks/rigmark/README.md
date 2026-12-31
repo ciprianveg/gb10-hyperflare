@@ -1,21 +1,22 @@
 # RigMark run — NemoChonk-Flash-422B-A24B, GB10 TP4
 
-- **RigMark:** `github.com/alexellis/rigmark` tag `v0.0.4` (git `218c8ae89a87`, clean), protocol 1.3.0.
-- **Result:** `nemochonk-flash-422b-gb10-tp4-none.json` (raw receipt, sha256
-  `1d0ccb9c34869373…` per the card) and `nemochonk-flash-422b-gb10-tp4-none.card.txt`.
+- **Source:** RigMark `github.com/alexellis/rigmark` tag `v0.0.4` (git `218c8ae89a87`, clean), protocol 1.3.0.
+- **Result:** `nemochonk-flash-422b-gb10-tp4.json` (raw receipt, sha256 `051988c8b2b69182…`) and
+  `nemochonk-flash-422b-gb10-tp4.card.txt`.
 - **Metadata:** `metadata.json` (operator-declared appliance fields embedded in the receipt).
-- **Run:** single 4-node TP4 instance (`flare run` of the published core, draft tokens 7,
-  max concurrency 8), quiet endpoint, `reasoning_effort: none` in every request
-  (`--extra-body '{"reasoning_effort":"none"}'`), comparison ID
-  `nemochonk-gb10-tp4-20261231-none`.
+- **Run:** one 4-node TP4 instance running the published core (draft tokens 7, max concurrency 8),
+  reached through the publisher's request router, which passed every request of this run directly
+  to that instance; the metadata describes that arrangement. Quiet nodes, `reasoning_effort: none`
+  in every request (`--extra-body '{"reasoning_effort":"none"}'`), comparison ID
+  `nemochonk-gb10-tp4-20261231-pd-run2`.
 - **Command used:**
 
   ```sh
   OPENAI_API_KEY=YOUR_KEY python3 bench.py \
     --base-url http://HOST:8000 \
     --model NemoChonk-Flash-422B-A24B-Preview \
-    --label nemochonk-flash-422b-gb10-tp4-none \
-    --comparison-id nemochonk-gb10-tp4-20261231-none \
+    --label nemochonk-flash-422b-gb10-tp4 \
+    --comparison-id nemochonk-gb10-tp4-20261231-pd-run2 \
     --metadata metadata.json \
     --extra-body '{"reasoning_effort":"none"}'
   ```
@@ -24,12 +25,12 @@
 
 | RigMark cell | Result |
 |---|---|
-| Decode, one stream — prose | 45.1 tok/s (range 43.5–46.4), last output 15.3 s |
-| Decode, one stream — code | 74.1 tok/s (72.0–76.6), last output 30.9 s |
-| Decode, one stream — structured JSON | 97.4 tok/s (89.0–98.4), last output 7.1 s |
-| Cold prefill 8K / 32K / 64K | 3,697 / 3,659 / 3,608 tok/s (TTFT 2.22 / 8.96 / 18.16 s) |
-| Immediate replay TTFT | 0.02 s |
-| Capped concurrent generation (code, 256-token cap) | C1 62.8, C2 100.1, C4 148.7 aggregate tok/s |
+| Decode, one stream — prose | 47.0 tok/s (range 46.3–47.5), last output 14.5 s |
+| Decode, one stream — code | 79.0 tok/s (74.2–80.1), last output 25.6 s |
+| Decode, one stream — structured JSON | 94.7 tok/s (93.9–99.2), last output 7.3 s |
+| Cold prefill 8K / 32K / 64K | 3,699 / 3,693 / 3,646 tok/s (TTFT 2.21 / 8.87 / 17.98 s) |
+| Immediate replay TTFT | 0.01–0.03 s |
+| Capped concurrent generation (code, 256-token cap) | C1 65.7, C2 102.2, C4 145.4 aggregate tok/s |
 | Output gates | 15/15 passed |
 
 `reasoning_effort: none` is a model-specific setting and makes this a no-thinking run; the

@@ -60,19 +60,24 @@ measured 2026-12-31 09:03:31. `ctx` (cached context depth) is 0 for every row.
 
 ### RigMark 0.0.4 (protocol 1.3.0)
 
-One 4-node TP4 instance, draft tokens 7, quiet endpoint, reasoning turned off with
-`reasoning_effort: none`, 8,192-token cap per decode sample, five runs per workload,
-comparison ID `nemochonk-gb10-tp4-20261231-none`. Receipt and card:
-`benchmarks/rigmark/` in branch `nemochonk-gb10-tp4`.
+Source: RigMark (`github.com/alexellis/rigmark`, tag `v0.0.4`, git `218c8ae89a87`,
+clean), one run. One 4-node TP4 instance running the published core, draft tokens 7,
+quiet nodes, reasoning turned off with `reasoning_effort: none`, 8,192-token cap per
+decode sample, five runs per workload, comparison ID
+`nemochonk-gb10-tp4-20261231-pd-run2`. The instance was reached through the
+publisher's request router, which passed every request of this run directly to it;
+the metadata in the receipt describes that arrangement. Receipt and card:
+`benchmarks/rigmark/` in branch `nemochonk-gb10-tp4` (raw receipt
+`nemochonk-flash-422b-gb10-tp4.json`, sha256 `051988c8b2b69182…`).
 
 | RigMark cell | Result (median) |
 |---|---|
-| Decode, one stream — prose | 45.1 tokens/s (range 43.5–46.4) |
-| Decode, one stream — code | 74.1 tokens/s (range 72.0–76.6) |
-| Decode, one stream — structured JSON | 97.4 tokens/s (range 89.0–98.4) |
-| Cold prefill 8K / 32K / 64K | 3,697 / 3,659 / 3,608 tokens/s |
-| Time to first token, 8K / 32K / 64K | 2.22 / 8.96 / 18.16 s (replay 0.02 s) |
-| Capped concurrency (code, 256 tokens) | C1 62.8, C2 100.1, C4 148.7 tokens/s together |
+| Decode, one stream — prose | 47.0 tokens/s (range 46.3–47.5) |
+| Decode, one stream — code | 79.0 tokens/s (range 74.2–80.1) |
+| Decode, one stream — structured JSON | 94.7 tokens/s (range 93.9–99.2) |
+| Cold prefill 8K / 32K / 64K | 3,699 / 3,693 / 3,646 tokens/s |
+| Time to first token, 8K / 32K / 64K | 2.21 / 8.87 / 17.98 s (immediate replay 0.01–0.03 s) |
+| Capped concurrency (code, 256 tokens) | C1 65.7, C2 102.2, C4 145.4 tokens/s together |
 | Basic output gates | 15/15 passed |
 
 RigMark measures agent-shaped prompts; its prose cell is lower than the llama-benchy

@@ -11,5 +11,6 @@
   "drafter": "built-in MTP depth 3, adaptive draft widths 1,2,3,4,5,8; served with --mtp-draft-tokens 7",
   "context_limit": 1048576,
   "scheduler": "max_concurrency 8, prefill chunk 16384, scheduler policy throughput, --no-history-drafts, --memory-limit=-2G, --kv-cache-limit auto",
-  "competing_traffic": "none on the TP4 nodes (.111-.114); the separate 8-node GLM-5.4 deployment on .11-.18 shares only the fabric switch"
+  "competing_traffic": "none besides the router and the idle prefill instance on separate nodes (.115-.118); the separate 8-node GLM-5.4 deployment on .11-.18 shares only the fabric switch",
+  "serving_layout": "split prefill/decode: decode instance .111-.114 (this endpoint), prefill instance .115-.118 (same core), shared prefix-cache pool; a router on .111:5001 pre-warms long prompts on the prefill instance only while the decode instance is busy"
 }
