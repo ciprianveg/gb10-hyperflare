@@ -280,18 +280,20 @@ code with reasoning off; each row is one run.
 | 8 | nowhere | 39.7 tok/s | 265 tok/s |
 | 8 | prefill instance | 38.7 tok/s | 273 tok/s |
 | 4 | decode instance, prefill running continuously | 4.7 tok/s | 14.7 tok/s |
+| 7 | decode instance, prefill running continuously | 8.4 tok/s | 51 tok/s |
 
 The first four rows were measured with new 32k-token prompts offered one at a time. The
-last row used fresh 100k-token prompts sent to the decode instance directly, two in flight
-for the whole window, so that prefill runs continuously on it. With eight generating
-streams the instance is full and a prompt to be prefilled has no free slot; that case is
-not measured.
+last two rows used fresh 100k-token prompts sent to the decode instance directly for the
+whole window, so that prefill runs continuously on it (two in flight for four streams; one
+at a time in the eighth request slot for seven streams, which ran at 40.0 tok/s each with
+no other traffic). With eight generating streams the instance is full and a prompt to be
+prefilled has no free slot; that case is not measured.
 
 **Generation speed does not depend on other requests being prefilled.** While the prefill
 instance processes the new prompts, every stream keeps the speed it has when nothing else
 is happening (50.9 against 51.1 tok/s for four streams, 38.7 against 39.7 for eight). On
-one instance, prefill work takes compute away from the streams, down to 4.7 tok/s per
-stream when it runs continuously.
+one instance, prefill work takes compute away from the streams: to 4.7 tok/s per stream
+for four streams and 8.4 for seven when it runs continuously.
 
 A single request on an idle service is not faster; the cache store costs 3.8% of the
 decode instance's KV pool. Prompts up to 150k tokens were handed over; a 200k-token
