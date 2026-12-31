@@ -297,7 +297,8 @@ for four streams and 8.4 for seven when it runs continuously.
 
 A single request on an idle service is not faster. The decode instance keeps a KV pool
 of 4.97 million tokens per rank and writes nothing to disk; the prefill instance writes
-each prompt it prefills to its nodes' local disks. decode instance's KV pool. Prompts are handed over when they first arrive and answered
+each prompt it prefills to its nodes' local disks, compressed. Prompts are handed over
+when they first arrive and answered
 correctly at every length tested, up to 800k tokens; a 400k-token prompt is served about
 135 s after it is sent, against 250 s when it is computed on the decode instance.
 
