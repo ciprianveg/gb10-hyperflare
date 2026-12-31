@@ -270,25 +270,28 @@ On eight DGX Spark nodes the same core can run as two instances: four nodes gene
 prefilled on one instance is handed to the other through a shared prefix-cache pool and
 is not computed again. Generation keeps its speed while new long prompts arrive:
 
-**Concurrent streams while new long prompts keep arriving.** Each stream generates 4,000
-tokens; new 32k-token prompts are sent one after another while the streams run. Each row
-is one run.
+**Concurrent streams while new long prompts arrive.** Each stream generates 4,000 tokens of
+code with reasoning off; each row is one run.
 
-| Streams | Generating | New prompts prefilled on | Per stream | Together |
-|---|---|---|---|---|
-| 4 | code, reasoning off | nowhere | 51.1 tok/s | 189 tok/s |
-| 4 | code, reasoning off | prefill instance | 50.9 tok/s | 191 tok/s |
-| 4 | code, reasoning off | decode instance | 13.9 tok/s | 49 tok/s |
-| 8 | code, reasoning off | nowhere | 39.7 tok/s | 265 tok/s |
-| 8 | code, reasoning off | prefill instance | 38.7 tok/s | 273 tok/s |
-| 8 | code, reasoning off | decode instance | 31.0 tok/s | 162 tok/s |
-| 8 | prose, reasoning on | prefill instance | 23.3 tok/s | 174 tok/s |
+| Streams | New prompts prefilled on | Per stream | Together |
+|---|---|---|---|
+| 4 | nowhere | 51.1 tok/s | 189 tok/s |
+| 4 | prefill instance | 50.9 tok/s | 191 tok/s |
+| 8 | nowhere | 39.7 tok/s | 265 tok/s |
+| 8 | prefill instance | 38.7 tok/s | 273 tok/s |
+| 4 | decode instance, prefill running continuously | 4.7 tok/s | 14.7 tok/s |
+| 8 | decode instance, prefill running continuously | 17.1 tok/s | 85.9 tok/s |
+
+The first four rows were measured with new 32k-token prompts offered one at a time. The
+last two used fresh 100k-token prompts sent to the decode instance directly, two in flight
+for the whole window; with eight streams the instance is full and incoming prompts wait
+for a free slot, so fewer are prefilled and the streams keep more speed.
 
 **Generation speed does not depend on other requests being prefilled.** While the prefill
 instance processes the new prompts, every stream keeps the speed it has when nothing else
 is happening (50.9 against 51.1 tok/s for four streams, 38.7 against 39.7 for eight). On
-one instance the same traffic slows the running streams to 13.9 tok/s per stream instead
-of 51, and to 31.0 instead of 40.
+one instance, prefill work takes compute away from the streams, down to 4.7 tok/s per
+stream when it runs continuously.
 
 A single request on an idle service is not faster; the cache store costs 3.8% of the
 decode instance's KV pool. Prompts up to 150k tokens were handed over; a 200k-token
@@ -303,8 +306,8 @@ prompt was computed again on the decode instance.
   `flare-linux-aarch64` as for 4 nodes.
 
 The rank containers of an instance with the cache store run with Docker's default
-syscall filter disabled. Measured on 2026-12-31 on eight nodes with one run per figure;
-the guide lists what was not tested.
+syscall filter disabled. Measured on 2026-12-31 on eight nodes, one run per row. The guide states the two loads
+and lists what was not tested.
 
 ## Credits
 
