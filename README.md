@@ -29,15 +29,23 @@ checkpoint, and it supports the model's image input.
 
 ## Performance
 
-Measured by the publisher on four GB10 nodes with the core in this repository,
-one request at a time, with draft tokens set to 7. Each figure is from a single
-run and is indicative, not a guaranteed result.
+Measured by the publisher on four GB10 nodes with the core in this repository and
+draft tokens set to 7. Each figure is from a single run and is indicative, not a
+guaranteed result.
 
-| Workload | Speed |
-|---|---|
-| Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 81 tokens/s |
-| Prose generation | about 60 tokens/s |
-| Prefill of a 16,384-token prompt | about 3,750 tokens/s |
+| Workload | Concurrent requests | Per request | All requests together |
+|---|---|---|---|
+| Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 1 | 81 tokens/s | 81 tokens/s |
+| | 4 | 51 tokens/s | 189 tokens/s |
+| | 8 | 40 tokens/s | 265 tokens/s |
+| Prose generation (llama-benchy, 1,024 generated tokens per request) | 1 | about 60 tokens/s | about 60 tokens/s |
+| | 4 | 33 tokens/s | 124 tokens/s |
+| | 8 | 26 tokens/s | 195 tokens/s |
+| Prefill of a 16,384-token prompt | 1 | 3,750 tokens/s | |
+
+The core accepts up to 8 concurrent requests. The prose figures at 4 and 8 requests
+were measured through the publisher's request router in a configuration where it
+passes requests straight to the engine.
 
 With reasoning left on, output tokens are mostly reasoning text; see
 [Sampling is fixed in this core](#sampling-is-fixed-in-this-core) for how to
