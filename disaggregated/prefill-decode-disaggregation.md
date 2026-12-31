@@ -44,32 +44,28 @@ request slot. Seven streams with no other traffic ran at 40.0 tok/s each (37.2 t
 | 4 | 29 (about 3,130 tok/s of prompt over the window) | 4.7 tok/s (4.3 to 5.3) | 14.7 tok/s | 927 s |
 | 7 | 13 (about 2,680 tok/s of prompt over the window) | 8.4 tok/s (8.0 to 8.9) | 51.1 tok/s | 485 s |
 
-With four streams the decode instance spends nearly all of its time prefilling and the
-streams slow to 4.7 tok/s each. With seven streams and one slot prefilling without pause
-they run at 8.4 tok/s each, against 40.0 with no other traffic. An earlier run with a
-lighter load (32k prompts offered one at a time) gave 13.9 and 31.0 tok/s per stream for
-4 and 8 streams.
+**Reading the two tables together.** While the prefill instance processes the new prompts,
+every stream keeps the speed it has when nothing else is happening: 50.9 against 51.1
+tok/s for four streams, 38.7 against 39.7 for eight, 23.3 against 23.1 for prose with
+reasoning on. On one instance, prefill work takes compute away from the streams: to
+4.7 tok/s each for four streams and 8.4 each for seven, against 40.0 for seven streams with
+no other traffic. An earlier run with a lighter load on one instance (32k prompts offered
+one at a time) gave 13.9 and 31.0 tok/s per stream for 4 and 8 streams.
 
 The instance serves 8 requests at most, so with eight generating streams a prompt to be
 prefilled has no free slot and waits; continuous prefill with eight generating streams
 was not measured.
-
-**Reading the two tables together.** While the prefill instance processes the new prompts,
-every stream keeps the speed it has when nothing else is happening: 50.9 against 51.1
-tok/s for four streams, 38.7 against 39.7 for eight, 23.3 against 23.1 for prose with
-reasoning on. On one instance, prefill work takes compute away from the streams, down to
-4.7 tok/s per stream when it runs continuously.
 
 The tables were not measured under the same load. The prefill-instance rows carry the
 32k prompts offered one at a time; they were not repeated with the continuous 100k load.
 One run of four streams with that continuous load sent through the router gave 40.5 tok/s
 per stream (34.8 to 49.6), below the 50.9 of the table; it was not repeated.
 
-Every new prompt sent through the router in the runs of the first table was restored on
-the decode instance instead of being computed there (7, 4 and 4 prompts). Each row is one
-run. The together figures of eight streams differ by 8 to 9 tok/s between rows of the first
-table (265 and 273 tok/s; 183 and 174), which is within the spread between repeated runs
-of the same measurement (45.1 to 47.0 tok/s for one prose stream).
+Every new prompt sent through the router in the runs of the first table was handed over
+to the decode instance instead of being computed there (7, 4 and 4 prompts). The together
+figures of eight streams differ by 8 to 9 tok/s between rows of the first table (265 and
+273 tok/s; 183 and 174), which is within the spread between repeated runs of the same
+measurement (45.1 to 47.0 tok/s for one prose stream).
 
 **Running streams barely slow down for one new long prompt:**
 
@@ -84,7 +80,8 @@ of the same measurement (45.1 to 47.0 tok/s for one prose stream).
 to the decode instance, and pre-warming elsewhere would only add 0.4 to 0.9 s to the first
 token. The prefill instance processes long prompts one after another, at about the speed
 of a single instance (about 3,600 tokens/s for this core). The gain is that this work
-no longer interrupts generation.
+no longer interrupts generation. Benchmarks that send one request at a time (RigMark,
+for example) therefore show the same results as in normal mode.
 
 **It costs a little capacity on the decode instance.** The cache store reduces its KV
 pool from 5,169,152 to 4,964,352 tokens per rank (3.8%) and changes neither generation
@@ -133,8 +130,9 @@ the public API port on the decode head node. For each request:
    for requests of at least 16,000 bytes; on an idle service the request goes straight to
    the decode instance.
 2. Pre-warm: the `max_tokens: 1` request goes to the prefill instance.
-3. It waits 0.5 s, and then until the prefill instance reports that the checkpoint is
-   stored (at most 3 s in total).
+3. It waits 0.5 s, and then until the prefill instance has nothing left to hand to
+   the pool. For short prompts it waits at most 3 s in total; for long prompts the
+   maximum grows with the prompt length.
 4. The client's request is forwarded unchanged to the decode instance, which restores the
    checkpoint, and the response is relayed byte for byte.
 
@@ -156,14 +154,15 @@ prefill instance is unreachable, everything is served by the decode instance alo
   cache, with a size limit of 60 GiB in the example. A newly prefilled prompt is written to
   it once, about 0.85 GiB per node for a 100k-token prompt; a prompt that is sent again is
   not written again.
-- On the pool manager's host: 24 GiB free in `/dev/shm` (4 GiB of memory and 20 GiB of
-  staging in the example), a local disk for its store, and `selene` (see step 1). The store
-  keeps the prompts handed over since the manager was started and starts empty at every
-  manager start; the disk needs room for its budget, 128 GiB in the example, which keeps the store below the free space of that disk.
+- On the pool manager's host: 34 GiB free in `/dev/shm` (14 GiB of memory and 20 GiB of
+  staging in the example), a local disk for its store, and `selene` (see step 1). Checkpoints that fit the manager's memory are kept there; larger ones go to its
+  store on disk, which starts empty at every manager start. The disk needs room for the
+  store's budget, 128 GiB in the example, which keeps the store below the free space of
+  that disk.
 - The host where you run the start scripts must reach the head nodes of both instances
   over SSH without a password, as for the 4-node setup.
 
-**Where the manager runs matters.** Its 24 GiB of shared memory sit on its host, and an
+**Where the manager runs matters.** Its 34 GiB of shared memory sit on its host, and an
 instance sizes its KV pool by its smallest rank. Put it on a node of the **prefill**
 instance, whose pool only needs to hold prompts being prefilled. With the manager on a
 prefill node the decode instance keeps a KV pool of 4,964,352 tokens per rank; on a decode
@@ -186,17 +185,15 @@ The files are in this folder, on Hugging Face in
 ### 1. Get the pool manager program
 
 Either download the prebuilt `selene-linux-aarch64` from the Hugging Face folder above
-(check it with the published SHA-256), or build it from the source tree on the branch.
-It needs Rust 1.88 or newer and `protoc`:
+(check it with the published SHA-256), or build it from the source tree of the runtime
+binary (on this branch), which needs Rust 1.88 or newer and `protoc`. A manager built from
+a different version of that source is refused when an instance connects:
 
 ```sh
 cd selene-manager            # of the source tree; it uses ../eos and ../selene
 cargo build --release --locked
 # result: target/release/selene
 ```
-
-Build it from the same source tree as the runtime binary; a manager of a different
-protocol version is refused when an instance connects.
 
 Put the program on the manager host (a node of the prefill instance) at
 `~/flare-pd/selene` and make it executable.
@@ -230,7 +227,11 @@ From the host that reaches all nodes over SSH:
 ./manage-model-pd.sh start 7 0
 ```
 
-The two arguments are the draft setting of the 4-node setup.
+The two arguments are the draft setting of the 4-node setup. This starts, in this order:
+the pool manager if it is not running, the decode instance, the prefill instance and the
+router. It takes about three minutes. Before starting, it checks that each node has no
+container and no GPU process left and enough memory free (100 GiB, less the pool manager's
+share on its own node).
 
 The launcher mounts two storage directories into every container. Set both before
 starting, on the host where you run the scripts (or in the configuration files):
@@ -242,10 +243,7 @@ starting, on the host where you run the scripts (or in the configuration files):
   existing directory of the 4-node setup will do.
 
 If one of them does not exist on a node, the launcher stops before starting anything and
-names the missing path. This starts, in this order:
-the pool manager if it is not running, the decode instance, the prefill instance, and the
-router. It takes about three minutes. Before starting, it checks that each node has no
-container and no GPU process left and at least 100 GiB of memory free.
+names the missing path.
 
 ### 4. Verify
 
@@ -282,16 +280,16 @@ environment variables; see its header.
 
 ## Limits
 
-- **Prompt size.** Prompts of up to 200k tokens are handed over. A longer prompt is computed
-  on the decode instance instead; it is answered correctly and takes longer, about one minute
-  of prefill per 100k tokens. The pool manager's staging area must be large enough for this:
-  12 GiB handed over prompts of up to 150k tokens and 16 GiB up to 200k, so the example's
-  20 GiB leaves room.
+- **Prompt size.** Prompts are answered correctly at every length tested, up to 500k
+  tokens. A prompt
+  of up to 300k tokens is handed over when it first arrives. A longer prompt is computed on
+  the decode instance the first time, as it would be on a single 4-node cluster (about one
+  minute per 100k tokens), and handed over when the same prompt is sent again: a 400k-token
+  prompt took 250 s the first time and 3 s when sent again. The pool manager's staging area
+  must be large enough for the handover: 12 GiB took prompts of up to 150k tokens, 16 GiB up
+  to 200k and the example's 20 GiB up to 300k.
 - **Prompts sent at once.** Of four long prompts sent together through the router, three were
   handed over in the runs made; the fourth was computed on the decode instance.
-- **Benchmarks that send one request at a time** (RigMark, for example) do not exercise the
-  handover: on an idle service every request goes to the decode instance, and results are
-  the same as in normal mode.
 
 ## What was verified
 
@@ -299,7 +297,9 @@ The published start scripts were run on the publisher's eight nodes: split-mode 
 stop, the pool manager start, normal-mode start from a running split setup, the return to
 split mode, and `status`. In both modes a correct API key was accepted and a wrong or
 missing key was refused. Prompts prefilled on the prefill instance were restored on the
-decode instance and answered correctly, from 1k up to 200k tokens.
+decode instance and answered correctly, from 1k up to 300k tokens on first use. Prompts
+of 400k, 450k and 500k tokens were computed on the decode instance when first sent and
+answered correctly; the 400k prompt was handed over when sent again.
 
 Not run: installing from scratch by following this guide, other models (the NemoChonk core
 is the only one this was run with), more than 8 concurrent requests, long soaks, and images

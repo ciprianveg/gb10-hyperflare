@@ -41,6 +41,8 @@ WARM_CHARS = int(os.environ.get("WARM_CHARS", "16000"))  # requests smaller than
 IDLE_SLOTS = float(os.environ.get("IDLE_SLOTS", "8"))  # free request slots of an idle decode instance (mode "busy")
 BARRIER = float(os.environ.get("BARRIER", "0.5"))
 BARRIER_TIMEOUT = float(os.environ.get("BARRIER_TIMEOUT", "3"))
+BARRIER_PER_TOKEN = float(os.environ.get("BARRIER_PER_TOKEN", "0.00015"))  # seconds of waiting allowed per prompt token
+IN_FLIGHT = ("flare_host_cache_outbound_in_flight",)  # transfers from the prefill instance to the pool in progress
 LISTEN = os.environ.get("LISTEN", "0.0.0.0:5002")
 LOG = os.environ.get("LOG", os.path.join(os.path.expanduser("~"), "flare-pd", "router.log"))
 HDRS = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
@@ -215,14 +217,19 @@ class Handler(BaseHTTPRequestHandler):
         warm_s = time.time() - t_w
         t_b = time.time()
         stored = False
+        # A large checkpoint takes longer to reach the pool (about 5 s for 400k prompt tokens): wait until the
+        # prefill instance has nothing in flight for the pool, for at most a time that grows with the prompt.
+        limit = max(BARRIER_TIMEOUT, (warm_ptokens or 0) * BARRIER_PER_TOKEN)
         time.sleep(BARRIER)
-        while True:  # wait for the prefill instance to report stored or outgoing cache data
+        while True:
             now = metric(P_URL, STORED)
             if now and any(now.get(k, 0) > before.get(k, 0) for k in set(now) | set(before)):
                 stored = True
-                break
-            if time.time() - t_b >= BARRIER_TIMEOUT:
-                break
+                in_flight = (metric(P_URL, IN_FLIGHT) or {}).get(IN_FLIGHT[0])
+                if in_flight is None or float(in_flight) == 0:
+                    break   # the checkpoint has been handed to the pool
+            if time.time() - t_b >= limit:
+                break       # give up waiting: the decode instance computes the prompt itself if it is not there
             time.sleep(0.05)
         barrier_s = time.time() - t_b
         t0, first, tail = self.relay_post(raw)

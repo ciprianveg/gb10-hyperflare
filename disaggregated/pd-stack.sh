@@ -5,7 +5,7 @@
 # Both Flare instances must be stopped and restarted around a manager start or stop. Starting the manager empties its store, so the
 # disk it is on does not fill up over time.
 #
-#   pd-stack.sh manager [memory] [staging]   start the manager (default 4G memory, 20G staging)
+#   pd-stack.sh manager [memory] [staging]   start the manager (default 14G memory, 20G staging)
 #   pd-stack.sh stop                         stop it (stop both Flare instances first)
 #   pd-stack.sh status
 #
@@ -30,7 +30,7 @@ need() { [ -x "$SELENE" ] || { echo "pd-stack: manager program not found or not 
 local_fs() { case "$(findmnt -no FSTYPE -T "$WORK" 2>/dev/null)" in nfs*|cifs*|fuse.sshfs|'') echo "pd-stack: $WORK is not on a usable local filesystem ($(findmnt -no FSTYPE -T "$WORK"))" >&2; return 1 ;; esac; }
 
 start() {  # arguments after "manager": [memory] [staging]
-  MEM="${1:-4G}"; STAGE="${2:-20G}"
+  MEM="${1:-14G}"; STAGE="${2:-20G}"
   need; mkdir -p "$WORK/pool" "$WORK/logs"; local_fs || exit 1
   local avail; avail="$(df -k --output=avail /dev/shm | tail -1)"; local want=$(( ($(numfmt --from=iec "$MEM") + $(numfmt --from=iec "$STAGE")) / 1024 ))
   [ "$avail" -gt "$want" ] || { echo "pd-stack: /dev/shm has $((avail / 1024 / 1024)) GiB free; memory + staging need $((want / 1024 / 1024)) GiB" >&2; exit 1; }
