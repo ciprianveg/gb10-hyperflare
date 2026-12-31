@@ -25,7 +25,7 @@ WORK="${PD_WORK:-$HOME/flare-pd}"
 SELENE="${SELENE:-$WORK/selene}"
 PORT="${PD_POOL_PORT:-9400}"
 METRICS_PORT="${PD_METRICS_PORT:-9108}"
-NVME="${PD_POOL_NVME:-256G}"
+NVME="${PD_POOL_NVME:-128G}"
 
 need() { [ -x "$SELENE" ] || { echo "pd-stack: manager program not found or not executable: $SELENE (set SELENE=...)" >&2; exit 2; }; }
 local_fs() { case "$(findmnt -no FSTYPE -T "$WORK" 2>/dev/null)" in nfs*|cifs*|fuse.sshfs|'') echo "pd-stack: $WORK is not on a usable local filesystem ($(findmnt -no FSTYPE -T "$WORK"))" >&2; return 1 ;; esac; }

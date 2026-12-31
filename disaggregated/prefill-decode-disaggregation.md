@@ -159,7 +159,7 @@ prefill instance is unreachable, everything is served by the decode instance alo
 - On the pool manager's host: 36 GiB free in `/dev/shm` (4 GiB of memory and 32 GiB of
   staging in the example), a local disk for its store, and `selene` (see step 1). The store
   keeps the prompts handed over since the manager was started and starts empty at every
-  manager start; the disk needs room for its budget, 256 GiB in the example.
+  manager start; the disk needs room for its budget, 128 GiB in the example, which keeps the store below the free space of that disk.
 - The host where you run the start scripts must reach the head nodes of both instances
   over SSH without a password, as for the 4-node setup.
 
