@@ -59,16 +59,26 @@ RigMark measures agent-shaped prompts; its prose cell is lower than the llama-be
 prose row above because the prompt, output length and thinking setting differ. The core
 fixes sampling, so RigMark's temperature/top_p request values are ignored.
 
+### Code generation (source: the publisher's game benchmark, reasoning off)
+
+A Snake game in one HTML file, up to 4,000 generated tokens per request, reasoning
+turned off with `reasoning_effort: none`, measured 2026-12-31 through the wrapper's
+`game-bench 4000 none` command (reproduction script:
+`packaging/nemochonk-tp4/game-bench-thinking-none.sh`). One run per row.
+
+| Streams | Per stream | All streams together |
+|---|---|---|
+| 1 | 81 tokens/s | 81 tokens/s |
+| 4 | 51 tokens/s | 201 tokens/s |
+| 8 | 39 tokens/s | 282 tokens/s |
+
 ### Additional measurements
 
-The figures below come from the publisher's own request scripts and from llama-benchy;
+The figures below come from llama-benchy and from one prose test by the publisher;
 they are not RigMark results.
 
 | Workload (source: the publisher's own request scripts and llama-benchy) | Concurrent requests | Per request | All requests together |
 |---|---|---|---|
-| Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 1 | 81 tokens/s | 81 tokens/s |
-| | 4 | 51 tokens/s | 189 tokens/s |
-| | 8 | 40 tokens/s | 265 tokens/s |
 | Prose generation (llama-benchy, 1,024 generated tokens per request) | 1 | 56 tokens/s | 56 tokens/s |
 | | 4 | 33 tokens/s | 124 tokens/s |
 | | 8 | 26 tokens/s | 195 tokens/s |
