@@ -19,6 +19,13 @@ pipeline_tag: text-generation
 
 # NemoChonk-Flash-422B-A24B — Flare runtime for 4x DGX Spark GB10 (TP4 over RoCE)
 
+> **Model card and downloads (signed core, Flare runtime binary, benchmarks):**
+> [huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4)
+>
+> **Split prefill/decode on 8x DGX Spark:** [disaggregated/README.md](disaggregated/README.md)
+> and the guide [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decode-disaggregation.md).
+> Files: [deployments/gb10-tp4-prefill-decode](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4/tree/main/deployments/gb10-tp4-prefill-decode) on Hugging Face.
+
 > **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
 
 NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) prepared as a Flare runtime
