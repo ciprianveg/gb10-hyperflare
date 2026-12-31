@@ -296,9 +296,8 @@ one instance, prefill work takes compute away from the streams: to 4.7 tok/s per
 for four streams and 8.4 for seven when it runs continuously.
 
 A single request on an idle service is not faster; the cache store costs 3.8% of the
-decode instance's KV pool. Prompts of 200k tokens were handed over in measurements; the
-largest prompt that can be handed over is set by the pool manager's staging area and is
-about 400k tokens with the example's setting.
+decode instance's KV pool. Prompts of up to 200k tokens are handed over; longer ones are
+computed on the decode instance.
 
 - **Guide (how it works, setup, operating, limits):**
   [github.com/ciprianveg/gb10-hyperflare, `disaggregated/prefill-decode-disaggregation.md`](https://github.com/ciprianveg/gb10-hyperflare/blob/disaggregated-gb10/disaggregated/prefill-decode-disaggregation.md)
