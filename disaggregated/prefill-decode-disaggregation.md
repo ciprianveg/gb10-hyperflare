@@ -40,14 +40,16 @@ stream finishes.
 | Streams | New prompts fully prefilled in the window | Per stream | All streams together | Window |
 |---|---|---|---|---|
 | 4 | 29 (about 3,130 tok/s of prompt over the window) | 4.7 tok/s (4.3 to 5.3) | 14.7 tok/s | 927 s |
-| 8 | 8 (about 2,270 tok/s of prompt over the window) | 17.1 tok/s (11.4 to 36.2) | 85.9 tok/s | 352 s |
 
 With four streams the decode instance spends nearly all of its time prefilling and the
-streams slow to 4.7 tok/s each. With eight streams the instance is full: an incoming prompt
-waits for a free slot before it is prefilled, so fewer prompts are processed in the window
-and the streams keep more of their speed, with a wide spread between them. An earlier run
-with a lighter load (32k prompts offered one at a time) gave 13.9 and 31.0 tok/s per stream
-for 4 and 8 streams.
+streams slow to 4.7 tok/s each. An earlier run with a lighter load (32k prompts offered one
+at a time) gave 13.9 tok/s per stream for four streams.
+
+With eight generating streams the instance is full: it serves 8 requests at most, so an
+incoming prompt has no slot and waits. A run with eight streams and two prompts in flight
+prefilled 8 prompts in 352 s (about 2,270 tok/s of prompt, less than in the four-stream
+run) while the streams ran at 17.1 tok/s each (11.4 to 36.2). This is not a measurement
+under continuous prefill.
 
 **Reading the two tables together.** While the prefill instance processes the new prompts,
 every stream keeps the speed it has when nothing else is happening: 50.9 against 51.1
@@ -292,6 +294,8 @@ environment variables; see its header.
   decode instance, 36 of 65 incoming prompts were answered within about a second and reported
   as served from the cache, although every prompt was fresh and shared no prefix with another.
   This was not investigated; the answers were not checked.
+- **Continuous prefill with eight generating streams.** Not measured: with eight streams the
+  instance has no free slot for a prompt to be prefilled (see above).
 - **Several long prompts at once.** Of four 32k prompts sent together through the router,
   three were restored (first token after 8.8 to 27.1 s, against 13.2 to 35.3 s sent
   directly). Of four 100k prompts, three were restored and the first tokens came no
