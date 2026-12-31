@@ -33,32 +33,7 @@ Measured by the publisher on four GB10 nodes with the core in this repository an
 draft tokens set to 7. Each figure is from a single run and is indicative, not a
 guaranteed result.
 
-| Workload | Concurrent requests | Per request | All requests together |
-|---|---|---|---|
-| Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 1 | 81 tokens/s | 81 tokens/s |
-| | 4 | 51 tokens/s | 189 tokens/s |
-| | 8 | 40 tokens/s | 265 tokens/s |
-| Prose generation (llama-benchy, 1,024 generated tokens per request) | 1 | 56 tokens/s | 56 tokens/s |
-| | 4 | 33 tokens/s | 124 tokens/s |
-| | 8 | 26 tokens/s | 195 tokens/s |
-| Prefill of a 16,384-token prompt | 1 | 3,750 tokens/s | |
-
-The core accepts up to 8 concurrent requests. The prose figures at 4 and 8 requests
-were measured through the publisher's request router in a configuration where it
-passes requests straight to the engine.
-
-### llama-benchy 0.4.0 (latency mode, API)
-
-One request at a time, 1,024 generated tokens per request, draft tokens set to 7,
-measured 2026-12-31 09:03:31. `ctx` (cached context depth) is 0 for every row.
-
-| prompt tokens | prefill tokens/s | generation tokens/s | peak generation tokens/s | time to first token |
-|---:|---:|---:|---:|---:|
-| 16,384 | 3,774.7 | 55.89 | 56.0 | 4.34 s |
-| 65,000 | 3,632.6 | 57.64 | 58.0 | 17.90 s |
-| 163,840 | 3,495.5 | 58.49 | 59.0 | 46.88 s |
-
-### RigMark 0.0.4 (protocol 1.3.0)
+### Results (source: RigMark 0.0.4, protocol 1.3.0)
 
 Source: RigMark (`github.com/alexellis/rigmark`, tag `v0.0.4`, git `218c8ae89a87`,
 clean), one run. One 4-node TP4 instance running the published core, draft tokens 7,
@@ -83,6 +58,36 @@ the metadata in the receipt describes that arrangement. Receipt and card:
 RigMark measures agent-shaped prompts; its prose cell is lower than the llama-benchy
 prose row above because the prompt, output length and thinking setting differ. The core
 fixes sampling, so RigMark's temperature/top_p request values are ignored.
+
+### Additional measurements
+
+The figures below come from the publisher's own request scripts and from llama-benchy;
+they are not RigMark results.
+
+| Workload (source: the publisher's own request scripts and llama-benchy) | Concurrent requests | Per request | All requests together |
+|---|---|---|---|
+| Code generation: a Snake game in one HTML file, reasoning turned off with `reasoning_effort: none` | 1 | 81 tokens/s | 81 tokens/s |
+| | 4 | 51 tokens/s | 189 tokens/s |
+| | 8 | 40 tokens/s | 265 tokens/s |
+| Prose generation (llama-benchy, 1,024 generated tokens per request) | 1 | 56 tokens/s | 56 tokens/s |
+| | 4 | 33 tokens/s | 124 tokens/s |
+| | 8 | 26 tokens/s | 195 tokens/s |
+| Prefill of a 16,384-token prompt | 1 | 3,750 tokens/s | |
+
+The core accepts up to 8 concurrent requests. The prose figures at 4 and 8 requests
+were measured through the publisher's request router in a configuration where it
+passes requests straight to the engine.
+
+### llama-benchy 0.4.0 (latency mode, API)
+
+One request at a time, 1,024 generated tokens per request, draft tokens set to 7,
+measured 2026-12-31 09:03:31. `ctx` (cached context depth) is 0 for every row.
+
+| prompt tokens | prefill tokens/s | generation tokens/s | peak generation tokens/s | time to first token |
+|---:|---:|---:|---:|---:|
+| 16,384 | 3,774.7 | 55.89 | 56.0 | 4.34 s |
+| 65,000 | 3,632.6 | 57.64 | 58.0 | 17.90 s |
+| 163,840 | 3,495.5 | 58.49 | 59.0 | 46.88 s |
 
 ### Reproducing the code-generation benchmark
 
