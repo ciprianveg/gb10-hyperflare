@@ -175,6 +175,13 @@ impl Ident {
         }
     }
 
+    /// A process of a pool with another scope (another page geometry).
+    pub fn scoped(name: &str, scope: v2::Scope) -> Self {
+        let mut ident = Self::new(name);
+        ident.scope = scope;
+        ident
+    }
+
     /// The same instance as a new process.
     pub fn restarted(&self) -> Self {
         let mut next = self.clone();

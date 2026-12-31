@@ -81,7 +81,9 @@ fn staging_warnings(staging: u64, geometry: &Descriptor) -> Vec<String> {
         warnings.push(format!(
             "--staging {staging} holds one export of about {tokens} tokens for the \
              scope that just opened (a page is {} bytes, the row {}); longer contexts are \
-             refused as NO_WINDOWS and recomputed. Use at least {} for {REFERENCE_CONTEXT_TOKENS} tokens.",
+             not refused: a claim whose source is another instance then streams through \
+             staging window by window, which is slower than one copy. Use at least {} for \
+             {REFERENCE_CONTEXT_TOKENS} tokens.",
             geometry.page_bytes(),
             geometry.row_bytes(),
             REFERENCE_CONTEXT_TOKENS.div_ceil(geometry.page_tokens.max(1)) * geometry.page_bytes()
@@ -648,9 +650,9 @@ impl Core {
     }
 
     /// Says once per scope, when its geometry first arrives, whether the staging region
-    /// can hold one export of a long context and the largest window a restore reads. A
-    /// GPU export reserves staging for the whole export, so a longer context than this is
-    /// refused and recomputed.
+    /// can hold one export of a long context and the largest window a restore reads. An
+    /// instance-source export reserves staging for the whole export when it fits; a longer
+    /// context streams window by window instead of being refused.
     fn check_staging(&self, scope: &super::ValidScope) {
         for warning in staging_warnings(self.staging.capacity() as u64, &scope.descriptor) {
             eprintln!("selene: warning: {warning}");

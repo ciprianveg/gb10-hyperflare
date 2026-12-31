@@ -108,7 +108,13 @@ then restores it instead of computing the prompt again.
   needs a local-disk cache directory. This is why the cache store is switched on in split
   mode only.
 - The data goes directly from the holding instance to the requesting one, over TCP (the
-  manager's port plus one). The manager only keeps the index and grants the transfers.
+  manager's port plus one). The manager only keeps the index and grants the transfers. A
+  checkpoint is sent in windows, so the manager needs room for a small part of it at a
+  time: a prompt of 800k tokens (about 27 GiB) is handed over like one of 1k.
+- The pool manager runs in memory only and writes nothing to disk. A checkpoint that fits
+  in its memory (16 GiB holds one of about 400k tokens) is kept there too; a larger one
+  stays on the local cache disks of the instance that prefilled the prompt, until that
+  cache drops it or the instance restarts.
 - If the checkpoint is not found, or transferring it would not save time (very short
   prompts), the prompt is computed locally. That is slower but always correct.
 - Checkpoints only match between instances that run the **same core, the same runtime
@@ -151,22 +157,23 @@ prefill instance is unreachable, everything is served by the decode instance alo
 - Every rank node must reach the pool manager's host on two TCP ports (9400 and 9401 by
   default).
 - On every rank node: a directory on **local** disk (NVMe, not network storage) for the
-  cache, with a size limit of 60 GiB in the example. A newly prefilled prompt is written to
-  it once, about 0.85 GiB per node for a 100k-token prompt; a prompt that is sent again is
-  not written again.
-- On the pool manager's host: 34 GiB free in `/dev/shm` (14 GiB of memory and 20 GiB of
-  staging in the example), a local disk for its store, and `selene` (see step 1). Checkpoints that fit the manager's memory are kept there; larger ones go to its
-  store on disk, which starts empty at every manager start. The disk needs room for the
-  store's budget, 128 GiB in the example, which keeps the store below the free space of
-  that disk.
+  cache, with a size limit of 60 GiB in the example. Each instance writes a prompt to it
+  once per node when it first holds the prompt, about 0.9 GiB per node for a 100k-token
+  prompt, whether the prompt was prefilled there or restored from the other instance.
+- On the pool manager's host: 18 GiB free in `/dev/shm` (16 GiB of memory and 2 GiB of
+  staging in the example) and `selene` (see step 1). The manager has no disk store and
+  writes nothing to disk. To add one, set `PD_POOL_NVME` (for example `128G`) before the
+  start; every handed-over checkpoint is then written to it once, and the store starts
+  empty at every manager start.
 - The host where you run the start scripts must reach the head nodes of both instances
   over SSH without a password, as for the 4-node setup.
 
-**Where the manager runs matters.** Its 34 GiB of shared memory sit on its host, and an
+**Where the manager runs matters.** Its 18 GiB of shared memory sit on its host, and an
 instance sizes its KV pool by its smallest rank. Put it on a node of the **prefill**
 instance, whose pool only needs to hold prompts being prefilled. With the manager on a
 prefill node the decode instance keeps a KV pool of 4,964,352 tokens per rank; on a decode
-node it had 3,244,032.
+node it had 3,244,032. The prefill instance had room for 2.68 million tokens per rank with
+the manager taking 18 GiB of its node, and for 0.85 million with 34 GiB.
 
 ## Setup
 
@@ -194,6 +201,10 @@ cd selene-manager            # of the source tree; it uses ../eos and ../selene
 cargo build --release --locked
 # result: target/release/selene
 ```
+
+The prebuilt program in the Hugging Face folder is the version that sends checkpoints in
+windows. A manager built from an older source tree keeps room for the whole checkpoint and
+hands over prompts of up to about 300k tokens.
 
 Put the program on the manager host (a node of the prefill instance) at
 `~/flare-pd/selene` and make it executable.
@@ -280,14 +291,19 @@ environment variables; see its header.
 
 ## Limits
 
-- **Prompt size.** Prompts are answered correctly at every length tested, up to 500k
-  tokens. A prompt
-  of up to 300k tokens is handed over when it first arrives. A longer prompt is computed on
-  the decode instance the first time, as it would be on a single 4-node cluster (about one
-  minute per 100k tokens), and handed over when the same prompt is sent again: a 400k-token
-  prompt took 250 s the first time and 3 s when sent again. The pool manager's staging area
-  must be large enough for the handover: 12 GiB took prompts of up to 150k tokens, 16 GiB up
-  to 200k and the example's 20 GiB up to 300k.
+- **Prompt size.** Prompts are handed over when they first arrive and answered correctly
+  at every length tested: 1k, 100k, 300k, 400k, 450k and 800k tokens, each sent once and
+  served entirely from the pool. Through the router they took 2, 31, 99, 139, 161 and 308 s.
+  The prefill clusters compute at about 3,600 tokens/s (3,200 at 400k), and the handover
+  adds about 10 to 15 s to a 400k or 450k prompt.
+- **Repeated prompts.** A long prompt sent again while the decode instance is idle is
+  served at once. When the router pre-warms (the decode instance is busy, or the request
+  carries `X-PD-Warm: always`), a repeated 450k-token prompt was prefilled again on the
+  prefill instance and took 158 s, about as long as a first send.
+- **How long a handed-over checkpoint stays available.** One that fits in the pool
+  manager's memory is kept until the manager restarts. A larger one stays only while the
+  prefill instance keeps it in its local cache (60 GiB per node in the example); after
+  that the prompt is computed again when it is sent.
 - **Prompts sent at once.** Of four long prompts sent together through the router, three were
   handed over in the runs made; the fourth was computed on the decode instance.
 
@@ -297,13 +313,20 @@ The published start scripts were run on the publisher's eight nodes: split-mode 
 stop, the pool manager start, normal-mode start from a running split setup, the return to
 split mode, and `status`. In both modes a correct API key was accepted and a wrong or
 missing key was refused. Prompts prefilled on the prefill instance were restored on the
-decode instance and answered correctly, from 1k up to 300k tokens on first use. Prompts
-of 400k, 450k and 500k tokens were computed on the decode instance when first sent and
-answered correctly; the 400k prompt was handed over when sent again.
+decode instance and answered correctly: fresh prompts of 1k, 100k, 300k, 400k, 450k and
+800k tokens, each sent once through the router. A needle test with four code words in one
+450k-token text (at 10, 40, 65 and 90% of its length) found all four, on a first send and
+on three repeat sends.
 
-Not run: installing from scratch by following this guide, other models (the NemoChonk core
-is the only one this was run with), more than 8 concurrent requests, long soaks, and images
-or tools sent through the router.
+Speeds measured on the same setup: prefill about 3,600 tokens/s on either instance for
+prompts of 32k to 200k tokens and 3,200 at 400k; generation through the router 46 tok/s
+for one stream, 32 to 35 tok/s per stream for four (125 together) and 24 to 26 per stream
+for eight (184 together), and 43 tok/s for one stream after a 450k-token prompt.
+
+The pool manager ran in memory only (16 GiB of memory, 2 GiB of staging). During the
+prompt tests each of the eight nodes wrote about 36.5 GiB to its own local cache disk, the
+pool manager's node as much as the others: the manager itself wrote nothing. With a disk
+store of the previous kind it had written 109 GiB after a similar set of prompts.
 
 ## Technical references in the Flare source
 

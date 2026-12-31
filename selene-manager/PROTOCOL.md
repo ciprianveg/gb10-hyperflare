@@ -23,7 +23,9 @@ fencing before memory reuse. `selene-manager/` implements the manager side; `fla
   in `PooledStore::fetch` (`selene/src/pool/store.rs`) and validate/pin by scoped prefix key.
   `COPIED` requires requester-verified exact coverage; all other terminal states are `FAILED`.
   DRAM/NVMe sources serve persisted checksums (NVMe restores stream into staging without arena
-  load, so requester verification is sole check); GPU sources hash bytes as copied. Copy costs
+  load, so requester verification is sole check); GPU sources hash bytes as copied. A claim
+  whose source is another instance reserves staging for its whole chain when that fits and
+  otherwise streams window by window (Section 5). Copy costs
   use requester rolling per-level bandwidth; export slots (default 2) are per instance
   (quarantined exports keep their slot); GPU headroom is counterfactual under Flare's eviction
   and reservation arithmetic.
@@ -154,27 +156,36 @@ after the last window is issued; on the data channel, after `total_pages` and th
 becomes `FAILED{COPY_ERROR}`. Manager-store claims acquire their store reference inline during
 `Claim` with identical wire refusals on eviction.
 
-### Message flow, normal GPU export (shared windows, retained)
+### Message flow, normal GPU export (shared windows; retained when the whole chain fits)
 
 ```
 requester          manager                    source (model worker via poll)
- Claim ---------->|  checks; reserve retained staging for whole export
-                  |  (unavailable: FAILED NO_WINDOWS at once); REQUESTED
+ Claim ---------->|  checks; reserve retained staging for the whole export when it
+                  |  fits, otherwise nothing (not even one window of it fits:
+                  |  FAILED NO_WINDOWS at once); REQUESTED
                   | ExportRequest{reserved_bytes}->| poll -> worker:
                   |                                |   revalidate chain, headroom, pin; size <= reserved
                   |<------------------ PinAck PINNED{records}
-                  | pin held; allocate windows
- <--ClaimGranted--|  GRANTED (hold active)
+                  | pin held; plan the windows
+ <--ClaimGranted--|  GRANTED (hold active; retained only with a reservation)
                   | ExportFill{windows} ---------->| D2H into windows (lowest-priority stream)
                   |<------------ WindowFilled{i, xxh3} (after D2H drained)
  <--WindowReady---|  GRANTED
  H2D from window i
- WindowReleased-->|  (after H2D drained)
+ WindowReleased-->|  (after H2D drained; the next windows are issued)
                   |<------------ ExportEnd{EXPORT_COMPLETE, DRAINED} (unpinned after last fill)
  CopyResult OK -->|  COPIED
  <-ClaimTerminal--|  fence_required
  FenceAck DRAINED>|  windows freed once source also ended
 ```
+
+A retained claim receives all of its windows in one `ExportFill`. A claim without a
+reservation, whether its source is an instance's GPU or a host tier, receives them in several
+`ExportFill`s: the manager issues a window only while fewer than `window_credits` windows of
+that claim are unreleased and staging has room for it, and issues more as the requester
+releases. Every window is planned at grant, so order and coverage are the same in both cases.
+`NO_WINDOWS` is an immediate refusal when not one window of the chain fits in staging; after a
+grant it is also the outcome when staging is empty and nothing of the claim is outstanding.
 
 ### Race: cancellation crosses the pin acknowledgment
 
@@ -231,12 +242,16 @@ out of memory, or at its export-slot limit (`SOURCE_BUSY`; manager pre-check ret
   (`NOT_FOUND`), (2) verifies contiguous chain/row from `floor(begin_tokens / page_tokens)`
   (`CHAIN_GAP`), (3) checks counterfactual headroom (`RequestScheduler::export_fits`,
   `NO_HEADROOM`), and (4) calls `pin_checkpoint`. The client then verifies
-  `chain_bytes <= reserved_bytes`, unpinning and refusing `NO_WINDOWS` if oversize.
+  `chain_bytes <= reserved_bytes`, unpinning and refusing `NO_WINDOWS` if oversize. For a GPU
+  source `reserved_bytes` is the whole chain: an upper bound the manager admits and checks again
+  at grant, not a promise of staging behind it.
 - **Host tiers (DRAM, NVMe):** `PooledStore::poll` calls `TierStore::pin_export` (no scheduler
   event or headroom check); host copy threads fill windows with persisted checksums.
 
-A GPU export gets all windows in one `ExportFill` from pre-reserved staging, runs D2H on the
-lowest-priority copy stream, sends `WindowFilled` after drain, and unpins on last fill,
+A GPU export whose chain was reserved gets all windows in one `ExportFill` from pre-reserved
+staging; a longer chain gets them in batches, as described in Section 5, and stays pinned until
+the last one. Either runs D2H on the lowest-priority copy stream, sends `WindowFilled`
+after drain, and unpins on last fill,
 `ExportCancel`, session loss, or fill error before `ExportEnd{DRAINED}` (submitted DMAs always
 drain first). Unprovable drain emits `ExportEnd{QUARANTINED}` and **keeps both GPU pin and
 export slot** until process exit. After session loss, the source drains, unpins locally, and
@@ -309,7 +324,8 @@ error+destroy) fences manager windows; draining handlers count in `selene_pool_q
 across independent source and requester legs (shared windows or data channel):
 
 - *Source leg:* manager binds `ExportRequest.channel`; source connects after `PINNED`, receives
-  `GRANT`s (pre-reserved staging for GPU; credits otherwise), and sends `FILLED` + payload with
+  `GRANT`s (pre-reserved staging when the whole chain was reserved, for any tier; credits
+  otherwise), and sends `FILLED` + payload with
   persisted (host) or freshly hashed (GPU) checksums. Plan mismatches fail the claim.
 - *Requester leg & verdict:* filled windows forward as `WindowReady` or channel `WINDOW` (`END`
   sent by manager). Early source disconnect fails `SOURCE_LOST`; early requester disconnect fails

@@ -42,12 +42,21 @@ async fn world(tier: v2::Tier, tokens: &[u64]) -> World {
 }
 
 async fn world_with(tier: v2::Tier, tokens: &[u64], tweak: impl FnOnce(&mut Host)) -> World {
+    world_in_scope(tier, tokens, pool::scope(), tweak).await
+}
+
+async fn world_in_scope(
+    tier: v2::Tier,
+    tokens: &[u64],
+    scope: v2::Scope,
+    tweak: impl FnOnce(&mut Host),
+) -> World {
     let mut host = host();
     tweak(&mut host);
     host.run();
     let mut pool = Pool::connect(&host.config.socket).await;
-    let source_ident = Ident::new("src");
-    let requester_ident = Ident::new("req");
+    let source_ident = Ident::scoped("src", scope.clone());
+    let requester_ident = Ident::scoped("req", scope);
     let mut source = pool.open(&source_ident).await;
     source.snapshot(vec![]).await;
     source
@@ -118,28 +127,7 @@ impl World {
 
     /// The bytes an honest source writes into a window.
     fn content(&self, records: &[v2::Record], window: &v2::WindowSpec) -> Vec<u8> {
-        let record = &records[window.record as usize];
-        let node = self
-            .tokens
-            .iter()
-            .position(|t| *t == record.key.as_ref().unwrap().consumed_tokens)
-            .unwrap();
-        let start = if node == 0 {
-            0
-        } else {
-            self.tokens[node - 1] / PAGE_TOKENS
-        };
-        let mut bytes = Vec::new();
-        for page in 0..u64::from(window.page_count) {
-            bytes.extend(page_bytes(
-                SEED,
-                start + u64::from(window.first_page) + page,
-            ));
-        }
-        if window.row {
-            bytes.extend(row_bytes(SEED, self.tokens[node]));
-        }
-        bytes
+        content(&self.tokens, records, window)
     }
 
     /// Runs one claim to COPIED with an honest source and requester.
@@ -207,6 +195,94 @@ impl World {
             .fence(claim_id, v2::FenceOutcome::Drained)
             .await;
     }
+}
+
+/// The bytes an honest source writes into a window of a chain of `tokens`.
+fn content(tokens: &[u64], records: &[v2::Record], window: &v2::WindowSpec) -> Vec<u8> {
+    let record = &records[window.record as usize];
+    let node = tokens
+        .iter()
+        .position(|t| *t == record.key.as_ref().unwrap().consumed_tokens)
+        .unwrap();
+    let start = if node == 0 {
+        0
+    } else {
+        tokens[node - 1] / PAGE_TOKENS
+    };
+    let mut bytes = Vec::new();
+    for page in 0..u64::from(window.page_count) {
+        bytes.extend(page_bytes(
+            SEED,
+            start + u64::from(window.first_page) + page,
+        ));
+    }
+    if window.row {
+        bytes.extend(row_bytes(SEED, tokens[node]));
+    }
+    bytes
+}
+
+/// Staging bytes the allocator takes for a window of `length` bytes.
+fn block_bytes(length: u64) -> u64 {
+    length.max(4096).next_power_of_two()
+}
+
+/// Claims the whole chain of `tokens` as an honest requester would.
+async fn request_whole(session: &mut pool::Session, id: u64, tokens: u64) {
+    let reply = session.lookup(900 + id, tokens, 0).await;
+    let candidate = reply
+        .candidates
+        .into_iter()
+        .find(|c| c.key.as_ref().unwrap().consumed_tokens == tokens)
+        .expect("a candidate for the endpoint");
+    let claim = session.claim_for(id, &candidate, 0, true);
+    session.claim(claim).await;
+}
+
+/// The requester reads `count` windows of claim `claim_id` as they become ready and
+/// releases each one.
+async fn read_batch(
+    tokens: &[u64],
+    requester: &mut pool::Session,
+    claim_id: u64,
+    records: &[v2::Record],
+    count: usize,
+) {
+    for _ in 0..count {
+        let ready = requester.window_ready(claim_id).await;
+        let window = ready.window.unwrap();
+        assert_eq!(
+            requester.shm.as_ref().unwrap().read(&window),
+            content(tokens, records, &window),
+            "window {} bytes",
+            window.index
+        );
+        requester.released(claim_id, window.index).await;
+    }
+}
+
+/// One batch of a streaming claim: the source fills the windows it was given and the
+/// requester reads and releases each of them. Returns the bytes moved.
+async fn stream_batch(
+    tokens: &[u64],
+    source: &mut pool::Session,
+    requester: &mut pool::Session,
+    request: &v2::ExportRequest,
+    claim_id: u64,
+    records: &[v2::Record],
+    fill: &v2::ExportFill,
+) -> u64 {
+    let mut bytes = 0;
+    for window in &fill.windows {
+        assert_eq!(fill.export_id, request.export_id);
+        let content = content(tokens, records, window);
+        bytes += content.len() as u64;
+        source
+            .filled(request.export_id, window, &content)
+            .await;
+    }
+    read_batch(tokens, requester, claim_id, records, fill.windows.len()).await;
+    bytes
 }
 
 // ---------------------------------------------------------------- happy paths
@@ -792,15 +868,78 @@ async fn lookups_keep_busy_sources_in_order_with_other_peers_and_the_manager() {
     );
 }
 
+/// A world with `staging` bytes of staging, too little to hold a long chain whole, so a
+/// GPU claim for it has to stream, and the time limits that let it.
+fn streaming_world(staging: u64) -> impl FnOnce(&mut Host) {
+    move |host| {
+        host.config.staging = staging;
+        host.config.limits.progress_timeout_ms = 5000;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn c20_a_gpu_export_that_cannot_be_reserved_fails_before_any_request() {
+async fn c20_a_gpu_export_larger_than_staging_streams_instead_of_failing() {
+    // 2100 pages need more than the 8 MiB staging region.
     let tokens = [2100 * PAGE_TOKENS];
-    let mut w = world_with(v2::Tier::Gpu, &tokens, |host| {
-        host.config.staging = 8 * 1024 * 1024;
-    })
-    .await;
+    let chain = 2100 * PAGE_BYTES + ROW_BYTES;
+    let mut w = world_with(v2::Tier::Gpu, &tokens, streaming_world(8 * 1024 * 1024)).await;
     w.claim(1, tokens[0], 0, true).await;
-    let terminal = w.requester.claim_terminal(1).await;
+    let request = w.source.export_request().await;
+    assert_eq!(
+        request.reserved_bytes, chain,
+        "the pin is bounded by the whole chain"
+    );
+    let records = w.pin(&request).await;
+    let granted = w.requester.claim_granted(1).await;
+    assert!(!granted.retained, "no staging block backs the claim");
+    assert_eq!(granted.window_credits, 2);
+    let mut moved = 0;
+    let mut batches = 0;
+    let mut widest = 0;
+    let mut fill = w.source.export_fill().await;
+    loop {
+        batches += 1;
+        assert!(fill.windows.len() <= 2, "at most window_credits per batch");
+        widest = fill
+            .windows
+            .iter()
+            .map(|window| block_bytes(window.length))
+            .fold(widest, u64::max);
+        let bytes = stream_batch(
+            &w.tokens,
+            &mut w.source,
+            &mut w.requester,
+            &request,
+            1,
+            &records,
+            &fill,
+        )
+        .await;
+        moved += bytes;
+        assert!(
+            w.staging_used() <= 2 * widest,
+            "staging holds at most two windows"
+        );
+        if moved == chain {
+            break;
+        }
+        fill = w.source.export_fill().await;
+    }
+    assert!(batches > 1, "the chain arrived in {batches} batches");
+    w.finish(1, &request).await;
+    w.staging_settles_at(0).await;
+
+    // Staging that is held whole by another claim refuses before any request: not even
+    // one window of the long chain fits next to the reserved block.
+    let tokens = [1500 * PAGE_TOKENS, 2100 * PAGE_TOKENS];
+    let mut w = world_with(v2::Tier::Gpu, &tokens, streaming_world(8 * 1024 * 1024)).await;
+    // 1500 pages take the region's whole 8 MiB block and are reserved before the pin.
+    w.claim(1, tokens[0], 0, true).await;
+    let reserved = w.source.export_request().await;
+    assert_eq!(reserved.claim_id, 1);
+    assert_eq!(reserved.reserved_bytes, 1500 * PAGE_BYTES + ROW_BYTES);
+    w.claim(2, tokens[1], 0, true).await;
+    let terminal = w.requester.claim_terminal(2).await;
     assert_eq!(terminal.reason, v2::ClaimReason::NoWindows as i32);
     assert!(
         w.source
@@ -810,8 +949,411 @@ async fn c20_a_gpu_export_that_cannot_be_reserved_fails_before_any_request() {
             )
             .then_some(()))
             .await,
-        "nothing was asked of the source"
+        "nothing was asked of the source for the second claim"
     );
+    w.source.pin_refused(&reserved, v2::ClaimReason::SourceBusy).await;
+    let terminal = w.requester.claim_terminal(1).await;
+    assert_eq!(terminal.reason, v2::ClaimReason::SourceBusy as i32);
+    w.staging_settles_at(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c20b_a_400k_gpu_chain_streams_through_the_default_staging() {
+    // 400k tokens are 6250 pages of 25.6 MiB; the default test staging is 16 MiB, whose
+    // largest block cannot hold them.
+    let tokens = [400_000];
+    let chain = 6250 * PAGE_BYTES + ROW_BYTES;
+    let mut w = world(v2::Tier::Gpu, &tokens).await;
+    w.claim(1, tokens[0], 0, true).await;
+    let request = w.source.export_request().await;
+    assert_eq!(request.reserved_bytes, chain);
+    let records = w.pin(&request).await;
+    let granted = w.requester.claim_granted(1).await;
+    assert!(!granted.retained);
+    assert_eq!(granted.total_pages, 6250);
+    assert!(granted.row);
+    let mut moved = 0;
+    let mut batch = 0;
+    let mut peak = 0;
+    let mut outstanding = 0usize;
+    let mut fill = w.source.export_fill().await;
+    loop {
+        batch += 1;
+        assert!(fill.windows.len() <= 2);
+        let held = w.staging_now().await;
+        peak = peak.max(held);
+        assert!(
+            held <= 2 * block_bytes(64 * PAGE_BYTES) + block_bytes(ROW_BYTES),
+            "two page windows and the row"
+        );
+        for window in &fill.windows {
+            outstanding += 1;
+            assert!(outstanding <= 2, "never more than window_credits unreleased");
+            let bytes = w.content(&records, window);
+            assert!(window.length <= 64 * PAGE_BYTES);
+            w.source.filled(request.export_id, window, &bytes).await;
+        }
+        for _ in &fill.windows {
+            let ready = w.requester.window_ready(1).await;
+            let window = ready.window.unwrap();
+            assert_eq!(
+                w.requester.shm.as_ref().unwrap().read(&window),
+                w.content(&records, &window)
+            );
+            w.requester.released(1, window.index).await;
+            outstanding -= 1;
+            moved += window.length;
+        }
+        if moved == chain {
+            break;
+        }
+        fill = w.source.export_fill().await;
+    }
+    // 98 windows of at most 64 pages: the first batch carries two, each later batch the
+    // one window that a release made room for.
+    assert_eq!(batch, 97, "batches for 98 windows");
+    assert!(peak < chain / 10, "staging peaked at {peak} bytes");
+    w.finish(1, &request).await;
+    w.staging_settles_at(0).await;
+    assert_eq!(w.host.gauge("pool_quarantined_bytes"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c20c_a_streaming_gpu_claim_whose_source_fails_midway_is_discarded() {
+    let tokens = [2100 * PAGE_TOKENS];
+    let mut w = world_with(v2::Tier::Gpu, &tokens, streaming_world(8 * 1024 * 1024)).await;
+    w.claim(1, tokens[0], 0, true).await;
+    let request = w.source.export_request().await;
+    let records = w.pin(&request).await;
+    let granted = w.requester.claim_granted(1).await;
+    assert!(!granted.retained);
+    let first = w.source.export_fill().await;
+    assert_eq!(first.windows.len(), 2);
+    stream_batch(&w.tokens, &mut w.source, &mut w.requester, &request, 1, &records, &first).await;
+    // Each release made room for one more window, so the third and the fourth arrived
+    // one per batch. The third window's copy fails on the source; the fourth is still
+    // its to write.
+    let second = w.source.export_fill().await;
+    let third = w.source.export_fill().await;
+    assert_eq!(second.windows.len(), 1);
+    assert_eq!(third.windows.len(), 1);
+    let held = w.staging_now().await;
+    assert_eq!(held, 2 * block_bytes(second.windows[0].length));
+    w.source
+        .send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+            export_id: request.export_id,
+            index: second.windows[0].index,
+            status: v2::FillStatus::FillFailed as i32,
+            page_xxh3: vec![],
+            row_xxh3: 0,
+            has_row: false,
+            ..Default::default()
+        }))
+        .await;
+    let terminal = w.requester.claim_terminal(1).await;
+    assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
+    assert_eq!(terminal.reason, v2::ClaimReason::CopyError as i32);
+    assert!(terminal.fence_required);
+    let cancel = w.source.export_cancel().await;
+    assert_eq!(cancel.export_id, request.export_id);
+    w.source.barrier().await;
+    w.requester.barrier().await;
+    assert_eq!(
+        w.staging_used(),
+        held,
+        "the source has not said it stopped writing"
+    );
+    w.source
+        .export_end(
+            request.export_id,
+            v2::ExportEndStatus::ExportFailed,
+            v2::FenceOutcome::Drained,
+        )
+        .await;
+    w.source.barrier().await;
+    assert_eq!(w.staging_used(), 0, "the requester held no window");
+    w.requester.fence(1, v2::FenceOutcome::Drained).await;
+    w.staging_settles_at(0).await;
+    assert_eq!(w.host.gauge("pool_quarantined_bytes"), 0);
+
+    // The source's export slot is free again.
+    w.claim(2, tokens[0], 0, true).await;
+    let request = w.source.export_request().await;
+    let records = w.pin(&request).await;
+    w.requester.claim_granted(2).await;
+    let mut moved = 0;
+    let mut fill = w.source.export_fill().await;
+    while moved < 2100 * PAGE_BYTES + ROW_BYTES {
+        moved +=
+            stream_batch(&w.tokens, &mut w.source, &mut w.requester, &request, 2, &records, &fill)
+                .await;
+        if moved < 2100 * PAGE_BYTES + ROW_BYTES {
+            fill = w.source.export_fill().await;
+        }
+    }
+    w.finish(2, &request).await;
+    w.staging_settles_at(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c20d_a_streaming_gpu_claim_cancelled_midway_keeps_windows_until_fenced() {
+    let tokens = [2100 * PAGE_TOKENS];
+    let mut w = world_with(v2::Tier::Gpu, &tokens, streaming_world(8 * 1024 * 1024)).await;
+    w.claim(1, tokens[0], 0, true).await;
+    let request = w.source.export_request().await;
+    let records = w.pin(&request).await;
+    let granted = w.requester.claim_granted(1).await;
+    assert!(!granted.retained);
+    let fill = w.source.export_fill().await;
+    assert_eq!(fill.windows.len(), 2);
+    let bytes = w.content(&records, &fill.windows[0]);
+    w.source
+        .filled(request.export_id, &fill.windows[0], &bytes)
+        .await;
+    let ready = w.requester.window_ready(1).await;
+    assert_eq!(ready.window.unwrap().index, fill.windows[0].index);
+    let held = w.staging_now().await;
+    assert_eq!(held, 2 * block_bytes(fill.windows[0].length));
+    // The restore is abandoned after the first window arrived; nothing is released.
+    w.requester.send(pool_release(1)).await;
+    let terminal = w.requester.claim_terminal(1).await;
+    assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
+    assert_eq!(terminal.reason, v2::ClaimReason::Cancelled as i32);
+    assert!(terminal.fence_required);
+    let cancel = w.source.export_cancel().await;
+    assert_eq!(cancel.export_id, request.export_id);
+    w.source.barrier().await;
+    w.requester.barrier().await;
+    assert_eq!(
+        w.staging_used(),
+        held,
+        "neither party has drained"
+    );
+    w.source
+        .export_end(
+            request.export_id,
+            v2::ExportEndStatus::ExportReleased,
+            v2::FenceOutcome::Drained,
+        )
+        .await;
+    w.source.barrier().await;
+    assert_eq!(
+        w.staging_used(),
+        block_bytes(fill.windows[0].length),
+        "the requester may still be reading its window"
+    );
+    w.requester.fence(1, v2::FenceOutcome::Drained).await;
+    w.staging_settles_at(0).await;
+    w.host.wait(|host| host.gauge("pool_claim_records") == 0);
+    assert_eq!(w.host.gauge("pool_quarantined_bytes"), 0);
+}
+
+/// A scope whose pages are 64 test pages (256 KiB), so that a window of 16 pages is 4 MiB
+/// and a staging region of 8 MiB or more holds only two or three windows.
+fn wide_scope() -> v2::Scope {
+    let mut geometry = support::descriptor();
+    geometry.ranks[0].planes = vec![64 * PAGE_BYTES];
+    support::scope_of(&geometry)
+}
+
+const WIDE_PAGE_BYTES: u64 = 64 * PAGE_BYTES;
+
+/// What an honest source writes into a window of the wide scope: whole 256 KiB pages,
+/// each 64 test pages, then the row.
+fn wide_content(window: &v2::WindowSpec) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for page in 0..u64::from(window.page_count) {
+        let first = (u64::from(window.first_page) + page) * 64;
+        for part in 0..64 {
+            bytes.extend(page_bytes(SEED, first + part));
+        }
+    }
+    if window.row {
+        bytes.extend(row_bytes(SEED, 4096));
+    }
+    assert_eq!(bytes.len() as u64, window.length);
+    bytes
+}
+
+/// Fills one window of a wide claim and has the requester read and release it.
+async fn wide_round_trip(
+    source: &mut pool::Session,
+    requester: &mut pool::Session,
+    request: &v2::ExportRequest,
+    window: &v2::WindowSpec,
+) {
+    let bytes = wide_content(window);
+    source.filled(request.export_id, window, &bytes).await;
+    let ready = requester.window_ready(1).await;
+    let ready = ready.window.unwrap();
+    assert_eq!(ready.index, window.index);
+    assert_eq!(requester.shm.as_ref().unwrap().read(&ready), bytes);
+    requester.released(1, ready.index).await;
+}
+
+/// The source ends one export and the requester reports and fences its copied claim.
+async fn settle(
+    source: &mut pool::Session,
+    requester: &mut pool::Session,
+    export_id: u64,
+) {
+    source
+        .export_end(
+            export_id,
+            v2::ExportEndStatus::ExportComplete,
+            v2::FenceOutcome::Drained,
+        )
+        .await;
+    requester
+        .copy_result(1, v2::CopyOutcome::CopyOk)
+        .await;
+    let terminal = requester.claim_terminal(1).await;
+    assert_eq!(terminal.state, v2::ClaimState::Copied as i32, "{terminal:?}");
+    requester.fence(1, v2::FenceOutcome::Drained).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c20e_two_streaming_gpu_claims_share_staging() {
+    // 64 wide pages are a 16 MiB chain in four 4 MiB windows plus the row. Staging of
+    // 12 MiB holds three of those windows and no 16 MiB block for the whole chain.
+    let tokens = [4096u64];
+    let chain = 64 * WIDE_PAGE_BYTES + ROW_BYTES;
+    let staging = 3 * (4 << 20);
+    let mut w = world_in_scope(
+        v2::Tier::Gpu,
+        &tokens,
+        wide_scope(),
+        streaming_world(staging),
+    )
+    .await;
+    let mut other = w.pool.open(&Ident::scoped("req2", wide_scope())).await;
+    other.snapshot(vec![]).await;
+    w.claim(1, tokens[0], 0, true).await;
+    request_whole(&mut other, 1, tokens[0]).await;
+    let first = w.source.export_request().await;
+    let second = w.source.export_request().await;
+    assert_ne!(first.export_id, second.export_id);
+    assert_eq!(first.reserved_bytes, chain);
+    assert_eq!(second.reserved_bytes, chain);
+    w.pin(&first).await;
+    w.pin(&second).await;
+    let granted = w.requester.claim_granted(1).await;
+    assert!(!granted.retained);
+    assert_eq!(granted.window_credits, 2);
+    let granted = other.claim_granted(1).await;
+    assert!(!granted.retained);
+    // Two windows of the first claim and one of the second hold all of staging.
+    w.host
+        .wait(|host| host.gauge("staging_allocated_bytes") == staging);
+
+    let mut moved = [0u64; 2];
+    let mut outstanding = 0usize;
+    let mut seen = [0u32; 2];
+    while moved[0] < chain || moved[1] < chain {
+        let fill = w.source.export_fill().await;
+        assert!(fill.windows.len() <= 2);
+        assert!(
+            fill.export_id == first.export_id || fill.export_id == second.export_id,
+            "a fill of one of the two exports"
+        );
+        let side = usize::from(fill.export_id == second.export_id);
+        outstanding += fill.windows.len();
+        assert!(outstanding <= 3, "never more than staging holds");
+        for window in &fill.windows {
+            assert_eq!(window.index, seen[side], "windows come in order");
+            seen[side] += 1;
+            moved[side] += window.length;
+        }
+        let (request, requester) = if side == 0 {
+            (&first, &mut w.requester)
+        } else {
+            (&second, &mut other)
+        };
+        for window in &fill.windows {
+            wide_round_trip(&mut w.source, requester, request, window).await;
+        }
+        outstanding -= fill.windows.len();
+    }
+    assert_eq!(outstanding, 0);
+    assert_eq!(seen, [5, 5], "four page windows and the row each");
+    settle(&mut w.source, &mut w.requester, first.export_id).await;
+    w.source.barrier().await;
+    settle(&mut w.source, &mut other, second.export_id).await;
+    w.source.barrier().await;
+    w.staging_settles_at(0).await;
+    assert_eq!(w.host.gauge("pool_quarantined_bytes"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c20f_a_streaming_gpu_claim_admitted_into_a_full_staging_fails_after_the_pin() {
+    // Staging of 8 MiB is exactly the two windows the first claim takes at its grant.
+    let tokens = [4096u64];
+    let chain = 64 * WIDE_PAGE_BYTES + ROW_BYTES;
+    let staging = 8 << 20;
+    let mut w = world_in_scope(
+        v2::Tier::Gpu,
+        &tokens,
+        wide_scope(),
+        streaming_world(staging),
+    )
+    .await;
+    let mut other = w.pool.open(&Ident::scoped("req2", wide_scope())).await;
+    other.snapshot(vec![]).await;
+    w.claim(1, tokens[0], 0, true).await;
+    request_whole(&mut other, 1, tokens[0]).await;
+    let first = w.source.export_request().await;
+    let second = w.source.export_request().await;
+    w.pin(&first).await;
+    w.pin(&second).await;
+    let granted = w.requester.claim_granted(1).await;
+    assert!(!granted.retained);
+    w.host
+        .wait(|host| host.gauge("staging_allocated_bytes") == staging);
+    // The second claim was admitted, pinned and granted, but no window fits and it has
+    // none outstanding, so it fails at once instead of waiting.
+    let granted = other.claim_granted(1).await;
+    assert!(!granted.retained);
+    let terminal = other.claim_terminal(1).await;
+    assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
+    assert_eq!(terminal.reason, v2::ClaimReason::NoWindows as i32);
+    assert!(terminal.fence_required);
+    let cancel = w.source.export_cancel().await;
+    assert_eq!(cancel.export_id, second.export_id);
+    assert_eq!(cancel.reason, v2::ClaimReason::NoWindows as i32);
+    w.source
+        .export_end(
+            second.export_id,
+            v2::ExportEndStatus::ExportReleased,
+            v2::FenceOutcome::Drained,
+        )
+        .await;
+    other.fence(1, v2::FenceOutcome::Drained).await;
+
+    // The first claim is unaffected and completes.
+    let mut moved = 0;
+    let mut fill = w.source.export_fill().await;
+    while moved < chain {
+        assert!(fill.windows.len() <= 2);
+        for window in &fill.windows {
+            wide_round_trip(&mut w.source, &mut w.requester, &first, window).await;
+            moved += window.length;
+        }
+        if moved < chain {
+            fill = w.source.export_fill().await;
+        }
+    }
+    settle(&mut w.source, &mut w.requester, first.export_id).await;
+    w.source.barrier().await;
+    w.staging_settles_at(0).await;
+    // The first claim's export was never cancelled.
+    assert!(
+        w.source
+            .never(Duration::from_millis(150), |m| {
+                matches!(m, M::ExportCancel(_)).then_some(())
+            })
+            .await
+    );
+    assert_eq!(w.host.gauge("pool_quarantined_bytes"), 0);
 }
 
 // ---------------------------------------------------------------- terminal races
