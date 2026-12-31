@@ -180,8 +180,8 @@ prefill instance is unreachable, everything is served by the decode instance alo
 instance sizes its KV pool by its smallest rank. Put it on a node of the **prefill**
 instance, whose pool only needs to hold prompts being prefilled. With the manager on a
 prefill node the decode instance keeps a KV pool of 4,964,352 tokens per rank; on a decode
-node it had 3,244,032. The prefill instance had room for 2.68 million tokens per rank with
-the manager taking 18 GiB of its node, and for 0.85 million with 34 GiB.
+node it had 3,244,032. With the manager taking 18 GiB of its node, the
+prefill instance had room for 2.74 million tokens per rank.
 
 ## Setup
 
