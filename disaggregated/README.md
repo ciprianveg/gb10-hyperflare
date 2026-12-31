@@ -1,5 +1,10 @@
 # Flare with split prefill/decode on 8x DGX Spark (GB10)
 
+> **Optional setup for eight nodes; not for a standalone cluster.** A 4-node cluster uses
+> the standard 4-node deployment (section "Run — 4-node launch" of the model card; example
+> files in `deployments/gb10-tp4-standalone` on Hugging Face). The start scripts in this
+> folder need a second instance and a pool manager and cannot start with four nodes.
+
 Eight DGX Spark nodes run one Flare core as two instances: four nodes generate, four
 prefill long prompts, and a shared prefix-cache pool hands prompts from one to the other.
 Generation keeps its speed while new long prompts are processed elsewhere.
@@ -9,7 +14,7 @@ Generation keeps its speed while new long prompts are processed elsewhere.
   benchmarks): [huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4)
 - **This kit on Hugging Face**, with the prebuilt pool manager:
   [`deployments/gb10-tp4-prefill-decode/`](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4/tree/main/deployments/gb10-tp4-prefill-decode)
-- **4-node setup of the same core:** [README.md](../README.md), [packaging/nemochonk-tp4](../packaging/nemochonk-tp4)
+- **Standalone 4-node cluster (the standard deployment):** section "Run — 4-node launch" of [README.md](../README.md#run--4-node-launch); example files in [packaging/nemochonk-tp4](../packaging/nemochonk-tp4), on Hugging Face in `deployments/gb10-tp4-standalone`
 
 ## Contents
 

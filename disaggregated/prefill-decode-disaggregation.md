@@ -5,6 +5,11 @@ same core: four nodes that generate (the **decode instance**) and four that pref
 prompts (the **prefill instance**). A prompt prefilled on one instance is not computed
 again on the other: its prefix-cache checkpoint is handed over through a shared pool.
 
+This is an optional setup for eight nodes. For a standalone cluster of four nodes use
+the standard 4-node deployment of the model card ("Run — 4-node launch"); the start
+scripts in this folder need a second instance and a pool manager and cannot start with
+four nodes.
+
 It was built and measured with the NemoChonk-Flash-422B-A24B core for 4x GB10 (TP4), which
 is the worked example throughout. The mechanism itself does not depend on the model: it
 needs one Flare core that runs identically on both instances.
