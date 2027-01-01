@@ -36,7 +36,9 @@ from the pool and answered correctly (2027-01-01, single runs):
   answered correctly.
 - **Repeats:** a repeated 32k prompt was answered in 0.7 s on an idle service and in 1.7 s
   while the decode instance was busy.
-**Game bench** (the Snake prompt of the model card, `temperature=0`, reasoning low, up to 4,000 new tokens per stream, sent directly to the decode instance):
+
+**Game bench** (the Snake prompt of the model card, `temperature=0`, reasoning low, up to
+4,000 new tokens per stream, sent directly to the decode instance):
 
 | Streams | Per stream | Together |
 |---|---|---|
@@ -51,8 +53,10 @@ handed over in 99 s and answered correctly. Prefilling on the other instance cos
 streams nothing measurable. For comparison, the model card lists 58.08 tok/s at C=1 and
 116.07 tok/s at C=4 for the 8-node launch (an earlier run; a repeat on the current binary
 gave 100.8 to 104.2 tok/s at C=4). In split mode C=4 together is about twice C=1.
-- **Disk writing:** the decode nodes wrote 0.014 to 0.18 GiB over the five-minute test
-  (logs and state); the prefill nodes wrote 0.00 to 0.06 GiB per prompt.
+
+- **Disk writing:** the prefill nodes wrote 0.00 to 0.06 GiB each per prompt (table
+  above); the decode nodes wrote 0.014 to 0.18 GiB each over the five-minute test; the
+  pool manager wrote nothing.
 
 ## How it works
 
@@ -110,9 +114,8 @@ port (5001) on the decode head node, where the engine itself listens on its own 
   between the eight nodes.
 - On every rank node of the prefill instance: a directory on **local** disk (NVMe, not
   network storage) for the cache, with a size limit of 512 MiB in the example. A
-  checkpoint larger than the limit is not written: the prefill nodes wrote 0.00 to
-  0.06 GiB each per prompt of 4k to 400k tokens. To keep checkpoints on disk as well,
-  raise the limit.
+  checkpoint larger than the limit is not written (see the table above). To keep
+  checkpoints on disk as well, raise the limit.
 - On the pool manager's host (the prefill head in the example): 2 GiB free in `/dev/shm`
   (1 GiB of memory and 1 GiB of staging), and `selene` (see step 1). The manager has no
   disk store and writes nothing to disk.
@@ -228,9 +231,7 @@ prompts of 4k, 32k, 100k, 200k and 400k tokens sent once each through the router
 handover was read from the prefill cluster's GPU memory. Two needles at 400k tokens were
 found. Repeats were answered in 0.7 s (idle) and 1.7 s (decode busy). Three game-bench
 streams kept their speed while a fresh 100k prompt was prefilled on the prefill instance
-(31.0 to 32.7 tok/s each, 94 together) and the prompt was handed over in 99 s. Disk writing measured: 0.00 to 0.06 GiB per prefill node per
-prompt (one node 0.29 GiB at 400k), 0.014 to 0.18 GiB per decode node over a five-minute
-test, nothing from the pool manager.
+(31.0 to 32.7 tok/s each, 94 together) and the prompt was handed over in 99 s.
 
 ## Technical references in the Flare source
 
