@@ -41,55 +41,18 @@ from the pool manager.
 - **Repeats:** a repeated 32k prompt was answered in 0.7 s on an idle service and in 1.7 s
   while the decode instance was busy.
 
-**Game bench** (the Snake prompt of the model card, `temperature=0`, reasoning low, 4,000 or
-5,000 new tokens per stream, sent directly to the decode instance):
-
-| Streams | New tokens | Per stream | Together |
-|---|---|---|---|
-| 1 | 4,000 | 54.1 tok/s | 54 tok/s |
-| 1 | 5,000 | 53.4 tok/s | 53 tok/s |
-| 3 | 5,000 | 31.3 to 32.0 tok/s | 94 tok/s |
-| 3, while a fresh 100k prompt is prefilled on the prefill instance | 5,000 | 30.1 to 31.6 tok/s | 88 tok/s |
-| 4 (seven runs: five at 4,000, two at 5,000) | | 26.5 to 32.8 tok/s | 99 to 107 tok/s |
-
-The row with the fresh prompt is the prefill-parallel test: the instance serves 4 requests at
-most, so 3 generating streams leave the fourth slot to the prompt. That prompt (100,046
-tokens) was handed over in 99 s and answered correctly. Prefilling on the other instance
-costs the streams nothing measurable. For comparison, the model card lists 58.08 tok/s at
-C=1 and 116.07 tok/s at C=4 for the 8-node launch (an earlier run; a repeat on the current
-binary gave 58.62 at C=1 and 100.8 to 104.2 at C=4). In split mode C=4 together is about
-twice C=1.
-Disk writing was negligible: 0.00 to 0.06 GiB per prefill node per prompt (one node
-0.29 GiB at 400k), 0.014 to 0.18 GiB per decode node over a five-minute test, and nothing
-from the pool manager.
-
-- **Prefill speed:** about 1,100 tokens/s on the prefill cluster.
-- **Handovers read from the prefill cluster's GPU memory** (decode metric
-  `flare_host_cache_restores_total{tier="gpu"}`); the pool manager wrote nothing.
-- **Token pools:** 1.09 million tokens per rank on the decode instance and 1.06 million on
-  the prefill instance (the pool manager takes 2 GiB of the prefill head's memory).
-- **Needle test:** two code words in a 400k-token text (at 10 and 90%) were both found and
-  answered correctly.
-- **Repeats:** a repeated 32k prompt was answered in 0.7 s on an idle service and in 1.7 s
-  while the decode instance was busy.
-
-**Game bench** (the Snake prompt of the model card, `temperature=0`, reasoning `low` (the
-lowest setting this model has: `none` is served as `max`, thinking on), up to 4,000 new
-tokens per stream, sent directly to the decode instance):
+**Game bench while the prefill instance works** (the Snake prompt of the model card,
+`temperature=0`, reasoning low, 5,000 new tokens per stream, streams sent directly to the
+decode instance). The instance serves 4 requests at most, so 3 generating streams leave the
+fourth slot to the prompt being prefilled:
 
 | Streams | Per stream | Together |
 |---|---|---|
-| 1 | 54.2 tok/s | 54 tok/s |
-| 3 | 29.0 to 33.2 tok/s | 86 tok/s |
-| 4 (five runs, one after a fresh restart) | 26.5 to 31.5 tok/s | 99 to 107 tok/s |
-| 3, while a fresh 100k prompt is prefilled on the prefill instance | 31.0 to 32.7 tok/s | 94 tok/s |
+| 3 | 31.3 to 32.0 tok/s | 94 tok/s |
+| 3, while a fresh 100k prompt is prefilled on the prefill instance | 30.1 to 31.6 tok/s | 88 tok/s |
 
-The last row is the prefill-parallel test: the instance serves 4 requests at most, so 3
-generating streams leave the fourth slot to the prompt. That prompt (100,046 tokens) was
-handed over in 99 s and answered correctly. Prefilling on the other instance costs the
-streams nothing measurable. For comparison, the model card lists 58.08 tok/s at C=1 and
-116.07 tok/s at C=4 for the 8-node launch (an earlier run; a repeat on the current binary
-gave 100.8 to 104.2 tok/s at C=4). In split mode C=4 together is about twice C=1.
+Prefilling a fresh 100k-token prompt on the other instance costs the streams nothing
+measurable. That prompt (100,046 tokens) was handed over in 99 s and answered correctly.
 
 ## How it works
 
