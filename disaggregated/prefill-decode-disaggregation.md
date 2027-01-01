@@ -49,10 +49,12 @@ fourth slot to the prompt being prefilled:
 | Streams | Per stream | Together |
 |---|---|---|
 | 3 | 31.3 to 32.0 tok/s | 94 tok/s |
+| 3, while fresh 100k prompts are prefilled on the decode instance itself (6 prefills completed in the window) | 3.1 to 3.2 tok/s | 8 tok/s |
 | 3, while a fresh 100k prompt is prefilled on the prefill instance | 30.1 to 31.6 tok/s | 88 tok/s |
 
-Prefilling a fresh 100k-token prompt on the other instance costs the streams nothing
-measurable. That prompt (100,046 tokens) was handed over in 99 s and answered correctly.
+Prefilling on the same instance as the generating streams takes compute away from them:
+3.1 tok/s each instead of 31. Prefilling on the other instance costs the streams nothing
+measurable; that prompt (100,046 tokens) was handed over in 99 s and answered correctly.
 
 ## How it works
 
@@ -229,7 +231,7 @@ handover was read from the prefill cluster's GPU memory. Two needles at 400k tok
 found. Repeats were answered in 0.7 s (idle) and 1.7 s (decode busy). Three game-bench
 streams kept their speed while a fresh 100k prompt was prefilled on the prefill instance
 (30.1 to 31.6 tok/s each, 88 together, against 94 alone) and the prompt was handed over in
-99 s.
+99 s; prefill on the decode instance itself dropped them to 3.1 to 3.2 tok/s each.
 
 ## Technical references in the Flare source
 
