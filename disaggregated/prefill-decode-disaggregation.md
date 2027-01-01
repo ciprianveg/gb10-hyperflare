@@ -33,7 +33,7 @@ from the pool manager.
 
 - **Prefill speed:** about 1,100 tokens/s on the prefill cluster.
 - **Handovers read from the prefill cluster's GPU memory** (decode metric
-  `flare_host_cache_restores_total{tier="gpu"}`); the pool manager wrote nothing.
+  `flare_host_cache_restores_total{tier="gpu"}`).
 - **Token pools:** 1.09 million tokens per rank on the decode instance and 1.06 million on
   the prefill instance (the pool manager takes 2 GiB of the prefill head's memory).
 - **Needle test:** two code words in a 400k-token text (at 10 and 90%) were both found and
@@ -61,16 +61,17 @@ prompt as a checkpoint in GPU memory. If the same prompt arrives again, the chec
 restored and only the new tokens are computed.
 
 **2. Handover to a second instance.** The prefill instance keeps each prompt's checkpoint
-in its GPU memory and offers it to the pool from there; the decode instance reads it from
-there. The prefill instance also has a local cache directory on every rank node, with a
-small size limit in the example, so that checkpoints larger than the limit stay in GPU
-memory only and are not written to disk. The decode instance only restores from the pool:
-it keeps what it receives in GPU memory and writes nothing to disk.
+in its GPU memory and offers it to the pool from there; when the decode instance receives
+a prompt it does not have, it looks the prompt up in the pool and the instance that holds
+the checkpoint sends it over the network. The decode instance then restores it instead of
+computing the prompt again.
 
 - Rank nodes on separate hosts cannot keep checkpoints in host memory, and an instance can
   hand a checkpoint to the pool only from a local record file. The prefill instance
-  therefore needs a local-disk cache directory on every rank node; with the small limit
-  only small checkpoints are written.
+  therefore has a local cache directory on every rank node, with a small size limit in the
+  example (512 MiB): a checkpoint larger than the limit stays in GPU memory only and is not
+  written to disk. The decode instance only restores from the pool: it keeps what it
+  receives in GPU memory and writes nothing to disk.
 - The data goes directly from the holding instance to the requesting one, over TCP (the
   manager's port plus one). The manager only keeps the index and grants the transfers. A
   checkpoint is sent in windows, so the manager needs room for a small part of it at a
@@ -215,8 +216,9 @@ environment variables; see its header.
   the prompt is computed again when it is sent.
 - **Concurrency.** The instance serves 4 requests at most (`FLARE_MAX_CONCURRENCY="4"`).
   The router pre-warms only when the decode instance has no free slot.
-- **Prefill time.** The prefill cluster computes at about 1,100 tokens/s: a 400k-token
-  prompt takes about 360 s to prefill and is handed over a few seconds later.
+- **Prefill time.** The prefill cluster computes at about 1,100 tokens/s. A fresh 400k-token
+  prompt took 401 s from the client through the router to its answer, prefill and handover
+  together.
 
 ## What was verified
 
