@@ -74,21 +74,40 @@ run close to the speed they have with no other traffic. A single request on an i
 service is served as in normal mode. The guide states the loads of the two measurements
 and a single run that gave a lower figure.
 
-## What this branch holds
+## What this branch changes or adds
 
-- `disaggregated/`: the start scripts, the router, the launcher with the cache-directory
-  mount, the example configurations and the guide.
-- Everything else is the Flare source tree of the release branch
-  [`nemochonk-gb10-tp4`](https://github.com/ciprianveg/gb10-hyperflare/tree/nemochonk-gb10-tp4),
-  with one change in the pool manager's source (`selene-manager/`): it sends a long
-  checkpoint in windows, so prompts of any length are handed over. The prebuilt pool
-  manager published with the split setup is built from this branch. The runtime binary for
-  Linux aarch64 published with the model is built from the release branch and is the same
-  in both setups. The Flare source is under the Apache License 2.0
-  ([LICENSE](LICENSE), [NOTICE](NOTICE)); the model's license is stated on its card.
-- The model card, the signed core and the benchmarks are on the
-  [model repository on Hugging Face](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4)
-  and on the release branch, not on this branch.
+Relative to the release branch `nemochonk-gb10-tp4` the runtime crates (`helios/`, `selene/`,
+`flare-cli/`, `eos/`) are unchanged and the runtime binary for Linux aarch64 is the same
+for the 4-node launch and the split setup. Two things differ:
+
+**Pool manager (`selene-manager/`, 6 files, +655/-64; 48 lines outside tests and docs)**
+
+| File | Change |
+|---|---|
+| `src/pool/claims.rs` | A claim on a checkpoint held by the other instance no longer fails `NoWindows` when it does not fit `--staging`: the whole chain is still reserved when it fits, otherwise the checkpoint is sent through the existing window path. `reserved_bytes` reports the chain size for GPU sources; the size checks in `grant()` use that bound; a claim is refused before any request only if even its largest window cannot be allocated. |
+| `src/pool/windows.rs` | `largest_window_bytes()` helper and unit test. |
+| `src/pool/core.rs` | Staging warning text and doc comment. |
+| `PROTOCOL.md` | Sections 5, 6 and 7.5 and the axioms follow the streaming fallback. |
+| `tests/pool_claims.rs`, `tests/support/pool.rs` | `c20` rewritten from a refusal test into a streaming-success test; `c20b` to `c20f` added (streamed GPU-source claim larger than staging, source failure midway, cancellation, two concurrent streamed claims, staging held by another claim). |
+
+The prebuilt `pool-manager/selene-linux-aarch64` in the Hugging Face folder is built from
+these sources (sha256 `4f2b31ef232462c304acdbefce97fd57836f30327bfa92cd3895afade4dc4bd0`).
+
+**Split setup (`disaggregated/`, new on this branch)**
+
+| File | Role |
+|---|---|
+| `manage-model-pd.sh` | Start, stop, restart, status of manager, both instances and router |
+| `manage-model.sh` | Normal-mode wrapper; leaves split mode first |
+| `pd-lib.sh` | Split orchestration: config files, hosts, start order, node checks, manager, router, status |
+| `pd-stack.sh` | Pool manager start: memory only (1 GiB memory, 1 GiB staging), port checks, optional disk store via `PD_POOL_NVME` |
+| `pd_router.py` | Router on the public API port: pre-warms long prompts on the prefill instance while the decode instance is busy (busy = free slots below its concurrency), waits for the handover, relays to the decode engine |
+| `launcher/manage-flare-model.sh` | Example copy of the launcher that starts the rank containers |
+| `models/*.env.example` | Example configurations for normal mode, the decode instance and the prefill instance |
+| `prefill-decode-disaggregation.md` | The guide |
+
+Nothing else differs from the release branch. The Flare source is under the Apache License
+2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)); the model's license is stated on its card.
 
 ## Status
 
