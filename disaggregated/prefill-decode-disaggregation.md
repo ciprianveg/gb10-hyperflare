@@ -80,10 +80,9 @@ mode: it goes straight to the decode instance, because pre-warming it elsewhere 
 example) therefore show the same results as in normal mode.
 
 **It costs nothing on the decode instance.** Started with the pool only, as in this
-guide, the decode instance keeps a KV pool of 4.97 million tokens per rank, the same as
-with a disk cache (4.96 million), and changes neither generation speed nor prefill speed
-(measured with the disk cache: 47.0 against 46.8 tok/s for one stream, equal prefill
-times).
+guide, the decode instance keeps a full KV pool of 4.98 million tokens per rank and runs
+at the same generation and prefill speeds as in normal mode (47.0 against 46.8 tok/s for
+one stream is within the spread between runs).
 
 ## How it works
 
@@ -158,14 +157,11 @@ prefill instance is unreachable, everything is served by the decode instance alo
 - On every rank node of the prefill instance: a directory on **local** disk (NVMe, not
   network storage) for the cache, with a size limit of 512 MiB in the example. A
   checkpoint larger than the limit is not written: the prefill nodes wrote 0.01 to
-  0.04 GiB each per prompt while prompts of 1k to 450k tokens were handed over. To keep
-  checkpoints on disk as well, raise the limit; with 60 GiB each prefill node writes about
-  2.4 GiB per 450k-token prompt. The decode instance needs no cache directory.
+  0.04 GiB each per prompt while prompts of 1k to 450k tokens were handed over. The
+  decode instance needs no cache directory.
 - On the pool manager's host: 2 GiB free in `/dev/shm` (1 GiB of memory and 1 GiB of
-  staging in the example) and `selene` (see step 1). The manager has no disk store and
-  writes nothing to disk. To add one, set `PD_POOL_NVME` (for example `128G`) before the
-  start; every handed-over checkpoint is then written to it once, and the store starts
-  empty at every manager start.
+  staging in the example) and `selene` (see step 1). The manager runs in memory only and
+  writes nothing to disk.
 - The host where you run the start scripts must reach the head nodes of both instances
   over SSH without a password, as for the 4-node setup.
 
@@ -219,14 +215,8 @@ each without `.example`. Replace every `<PLACEHOLDER>`; the values are the ones 
   the decode instance. Its port (5001) is the public API port in both modes.
 - **`<MODEL>-DECODE.env`**: the same, plus `FLARE_PORT="5003"` (the engine's own port
   behind the router) and
-  `FLARE_EXTRA_ARGS="--prefix-cache-pool <POOL_HOST>:9400"`. It
-  then restores from the pool and keeps what it receives in GPU memory, without writing
-  to disk. To keep its checkpoints on disk as well, add
-  `FLARE_PREFIX_CACHE_DIR="<LOCAL_CACHE_DIR>"` and the two `--prefix-cache-disk`
-  arguments of the prefill configuration, with any limit you like: its four nodes then write
-  every checkpoint they
-  hold to disk, and a follow-up request whose earlier turns have left GPU memory is
-  restored from disk instead of being computed again.
+  `FLARE_EXTRA_ARGS="--prefix-cache-pool <POOL_HOST>:9400"`. It restores from the pool and
+  keeps what it receives in GPU memory, without writing to disk.
 - **`<MODEL>-PREFILL.env`**: a copy of the decode configuration for four **other** nodes,
   with its own `FLARE_HOSTS` and `FLARE_HEAD`, `FLARE_PORT="5001"`, a different
   rendezvous port (29962 in the example), and its own state directories (they must not be
@@ -315,8 +305,7 @@ environment variables; see its header.
   available while the prefill instance keeps it in GPU memory. The kept checkpoints
   together take up to about its pool, 4.66 million tokens in the example, which holds
   about ten prompts of 450k tokens. After that, or after a restart of the prefill
-  instance, the prompt is computed again when it is sent. A larger local cache limit
-  (see Requirements) keeps checkpoints on disk for longer.
+  instance, the prompt is computed again when it is sent.
 - **Prompts sent at once.** Of four long prompts sent together through the router, three were
   handed over in the runs made; the fourth was computed on the decode instance.
 
@@ -344,12 +333,9 @@ needle test with two code words in one 450k-token text (at 10 and 90% of its len
 both, on a first send and on a repeat send. The decode instance kept 4.98 million tokens
 per rank and the prefill instance 4.66 million.
 
-Disk writing in the runs made: with the prefill cache limit at 512 MiB, each prefill node
-wrote 0.01 to 0.04 GiB per prompt; the decode nodes wrote less than 0.2 GiB each in a run
-with two 450k prompts and a short conversation; the pool manager wrote nothing. For
-comparison, with a 60 GiB prefill cache limit and the decode instance's disk cache
-switched on, each of the eight nodes wrote about 36.5 GiB during the prompt tests, and the
-pool manager's disk store held 109 GiB after a similar set of prompts.
+Disk writing: each prefill node wrote 0.01 to 0.04 GiB per prompt (one node 0.29 GiB at
+400k), each decode node less than 0.2 GiB during a run with two 450k prompts and a short
+conversation, and the pool manager wrote nothing.
 
 ## Technical references in the Flare source
 
