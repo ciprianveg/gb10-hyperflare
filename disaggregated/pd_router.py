@@ -6,7 +6,8 @@ Flow for POST /v1/chat/completions and /v1/completions when pre-warming applies:
      prefills the prompt and publishes the prompt-end checkpoint to the shared prefix-cache pool;
   2. barrier: wait BARRIER seconds, then until the prefill instance reports that it has written,
      handed over or skipped the checkpoint and has nothing left to hand over (its metrics), for at
-     most BARRIER_TIMEOUT seconds or longer for long prompts;
+     most BARRIER_TIMEOUT seconds or longer for long prompts; a warm request that the prefill instance answered from
+     its own cache stores nothing, so only BARRIER is waited;
   3. decode: forward the client's request unchanged to the decode instance, which restores the
      checkpoint instead of prefilling, and relay the response byte for byte.
 Pre-warming applies to every request in mode "always". In mode "busy" it applies only while the
@@ -207,14 +208,16 @@ class Handler(BaseHTTPRequestHandler):
             warm.pop(k, None)
         before = metric(P_URL, STORED) or {}
         t_w = time.time()
-        warm_status, warm_ptokens = None, None
+        warm_status, warm_ptokens, warm_cached = None, None, None
         try:  # if the prefill instance cannot be reached, the decode instance prefills locally
             conn, resp = request(P_URL, "POST", path, json.dumps(warm).encode(), timeout=3600)
             warm_resp = resp.read()
             warm_status = resp.status
             conn.close()
             try:
-                warm_ptokens = (json.loads(warm_resp).get("usage") or {}).get("prompt_tokens") if resp.status == 200 else None
+                usage = (json.loads(warm_resp).get("usage") or {}) if resp.status == 200 else {}
+                warm_ptokens = usage.get("prompt_tokens")
+                warm_cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
             except ValueError:
                 pass
         except OSError as e:
@@ -222,11 +225,14 @@ class Handler(BaseHTTPRequestHandler):
         warm_s = time.time() - t_w
         t_b = time.time()
         stored = False
+        # The prefill instance served its warm request from its own cache: the prompt is already available
+        # and nothing new is stored, so there is no store to wait for.
+        reused = warm_cached is not None and warm_ptokens and warm_cached >= 0.99 * warm_ptokens
         # A large checkpoint takes longer to reach the pool (about 5 s for 400k prompt tokens): wait until the
         # prefill instance has nothing in flight for the pool, for at most a time that grows with the prompt.
         limit = max(BARRIER_TIMEOUT, (warm_ptokens or 0) * BARRIER_PER_TOKEN)
         time.sleep(BARRIER)
-        while True:
+        while not reused:
             now = metric(P_URL, STORED)
             if now and any(now.get(k, 0) > before.get(k, 0) for k in set(now) | set(before)):
                 stored = True

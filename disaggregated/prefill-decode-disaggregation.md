@@ -140,7 +140,8 @@ the public API port on the decode head node. For each request:
 2. Pre-warm: the `max_tokens: 1` request goes to the prefill instance.
 3. It waits 0.5 s, and then until the prefill instance has nothing left to hand to
    the pool. For short prompts it waits at most 3 s in total; for long prompts the
-   maximum grows with the prompt length.
+   maximum grows with the prompt length. If the prefill instance answered the warm
+   request from its own cache, nothing new is stored and only the 0.5 s are waited.
 4. The client's request is forwarded unchanged to the decode instance, which restores the
    checkpoint, and the response is relayed byte for byte.
 
@@ -298,7 +299,8 @@ manager, restart both instances.
 The router's behaviour is set when it starts, through variables read by `pd-lib.sh`:
 `PD_WARM_CHARS` (minimum request size for pre-warming, default 16000), `PD_BARRIER`
 (wait after pre-warming, default 0.5 s), `PD_MANAGER` (default: the prefill head node),
-`PD_POOL_PORT` (default 9400). `pd_router.py` alone takes the same settings as
+`PD_POOL_PORT` (default 9400), `PD_IDLE_SLOTS` (free request slots of the decode instance
+below which it counts as busy; default: its `FLARE_MAX_CONCURRENCY`, or 8). `pd_router.py` alone takes the same settings as
 environment variables; see its header.
 
 ## Limits

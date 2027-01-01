@@ -42,7 +42,7 @@ pd_router_start() {
     pd_ssh "$PD_ROUTER_HOST" "mv $work/.pd_router.py.new $work/pd_router.py" || { echo "router not started: pd_router.py could not be copied to $PD_ROUTER_HOST:$work" >&2; return 1; }
   # launched in its own remote command: a stop by name inside the same command would match the launch itself
   pd_ssh "$PD_ROUTER_HOST" "P_URL=http://$PD_P_HEAD:$PD_PRE_PORT D_URL=http://$PD_ROUTER_HOST:$PD_ENGINE_PORT \
-      API_KEY=$PD_API_KEY WARM=busy WARM_CHARS=$PD_WARM_CHARS BARRIER=$PD_BARRIER LISTEN=0.0.0.0:$PD_PORT \
+      API_KEY=$PD_API_KEY WARM=busy WARM_CHARS=$PD_WARM_CHARS BARRIER=$PD_BARRIER IDLE_SLOTS=$PD_IDLE_SLOTS LISTEN=0.0.0.0:$PD_PORT \
       LOG=$work/logs/router.log nohup python3 $work/pd_router.py > $work/logs/router.out 2>&1 & \
       sleep 2; tail -1 $work/logs/router.out" 2>&1 | tail -1 | cut -c1-150
   [ "$(pd_code "http://$PD_ROUTER_HOST:$PD_PORT/v1/models")" = 200 ] && return 0
@@ -77,6 +77,7 @@ pd_pool() { curl -s -m 8 -H "Authorization: Bearer $PD_API_KEY" "$1/metrics" 2>/
 pd_load() {
   missing
   PD_API_KEY="$(pd_val "$PD_DEC_PLAIN" FLARE_API_KEY)"
+  PD_IDLE_SLOTS="${PD_IDLE_SLOTS:-$(pd_val "$PD_DEC_SPLIT" FLARE_MAX_CONCURRENCY)}"; PD_IDLE_SLOTS="${PD_IDLE_SLOTS:-8}"
   [ -f "$PD_DEC_SPLIT" ] && pd_split_hosts || true
 }
 pd_split_hosts() {
