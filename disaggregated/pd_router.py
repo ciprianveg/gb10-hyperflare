@@ -4,8 +4,9 @@
 Flow for POST /v1/chat/completions and /v1/completions when pre-warming applies:
   1. warm: send the same request to the prefill instance with max_tokens 1 and no streaming, so it
      prefills the prompt and publishes the prompt-end checkpoint to the shared prefix-cache pool;
-  2. barrier: wait BARRIER seconds, then until the prefill instance reports stored or outgoing cache
-     data (its metrics), for at most BARRIER_TIMEOUT seconds;
+  2. barrier: wait BARRIER seconds, then until the prefill instance reports that it has written,
+     handed over or skipped the checkpoint and has nothing left to hand over (its metrics), for at
+     most BARRIER_TIMEOUT seconds or longer for long prompts;
   3. decode: forward the client's request unchanged to the decode instance, which restores the
      checkpoint instead of prefilling, and relay the response byte for byte.
 Pre-warming applies to every request in mode "always". In mode "busy" it applies only while the
@@ -83,8 +84,12 @@ def metric(url, names):
     return out
 
 
-STORED = ("flare_host_cache_bytes_out_total", "flare_host_cache_disk_bytes", "flare_host_cache_memory_bytes",
-          "flare_host_cache_stored_total")
+# Counters that move when the prefill instance has dealt with a checkpoint: written to its local
+# disk, handed to the pool, or skipped (a checkpoint larger than the local cache limit is not written)
+PROGRESS = ("flare_host_cache_bytes_out_total", "flare_host_cache_disk_bytes", "flare_host_cache_memory_bytes",
+            "flare_host_cache_stored_total", "flare_host_cache_store_skipped_total", "flare_host_cache_store_reasons_total",
+            "flare_host_cache_root_records_total", "flare_host_cache_pool_refusal_drops_total")
+STORED = PROGRESS   # kept under the earlier name for readers of this file
 
 
 def request(target, method, path, body=None, timeout=60, auth=None):
