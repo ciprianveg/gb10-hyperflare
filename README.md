@@ -208,6 +208,11 @@ from the pool and answered correctly: 4k, 32k, 100k, 200k and 400k tokens in 5, 
 196 and 401 s; two needles in a 400k-token text both found. Repeats of a 32k prompt were
 answered in 0.7 s (idle) and 1.7 s (decode busy).
 
+It uses Flare's existing `--prefix-cache-pool <POOL_HOST>:9400` option on both instances;
+no other setting differs from the 8-node launch. Checkpoints stay in GPU memory and are
+handed over from there. The pool manager is the Flare `selene` program with the
+windowed-transfer change from the split branch (prebuilt in the folder).
+
 Both instances keep their checkpoints in GPU memory and write almost nothing to disk
 (1.09 million tokens per rank on the decode instance, 1.06 million on the prefill
 instance; the pool manager runs in memory only).
