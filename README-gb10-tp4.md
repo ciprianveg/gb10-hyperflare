@@ -3,6 +3,9 @@
 This branch holds the serving source of the runtime binary used for the
 NemoChonk-Flash-422B-A24B (Mistral 5 Flash Preview) GB10 TP4 core, together with
 the pieces needed to reproduce the export and to launch it:
+On this branch (`disaggregated-gb10`) the same core can also run as the optional
+split prefill/decode setup for eight nodes, described in [README.md](README.md)
+and [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decode-disaggregation.md).
 
 | Path | Contents |
 |---|---|
