@@ -32,6 +32,18 @@ scripts here start two instances of eight nodes each and a pool manager.
 | `disaggregated/prefill-decode-disaggregation.md` | The guide |
 | `selene-manager/` | Source of the pool manager (this branch sends long checkpoints in windows); the prebuilt program for Linux aarch64 is in the Hugging Face folder |
 
+## How it attaches to Flare
+
+Both instances reach the pool through Flare's existing `--prefix-cache-pool <POOL_HOST>:9400`
+option; no other runtime setting differs from the normal-mode configuration. Checkpoints
+stay in GPU memory and are handed over from there.
+
+The pool manager is Flare's `selene` program with one change in `selene-manager/` (on this
+branch): a long checkpoint is sent to the requesting instance in windows instead of
+reserving room for the whole chain, so prompts of any length are handed over. The prebuilt
+`selene-linux-aarch64` in the Hugging Face folder is built from this branch; the scripts in
+`disaggregated/` start it with 1 GiB of memory and 1 GiB of staging.
+
 ## Result
 
 Measured on 2027-01-01 with the GLM-5.4-MXFP4-FP8 TP8 core, single runs:
