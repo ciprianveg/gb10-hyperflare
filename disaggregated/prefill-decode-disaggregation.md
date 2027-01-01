@@ -146,7 +146,7 @@ limited size only.
 Put the program on the manager host (the prefill head) at `~/flare-pd/selene` and make it
 executable.
 
-### 2. Configure the three instances
+### 2. Configure the instances
 
 Copy the files in `models/` next to the start scripts and save each example without
 `.example`. Replace every `<PLACEHOLDER>`:
