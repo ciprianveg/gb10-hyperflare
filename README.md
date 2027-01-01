@@ -175,6 +175,52 @@ devices = ["rocep1s0f1", "roceP2p1s0f0"]  # dual 100 Gbit rails; single 200 Gbit
 Every rank must make the same rail-count choice. Changing the rail count requires
 re-exporting the core.
 
+## Optional: split prefill/decode on 16 nodes
+
+> **For sixteen nodes.** This optional setup needs sixteen DGX Spark nodes. For one 8-node
+> cluster use [Run — 8-node launch](#run--8-node-launch). The folder
+> `deployments/gb10-tp8-prefill-decode` of this repository is for this 16-node setup: its
+> start scripts start two instances of eight nodes each and a pool manager.
+
+On sixteen DGX Spark nodes the same core can run as two instances: eight nodes generate
+(the decode instance) and eight prefill long prompts (the prefill instance). A prompt
+prefilled on one instance is handed to the other through a shared prefix-cache pool and is
+not computed again. Generation keeps its speed while new long prompts arrive.
+
+**Game bench (Snake prompt, `temperature=0`, reasoning low, up to 4,000 new tokens), sent directly to the decode instance:**
+
+| Streams | Per stream | Together |
+|---|---|---|
+| 1 | 54.2 tok/s | 54 tok/s |
+| 3 | 29.0 to 33.2 tok/s | 86 tok/s |
+| 4 (two runs) | 26.5 to 30.3 tok/s | 100 and 107 tok/s |
+| 3, while a fresh 100k prompt is prefilled on the prefill instance | 31.0 to 32.7 tok/s | 94 tok/s |
+
+The last row is the prefill-parallel test: the instance serves 4 requests at most, so 3
+generating streams leave the fourth slot to the prompt; its 100,046 tokens were handed
+over in 99 s and answered correctly. Prefilling on the other instance costs the streams
+nothing measurable. For comparison, the C=1 and C=4 rows above on the 8-node launch
+measured 58.08 and 116.07 tok/s (earlier run) and 100.8 to 104.2 tok/s at C=4 on a repeat
+on the current binary; in split mode C=4 together is about twice C=1 (measured 2027-01-01,
+single runs).
+
+Fresh prompts sent once each through the router (`X-PD-Warm: always`), served in full
+from the pool and answered correctly: 4k, 32k, 100k, 200k and 400k tokens in 5, 34, 98,
+196 and 401 s; two needles in a 400k-token text both found. Repeats of a 32k prompt were
+answered in 0.7 s (idle) and 1.7 s (decode busy).
+
+Both instances keep their checkpoints in GPU memory and write almost nothing to disk
+(1.09 million tokens per rank on the decode instance, 1.06 million on the prefill
+instance; the pool manager runs in memory only).
+
+- **Guide (how it works, setup, operating, limits):**
+  [github.com/ciprianveg/gb10-hyperflare, `disaggregated/prefill-decode-disaggregation.md`](https://github.com/ciprianveg/gb10-hyperflare/blob/disaggregated-glm54/disaggregated/prefill-decode-disaggregation.md)
+  on branch `disaggregated-glm54`.
+- **Files:** `deployments/gb10-tp8-prefill-decode` in this repository: start script
+  `glm54-pd.sh` (`start`, `stop`, `restart`, `status`), split library and router, launcher,
+  example configurations, the guide and the prebuilt pool manager (`selene`, Linux
+  aarch64). The runtime binary is the same `flare-linux-aarch64` as for 8 nodes.
+
 ## Credits
 
 - **Model**: [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) (original model) and [Inferact/GLM-5.4-MXFP4-FP8](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8) (the MXFP4/FP8 checkpoint this preparation builds on).
