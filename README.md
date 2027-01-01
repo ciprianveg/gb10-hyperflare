@@ -43,7 +43,7 @@ Measured on 2027-01-01 with the GLM-5.4-MXFP4-FP8 TP8 core, single runs:
 | Repeated 32k prompt | 0.7 s idle, 1.7 s while the decode instance was busy |
 | Game bench (Snake prompt, temperature 0), C=1 / C=3 / C=4 direct to the decode instance | 54 / 86 / 100 to 107 tok/s together |
 | Game bench C=3 while a fresh 100k prompt is prefilled on the prefill instance | 31.0 to 32.7 tok/s each, 94 tok/s together; prompt handed over in 99 s, answer correct |
-| Disk writing | 0.00 to 0.06 GiB per prefill node per prompt; 0.014 to 0.18 GiB per decode node over a 5-minute test; pool manager writes nothing |
+| Disk writing | negligible: 0.00 to 0.06 GiB per prefill node per prompt; 0.014 to 0.18 GiB per decode node over a 5-minute test; pool manager none |
 | Token pools per rank | decode 1.09 million, prefill 1.06 million |
 
 A single request on an idle service is served as in 8-node mode: it is computed on the

@@ -19,13 +19,17 @@ model: it needs one Flare core that runs identically on both instances.
 Fresh prompts sent once each through the router (`X-PD-Warm: always`), each served in full
 from the pool and answered correctly (2027-01-01, single runs):
 
-| Prompt | Time | Disk writing per prefill node |
-|---|---|---|
-| 4k tokens | 5 s | 0.00 GiB |
-| 32k | 34 s | up to 0.02 GiB |
-| 100k | 98 s | up to 0.03 GiB |
-| 200k | 196 s | up to 0.04 GiB |
-| 400k | 401 s | up to 0.06 GiB (one node 0.29 GiB) |
+| Prompt | Time |
+|---|---|
+| 4k tokens | 5 s |
+| 32k | 34 s |
+| 100k | 98 s |
+| 200k | 196 s |
+| 400k | 401 s |
+
+Disk writing was negligible: 0.00 to 0.06 GiB per prefill node per prompt (one node
+0.29 GiB at 400k), 0.014 to 0.18 GiB per decode node over a five-minute test, and nothing
+from the pool manager.
 
 - **Prefill speed:** about 1,100 tokens/s on the prefill cluster.
 - **Handovers read from the prefill cluster's GPU memory** (decode metric
@@ -53,10 +57,6 @@ handed over in 99 s and answered correctly. Prefilling on the other instance cos
 streams nothing measurable. For comparison, the model card lists 58.08 tok/s at C=1 and
 116.07 tok/s at C=4 for the 8-node launch (an earlier run; a repeat on the current binary
 gave 100.8 to 104.2 tok/s at C=4). In split mode C=4 together is about twice C=1.
-
-- **Disk writing:** the prefill nodes wrote 0.00 to 0.06 GiB each per prompt (table
-  above); the decode nodes wrote 0.014 to 0.18 GiB each over the five-minute test; the
-  pool manager wrote nothing.
 
 ## How it works
 
@@ -114,8 +114,7 @@ port (5001) on the decode head node, where the engine itself listens on its own 
   between the eight nodes.
 - On every rank node of the prefill instance: a directory on **local** disk (NVMe, not
   network storage) for the cache, with a size limit of 512 MiB in the example. A
-  checkpoint larger than the limit is not written (see the table above). To keep
-  checkpoints on disk as well, raise the limit.
+  checkpoint larger than the limit is not written (see the writing figures above).
 - On the pool manager's host (the prefill head in the example): 2 GiB free in `/dev/shm`
   (1 GiB of memory and 1 GiB of staging), and `selene` (see step 1). The manager has no
   disk store and writes nothing to disk.
