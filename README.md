@@ -192,13 +192,15 @@ not computed again. Generation keeps its speed while new long prompts arrive.
 | Streams | New tokens | Per stream | Together |
 |---|---|---|---|
 | 3 | 5,000 | 31.3 to 32.0 tok/s | 94 tok/s |
+| 3, while fresh 100k prompts are prefilled on the decode instance itself | 5,000 | 3.1 to 3.2 tok/s | 8 tok/s |
 | 3, while a fresh 100k prompt is prefilled on the prefill instance | 5,000 | 30.1 to 31.6 tok/s | 88 tok/s |
 | 4 (seven runs: five at 4,000, two at 5,000) | | 26.5 to 32.8 tok/s | 99 to 107 tok/s |
 
-The row with the fresh prompt is the prefill-parallel test: the instance serves 4 requests
-at most, so 3 generating streams leave the fourth slot to the prompt; its 100,046 tokens
-were handed over in 99 s and answered correctly. Prefilling on the other instance costs the
-streams nothing measurable. For comparison, the C=1 and C=4 rows above on the 8-node
+The two rows with fresh prompts are the prefill-parallel tests: the instance serves 4
+requests at most, so 3 generating streams leave the fourth slot to the prompt being
+prefilled. Prefilling on the decode instance itself takes compute away from the streams
+(3.1 tok/s each); prefilling on the prefill instance costs them nothing measurable, and the
+100,046-token prompt was handed over in 99 s and answered correctly. For comparison, the C=1 and C=4 rows above on the 8-node
 launch measured 58.08 and 116.07 tok/s (earlier run) and 58.62 at C=1 and 100.8 to 104.2
 tok/s at C=4 on a repeat on the current binary; in split mode C=4 together is about twice
 C=1 (measured 2027-01-01, single runs).
