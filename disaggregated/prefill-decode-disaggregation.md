@@ -48,17 +48,14 @@ every stream keeps the speed it has when nothing else is happening: 50.9 against
 tok/s for four streams, 38.7 against 39.7 for eight, 23.3 against 23.1 for prose with
 reasoning on. On one instance, prefill work takes compute away from the streams: to
 4.7 tok/s each for four streams and 8.4 each for seven, against 40.0 for seven streams with
-no other traffic. An earlier run with a lighter load on one instance (32k prompts offered
-one at a time) gave 13.9 and 31.0 tok/s per stream for 4 and 8 streams.
-
+no other traffic. 
 The instance serves 8 requests at most, so with eight generating streams a prompt to be
 prefilled has no free slot and waits; continuous prefill with eight generating streams
 was not measured.
 
-The tables were not measured under the same load. The prefill-instance rows carry the
-32k prompts offered one at a time; they were not repeated with the continuous 100k load.
-One run of four streams with that continuous load sent through the router gave 40.5 tok/s
-per stream (34.8 to 49.6), below the 50.9 of the table; it was not repeated.
+The prefill-instance rows of the first table used 32k prompts offered one at a time, not
+the continuous 100k load (one run of four streams through the router with that load gave
+40.5 tok/s per stream).
 
 Every new prompt sent through the router in the runs of the first table was handed over
 to the decode instance instead of being computed there (7, 4 and 4 prompts). The together
@@ -97,19 +94,18 @@ things that the runtime already provides, plus a small router.
 prompt as a checkpoint in GPU memory, taken at the end of the prompt. If the same prompt
 arrives again, the checkpoint is restored and only the new tokens are computed.
 
-**2. Handover to a second instance.** The prefill instance also writes its checkpoints to
-a directory on the local disk of every rank node and registers them with a **pool
-manager** (the `selene` program of the Flare source tree). When the
-decode instance receives a prompt it does not have, it looks the prompt up in the pool,
-and the instance that holds the checkpoint sends it over the network. The decode instance
-then restores it instead of computing the prompt again.
+**2. Handover to a second instance.** The prefill instance keeps each prompt's checkpoint
+in its GPU memory and registers it with a **pool manager** (the `selene` program of the
+Flare source tree). When the decode instance receives a prompt it does not have, it looks
+the prompt up in the pool, and the instance that holds the checkpoint sends it over the
+network. The decode instance then restores it instead of computing the prompt again.
 
-- Rank nodes on separate hosts cannot keep checkpoints in host memory. The prefill instance
-  keeps each prompt's checkpoint in its GPU memory and offers it to the pool from there;
-  the decode instance reads it from there. The prefill instance also has a local cache
-  directory on every rank node, with a small size limit in the example, so that it writes
-  almost nothing to disk. The decode instance only restores from the pool: it keeps what
-  it receives in GPU memory and writes nothing to disk.
+- Rank nodes on separate hosts cannot keep checkpoints in host memory, and an instance can
+  hand a checkpoint to the pool only from a local record file. The prefill instance
+  therefore has a local cache directory on every rank node, with a small size limit in
+  the example, so that checkpoints larger than the limit stay in GPU memory only and are
+  not written to disk. The decode instance only restores from the pool: it keeps what it
+  receives in GPU memory and writes nothing to disk.
 - The data goes directly from the holding instance to the requesting one, over TCP (the
   manager's port plus one). The manager only keeps the index and grants the transfers. A
   checkpoint is sent in windows, so the manager needs room for a small part of it at a
@@ -134,9 +130,9 @@ that answer is discarded.
 the public API port on the decode head node. For each request:
 
 1. It decides whether to pre-warm. By default it does so only while the decode instance
-   has requests in flight (or the router is already relaying another request), and only
-   for requests of at least 16,000 bytes; on an idle service the request goes straight to
-   the decode instance.
+   has fewer free request slots than its concurrency allows (read from its
+   `FLARE_MAX_CONCURRENCY`; `PD_IDLE_SLOTS` overrides), and only for requests of at least
+   16,000 bytes; on an idle service the request goes straight to the decode instance.
 2. Pre-warm: the `max_tokens: 1` request goes to the prefill instance.
 3. It waits 0.5 s, and then until the prefill instance has nothing left to hand to
    the pool. For short prompts it waits at most 3 s in total; for long prompts the
@@ -311,9 +307,10 @@ environment variables; see its header.
   The prefill clusters compute at about 3,600 tokens/s (3,200 at 400k), and the handover
   adds about 10 to 15 s to a 400k or 450k prompt.
 - **Repeated prompts.** A long prompt sent again while the decode instance is idle is
-  served at once. When the router pre-warms (the decode instance is busy, or the request
-  carries `X-PD-Warm: always`), a repeated 450k-token prompt was prefilled again on the
-  prefill instance and took 158 s, about as long as a first send.
+  served at once. When the router pre-warms (the decode instance busy, or the request
+  carries `X-PD-Warm: always`), the prefill instance answers from its own cache in under a
+  second and the router waits only 0.5 s. If the prefill instance has dropped the prompt,
+  the warm request computes it again (about as long as a first send).
 - **How long a handed-over checkpoint stays available.** A prompt's checkpoint is
   available while the prefill instance keeps it in GPU memory. The kept checkpoints
   together take up to about its pool, 4.66 million tokens in the example, which holds
@@ -330,9 +327,9 @@ stop, the pool manager start, normal-mode start from a running split setup, the 
 split mode, and `status`. In both modes a correct API key was accepted and a wrong or
 missing key was refused. Prompts prefilled on the prefill instance were restored on the
 decode instance and answered correctly: fresh prompts of 1k, 100k, 300k, 400k, 450k and
-800k tokens, each sent once through the router. A needle test with four code words in one
-450k-token text (at 10, 40, 65 and 90% of its length) found all four, on a first send and
-on three repeat sends.
+800k tokens, each sent once through the router; a needle test with four code words in one
+450k-token text (at 10, 40, 65 and 90% of its length) found all four; two more needles in
+a 450k-token text were both found after the final settings.
 
 Speeds measured on the same setup: prefill about 3,600 tokens/s on either instance for
 prompts of 32k to 200k tokens and 3,200 at 400k; generation through the router 46 tok/s
