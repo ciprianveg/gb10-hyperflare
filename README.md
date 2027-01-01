@@ -187,22 +187,23 @@ On sixteen DGX Spark nodes the same core can run as two instances: eight nodes g
 prefilled on one instance is handed to the other through a shared prefix-cache pool and is
 not computed again. Generation keeps its speed while new long prompts arrive.
 
-**Game bench (Snake prompt, `temperature=0`, reasoning `low` — the lowest setting this model has; `none` is served as `max`, up to 4,000 new tokens), sent directly to the decode instance:**
+**Game bench (Snake prompt, `temperature=0`, reasoning low, 4,000 or 5,000 new tokens), sent directly to the decode instance:**
 
-| Streams | Per stream | Together |
-|---|---|---|
-| 1 | 54.2 tok/s | 54 tok/s |
-| 3 | 29.0 to 33.2 tok/s | 86 tok/s |
-| 4 (five runs, one after a fresh restart) | 26.5 to 31.5 tok/s | 99 to 107 tok/s |
-| 3, while a fresh 100k prompt is prefilled on the prefill instance | 31.0 to 32.7 tok/s | 94 tok/s |
+| Streams | New tokens | Per stream | Together |
+|---|---|---|---|
+| 1 | 4,000 | 54.1 tok/s | 54 tok/s |
+| 1 | 5,000 | 53.4 tok/s | 53 tok/s |
+| 3 | 5,000 | 31.3 to 32.0 tok/s | 94 tok/s |
+| 3, while a fresh 100k prompt is prefilled on the prefill instance | 5,000 | 30.1 to 31.6 tok/s | 88 tok/s |
+| 4 (seven runs: five at 4,000, two at 5,000) | | 26.5 to 32.8 tok/s | 99 to 107 tok/s |
 
-The last row is the prefill-parallel test: the instance serves 4 requests at most, so 3
-generating streams leave the fourth slot to the prompt; its 100,046 tokens were handed
-over in 99 s and answered correctly. Prefilling on the other instance costs the streams
-nothing measurable. For comparison, the C=1 and C=4 rows above on the 8-node launch
-measured 58.08 and 116.07 tok/s (earlier run) and 100.8 to 104.2 tok/s at C=4 on a repeat
-on the current binary; in split mode C=4 together is about twice C=1 (measured 2027-01-01,
-single runs).
+The row with the fresh prompt is the prefill-parallel test: the instance serves 4 requests
+at most, so 3 generating streams leave the fourth slot to the prompt; its 100,046 tokens
+were handed over in 99 s and answered correctly. Prefilling on the other instance costs the
+streams nothing measurable. For comparison, the C=1 and C=4 rows above on the 8-node
+launch measured 58.08 and 116.07 tok/s (earlier run) and 58.62 at C=1 and 100.8 to 104.2
+tok/s at C=4 on a repeat on the current binary; in split mode C=4 together is about twice
+C=1 (measured 2027-01-01, single runs).
 
 Fresh prompts sent once each through the router (`X-PD-Warm: always`), served in full
 from the pool and answered correctly: 4k, 32k, 100k, 200k and 400k tokens in 5, 34, 98,
