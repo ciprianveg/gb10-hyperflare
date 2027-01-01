@@ -187,13 +187,13 @@ On sixteen DGX Spark nodes the same core can run as two instances: eight nodes g
 prefilled on one instance is handed to the other through a shared prefix-cache pool and is
 not computed again. Generation keeps its speed while new long prompts arrive.
 
-**Game bench (Snake prompt, `temperature=0`, reasoning low, up to 4,000 new tokens), sent directly to the decode instance:**
+**Game bench (Snake prompt, `temperature=0`, reasoning `low` — the lowest setting this model has; `none` is served as `max`, up to 4,000 new tokens), sent directly to the decode instance:**
 
 | Streams | Per stream | Together |
 |---|---|---|
 | 1 | 54.2 tok/s | 54 tok/s |
 | 3 | 29.0 to 33.2 tok/s | 86 tok/s |
-| 4 (two runs) | 26.5 to 30.3 tok/s | 100 and 107 tok/s |
+| 4 (five runs, one after a fresh restart) | 26.5 to 31.5 tok/s | 99 to 107 tok/s |
 | 3, while a fresh 100k prompt is prefilled on the prefill instance | 31.0 to 32.7 tok/s | 94 tok/s |
 
 The last row is the prefill-parallel test: the instance serves 4 requests at most, so 3
