@@ -3,9 +3,6 @@
 This branch holds the serving source of the runtime binary used for the
 NemoChonk-Flash-422B-A24B (Mistral 5 Flash Preview) GB10 TP4 core, together with
 the pieces needed to reproduce the export and to launch it:
-On this branch (`disaggregated-gb10`) the same core can also run as the optional
-split prefill/decode setup for eight nodes, described in [README.md](README.md)
-and [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decode-disaggregation.md).
 
 | Path | Contents |
 |---|---|
@@ -13,6 +10,10 @@ and [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decod
 | `recipes/hyperflare-blackwell-recipes/` | snapshot of the `hyperflare_recipes` package (with its `LICENSE`, `NOTICE` and `pyproject.toml`) that the core was exported with: upstream `local-inference-lab/hyperflare-blackwell-recipes` at commit `d26b37ab4b4f602905a3297703b22435f5eccb05`. Only the `mistral5` recipe is used here. |
 | `packaging/nemochonk-tp4/` | example launch files with placeholders instead of local paths and keys, and `game-bench-thinking-none.sh` (reproduces the Snake-game coding benchmark with reasoning off) |
 | `benchmarks/rigmark/` | RigMark protocol 1.3.0 receipt, share card, metadata and the command used for the published performance cells |
+
+On this branch (`disaggregated-gb10`) the same core can also run as the optional
+split prefill/decode setup for eight nodes, described in [README.md](README.md)
+and [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decode-disaggregation.md).
 
 The serving source in this branch is identical to branch `glm54-gb10-tp8`
 (tag `glm54-tp8-v2`); the runtime binary is shared with the GLM-5.4 GB10 release
