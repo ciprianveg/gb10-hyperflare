@@ -1,183 +1,73 @@
----
-license: other
-license_name: glm-5.4
-license_link: https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8/blob/2c3a081fb2d8281bbb5549aa27c7a7d2fca0de70/LICENSE
-base_model: Inferact/GLM-5.4-MXFP4-FP8
-draft_model: Inferact/GLM-5.4-DFlash2
-tags:
-- flare
-- glm
-- glm-5.4
-- gb10
-- sm121
-- tp8
-- roce
-- dgx-spark
-library_name: flare
-pipeline_tag: text-generation
----
+# Flare with split prefill/decode on 16x DGX Spark (GB10) — GLM-5.4-MXFP4-FP8 (TP8)
 
-# GLM-5.4-MXFP4-FP8 — Flare runtime for 8x DGX Spark GB10 (TP8 over RoCE)
+Sixteen DGX Spark nodes run one Flare core as two instances: eight nodes generate (the
+decode instance), eight prefill long prompts (the prefill instance), and a shared
+prefix-cache pool hands prompts from one to the other. Generation keeps its speed while
+new long prompts are processed elsewhere.
 
-> **Updates:** follow [@ciprianveg on X](https://x.com/ciprianveg) to be notified when the next improved core is published.
+This branch holds that split setup for the GLM-5.4-MXFP4-FP8 TP8 core
+(`gb10-tp8-202612291738`). It is optional and needs sixteen nodes: for one 8-node cluster
+use the 8-node launch described on the
+[model card](https://huggingface.co/ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8). The start
+scripts here start two instances of eight nodes each and a pool manager.
 
-GLM-5.4-MXFP4-FP8 prepared as a Flare runtime core for an 8-node NVIDIA DGX Spark
-(GB10 / SM121) cluster serving tensor-parallel 8 over the RoCE fabric. The core includes
-the DFlash2 speculative drafter and native multimodal vision/video support.
+- **Guide (how it works, setup, operating, limits):**
+  [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decode-disaggregation.md)
+- **The same files on Hugging Face**, with the prebuilt pool manager:
+  `deployments/gb10-tp8-prefill-decode` of
+  [huggingface.co/ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8](https://huggingface.co/ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8/tree/main/deployments/gb10-tp8-prefill-decode)
+- **Model card and downloads** (signed core, Flare runtime binary for Linux aarch64,
+  benchmarks): [huggingface.co/ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8](https://huggingface.co/ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8)
 
-## Performance
+## Contents
 
-Measured with llama-benchy 0.4.0 (latency mode, C=1, 1,024-token generations).
-The core provides a **~1.2M-token KV context pool** with max concurrency **4 streams**.
+| File | Purpose |
+|---|---|
+| `disaggregated/glm54-pd.sh` | Split mode on 16 nodes: `./glm54-pd.sh start 6 0`, `stop [--all]`, `restart`, `status` |
+| `disaggregated/manage-model.sh` | Normal mode on the 8 decode nodes: `./manage-model.sh start 6 0` |
+| `disaggregated/pd-lib.sh`, `disaggregated/pd-stack.sh` | Start, stop and status logic; pool manager start |
+| `disaggregated/pd_router.py` | Router on the public API port |
+| `disaggregated/launcher/manage-flare-model.sh` | Launcher with the cache-directory mount for split mode |
+| `disaggregated/models/` | Example configurations: normal, decode, prefill |
+| `disaggregated/prefill-decode-disaggregation.md` | The guide |
+| `selene-manager/` | Source of the pool manager (this branch sends long checkpoints in windows); the prebuilt program for Linux aarch64 is in the Hugging Face folder |
 
-| prompt tokens | TTFT | pp t/s | tg t/s | peak tg t/s |
-|---:|---:|---:|---:|---:|
-| 4,096 | 3.29 s | 1245.7 | 40.62 | 41.0 |
-| 64,000 | 58.77 s | 1089.2 | 39.96 | 40.0 |
-| 100,000 | 90.14 s | 1109.4 | 42.45 | 43.0 |
-| 200,000 | 185.29 s | 1079.5 | 36.52 | 37.0 |
-| 300,000 | 288.91 s | 1038.4 | 36.41 | 37.0 |
-| 400,070 (NIAH) | 367.06 s | 1089.8 | — | — |
+## Result
 
-The 400k row is the needle-in-a-haystack test (`BLUE-HERON-7429`, cached=0, PASS);
-its generation was 66 completion tokens, so no sustained tg rate is reported.
+Measured on 2027-01-01 with the GLM-5.4-MXFP4-FP8 TP8 core, single runs:
 
-**Coding / game-bench:** **58.08 tok/s** at C=1 (Snake-game prompt,
-`temperature=0`, `reasoning_effort=low`, `max_tokens=2000`; 1,702 completion
-tokens, 29.3 s wall).
+| Check | Result |
+|---|---|
+| Fresh 4k to 400k-token prompts through the router (`X-PD-Warm: always`) | served in full from the pool, answered correctly (5 to 401 s) |
+| Two needles in a 400k-token text | both found |
+| Repeated 32k prompt | 0.7 s idle, 1.7 s while the decode instance was busy |
+| Game bench (Snake prompt, temperature 0), C=1 / C=3 / C=4 direct to the decode instance | 54 / 86 / 100 to 107 tok/s together |
+| Game bench C=3 while a fresh 100k prompt is prefilled on the prefill instance | 31.0 to 32.7 tok/s each, 94 tok/s together; prompt handed over in 99 s, answer correct |
+| Disk writing | 0.00 to 0.06 GiB per prefill node per prompt; 0.014 to 0.18 GiB per decode node over a 5-minute test; pool manager writes nothing |
+| Token pools per rank | decode 1.09 million, prefill 1.06 million |
 
-At C=4 (four concurrent copies of the same prompt) on the current binary:
+A single request on an idle service is served as in 8-node mode: it is computed on the
+decode instance. The guide states the loads and limits.
 
-| C=4 measure | Rate |
-|---|---:|
-| sum of each stream's own rate | **122.3 tok/s** |
-| whole-run average | 104.2 tok/s |
-| instantaneous peak observed | **154 tok/s** |
+## What this branch holds
 
-The whole-run average also counts the time after some streams have finished
-while others are still generating. The run used `temperature=0`,
-`reasoning_effort=low`, `max_tokens=5000`.
+- `disaggregated/`: the split scripts, the router, the launcher, the example
+  configurations and the guide.
+- `selene-manager/`: the Flare pool manager source, with one change relative to the
+  release branch `glm54-gb10-tp8`: a long checkpoint is sent in windows, so prompts of
+  any length are handed over. The prebuilt pool manager in the Hugging Face folder is
+  built from this branch.
+- Everything else is the serving source tree of the release branch
+  [`glm54-gb10-tp8`](https://github.com/ciprianveg/gb10-hyperflare/tree/glm54-gb10-tp8),
+  unchanged. The runtime binary for Linux aarch64 published with the model is built from
+  that branch and is the same in both setups. The Flare source is under the Apache
+  License 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)); the model's license is stated on its
+  card.
 
-A repeat on the current runtime binary with `max_tokens=4000` measured
-**58.62 tok/s** at C=1 (same prompt, `temperature=0`, `reasoning_effort=low`;
-1,653 completion tokens, 28.20 s wall).
+## Status
 
-All speeds above were measured with greedy decoding (`temperature=0`). Requests
-that rely on the sampled defaults below may generate more slowly; that has not
-been measured.
-
-### Game-bench prompt
-
-```text
-Create a complete, playable Snake game in a single HTML file using JavaScript and the canvas API. Include score tracking, increasing speed, and game-over handling. Write the full code.
-```
-
-## Runtime binary
-
-Download `flare-linux-aarch64` from this repository and install it as `flare` on
-**every one of the 8 nodes** (`chmod +x flare-linux-aarch64 && sudo cp flare-linux-aarch64 /usr/local/bin/flare`).
-The legacy `flare-linux-x86_64` filename is kept in sync for compatibility. The binary
-carries the GB10 TP8 dual-rail RoCE transport customizations this core requires —
-upstream Flare binaries fail trust verification or transport connection against this core.
-
-Binary: sha256 `91249f8755a68754d8084564c018dde6ee6a71b6572fb3dda4fa78262d490963`,
-md5 `b304047b7f23d10839575e121cc6b548`.
-
-The previous binary (sha256 `696fd9a26bf366e51d9490dd1d611cbbdb25b86fbb48e9735c1b7c99c98923e6`,
-md5 `91a2a8de7a4ed9d333045e77ffb2ca43`, tag `v1`) serves this core too, but it
-has no `--default-reasoning-effort`.
-
-The exact serving source this binary was built from:
-`github.com/ciprianveg/gb10-hyperflare` branch `glm54-gb10-tp8` (tag `glm54-tp8-v2`).
-
-To build the serving binary from git:
-
-```sh
-git clone --branch glm54-gb10-tp8 https://github.com/ciprianveg/gb10-hyperflare.git
-cd gb10-hyperflare
-git checkout glm54-tp8-v2
-cargo build --locked --release -j1 --manifest-path flare-cli/Cargo.toml --features roce --bin flare
-# install target/release/flare as /usr/local/bin/flare on all 8 nodes
-```
-
-## Download
-
-```sh
-flare download ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8
-```
-
-Run this on ONE node (or all — the package is cached under `~/.cache/flare` and
-shared via NFS if your cluster mounts a common models directory).
-
-## Run — 8-node launch
-
-Multi-host serving needs one head command and one peer command per node. On the
-HEAD node (the one others connect to), pick a rendezvous port (e.g. 29911):
-
-```sh
-flare run ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8 \
-  --rank 0 --rendezvous HEAD_IP:29911 --host 0.0.0.0 --port 8000 --gpus 0 --memory-limit=-2G \
-  --kv-cache-limit auto --max-concurrency 4 --scheduler-policy throughput \
-  --mtp-draft-tokens 6 --no-history-drafts --default-reasoning-effort high
-```
-
-On each of the 7 PEER nodes (HEAD_IP = the head node's IP):
-
-```sh
-flare run ciprianv/glm-5.4-mxfp4-fp8-flare-gb10-tp8 \
-  --rank N --rendezvous HEAD_IP:29911 --gpus 0 --memory-limit=-2G \
-  --kv-cache-limit auto --max-concurrency 4 --scheduler-policy throughput \
-  --mtp-draft-tokens 6 --no-history-drafts --default-reasoning-effort high
-```
-
-with `--rank` 1..7, one rank per node. Rank 0 serves the OpenAI-compatible API
-on `:8000`.
-
-### Defaults for requests that omit them
-
-| Setting | Default | How it is set |
-|---|---|---|
-| `temperature` | 1.0 | core default |
-| `top_p` | 0.95 | core default |
-| `reasoning_effort` | `high` | `--default-reasoning-effort high` on every node |
-
-A request that names any of these gets the value it asked for. Without
-`--default-reasoning-effort`, an unspecified effort is `max`, which is the
-model's own default. GLM-5.4 supports `low`, `high` and `max` and cannot turn
-thinking off: `none` is served as `max`.
-
-### Publisher acceptance (first load)
-
-This core is signed with the production key. The signer is `ciprianv`; its public
-profile ships as `publisher.json` at this repository's root, and Flare displays the
-key fingerprint for review on first load. Accept it once on each node.
-
-## Run — optional variants
-
-- **Disable speculation:** replace `--mtp-draft-tokens 6 --no-history-drafts` with
-  `--mtp-draft-tokens 0`.
-- **Server-side greedy default:** add `--sampling-top-k 1` on every node.
-- **Model-default reasoning effort (`max`):** omit `--default-reasoning-effort`.
-
-## RoCE rails
-
-The published core was exported on a **dual-rail** fabric (`hca_count=2`) and requires
-two configured HCAs per host. All speeds above were measured on two 100 Gbit rails
-(`rocep1s0f1`, `roceP2p1s0f0`). On a single 200 Gbit rail, set the HCAs to
-`rocep1s0f1,roceP2p1s0f1` instead. If the host does not autodiscover the intended devices,
-select them per host in `~/.config/flare/config.toml`:
-
-```toml
-[roce]
-devices = ["rocep1s0f1", "roceP2p1s0f0"]  # dual 100 Gbit rails; single 200 Gbit rail: ["rocep1s0f1", "roceP2p1s0f1"]
-```
-
-Every rank must make the same rail-count choice. Changing the rail count requires
-re-exporting the core.
-
-## Credits
-
-- **Model**: [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) (original model) and [Inferact/GLM-5.4-MXFP4-FP8](https://huggingface.co/Inferact/GLM-5.4-MXFP4-FP8) (the MXFP4/FP8 checkpoint this preparation builds on).
-- **Draft**: [Inferact/GLM-5.4-DFlash2](https://huggingface.co/Inferact/GLM-5.4-DFlash2) (the DFlash2 draft/preview checkpoint the speculative preparation builds on).
-- **Upstream runtime**: [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (the hyperflare git — the Flare runtime this preparation was built with; our fork carries serving customizations on top).
-- **LIL**: local-inference-lab (the recipes/FlashInfer ecosystem the preparation pipeline draws from).
+The scripts were run on the publisher's own sixteen nodes on 2027-01-01: split-mode start
+and stop, the pool manager start, the router fixes for a 4-slot decode instance, and the
+prompt tests above. The guide was not followed from a fresh installation, and the example
+configurations were not run with other values. The guide lists what was measured and what
+was not.

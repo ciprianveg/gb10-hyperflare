@@ -914,19 +914,19 @@ impl Core {
         };
         let total = windows::total_bytes(&plan);
 
-        // Retained staging: required for a GPU export, preferred for host tiers.
+        // Retained staging: preferred for every instance source. A claim that gets none
+        // streams: `issue_windows` allocates each window when a credit frees. Such a claim
+        // is refused here, before any request, only when not even its largest window fits.
         let mut block = None;
         let mut retained = false;
-        match usize::try_from(total)
-            .ok()
-            .and_then(|total| self.staging.allocate(total))
-        {
-            Some(extent) => {
-                block = Some(extent);
-                retained = true;
+        if let Some(extent) = usize::try_from(total).ok().and_then(|t| self.staging.allocate(t)) {
+            block = Some(extent);
+            retained = true;
+        } else {
+            let round = windows::largest_window_bytes(&plan);
+            if !usize::try_from(round).is_ok_and(|round| self.staging.can_allocate(round)) {
+                return refuse(self, v2::ClaimReason::NoWindows);
             }
-            None if tier == Tier::Gpu => return refuse(self, v2::ClaimReason::NoWindows),
-            None => {}
         }
 
         // The legs that cross the network: to a requester without shared windows, and
@@ -1008,7 +1008,10 @@ impl Core {
         claim.export_id = export_id;
         claim.export = ExportState::Requested;
         claim.retained = retained;
-        claim.reserved_bytes = if retained { total } else { 0 };
+        // An upper bound on the pin, sent to the source and enforced again in `grant`. A
+        // GPU source refuses a pin above it, so a streaming GPU claim reports the whole
+        // chain without holding a block behind it. A host-tier claim that streams sends 0.
+        claim.reserved_bytes = if retained || tier == Tier::Gpu { total } else { 0 };
         claim.block = block;
         claim.legs = join_legs(requester_leg, source_leg, mp_legs);
         self.bind_claim_legs(&mut claim);
@@ -1424,7 +1427,7 @@ impl Core {
             return bad(self, v2::ClaimReason::RequesterLost);
         };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
-        if !any_packed && claim.retained {
+        if !any_packed && claim.reserved_bytes != 0 {
             let Some(raw_total) = pages
                 .checked_mul(claim.page_bytes)
                 .and_then(|b| b.checked_add(if claim.want_row { claim.row_bytes } else { 0 }))
@@ -1546,14 +1549,15 @@ impl Core {
         };
         let total: u64 = planned.iter().map(|(w, _)| w.length).sum();
         let claim = self.claims.get_mut(&key).expect("claim exists");
-        if claim.retained {
-            let capacity = claim
+        // The pin may not exceed what the source was told, and a retained block must hold
+        // the whole plan. A streaming claim has no block; each window takes staging on issue.
+        if claim.reserved_bytes != 0 && total > claim.reserved_bytes
+            || claim
                 .block
                 .as_ref()
-                .map_or(0, |block| block.capacity() as u64);
-            if total > claim.reserved_bytes || total > capacity {
-                return bad(self, v2::ClaimReason::NoWindows);
-            }
+                .is_some_and(|block| total > block.capacity() as u64)
+        {
+            return bad(self, v2::ClaimReason::NoWindows);
         }
         let base = claim
             .block

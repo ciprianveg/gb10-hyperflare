@@ -100,6 +100,12 @@ pub fn total_bytes(windows: &[PlannedWindow]) -> u64 {
     windows.iter().map(|window| window.length).sum()
 }
 
+/// Length of the plan's largest window, and 0 for an empty plan. A window is never split,
+/// so streaming the plan needs room for one block of at least this size.
+pub fn largest_window_bytes(windows: &[PlannedWindow]) -> u64 {
+    windows.iter().map(|window| window.length).max().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +191,20 @@ mod tests {
                 .iter()
                 .all(|w| w.page_count == 1 && w.length == 3 * PAGE)
         );
+    }
+
+    #[test]
+    fn the_largest_window_is_the_row_or_the_widest_page_batch() {
+        assert_eq!(largest_window_bytes(&[]), 0);
+        // Pages of 3 pages' worth of bytes, then the row alone.
+        let windows = plan(&[record(0, 2, true)], 3 * PAGE, ROW, 2 * PAGE).unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(largest_window_bytes(&windows), 3 * PAGE);
+        assert_eq!(total_bytes(&windows), 6 * PAGE + ROW);
+        // The row is alone and longer than the page window.
+        let windows = plan(&[record(0, 1, true)], PAGE, ROW, PAGE).unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(largest_window_bytes(&windows), ROW);
     }
 
     #[test]
