@@ -41,8 +41,8 @@ Measured on 2027-01-01 with the GLM-5.4-MXFP4-FP8 TP8 core, single runs:
 | Fresh 4k to 400k-token prompts through the router (`X-PD-Warm: always`) | served in full from the pool, answered correctly (5 to 401 s) |
 | Two needles in a 400k-token text | both found |
 | Repeated 32k prompt | 0.7 s idle, 1.7 s while the decode instance was busy |
-| Game bench (Snake prompt, temperature 0, reasoning low), C=1 / C=3 / C=4 direct to the decode instance | 53 to 54 / 94 / 99 to 107 tok/s together |
-| Game bench C=3 while a fresh 100k prompt is prefilled on the prefill instance (5,000 tokens) | 30.1 to 31.6 tok/s each, 88 tok/s together; prompt handed over in 99 s, answer correct |
+| Game bench, 3 streams (Snake prompt, temperature 0, reasoning low, 5,000 new tokens; the instance serves 4 requests at most), alone | 31.3 to 32.0 tok/s each, 94 tok/s together |
+| Game bench, 3 streams while a fresh 100k prompt is prefilled on the prefill instance | 30.1 to 31.6 tok/s each, 88 tok/s together; prompt handed over in 99 s, answer correct |
 | Disk writing | negligible: 0.00 to 0.06 GiB per prefill node per prompt; 0.014 to 0.18 GiB per decode node over a 5-minute test; pool manager none |
 | Token pools per rank | decode 1.09 million, prefill 1.06 million |
 
