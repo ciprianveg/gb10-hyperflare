@@ -191,8 +191,6 @@ not computed again. Generation keeps its speed while new long prompts arrive.
 
 | Streams | New tokens | Per stream | Together |
 |---|---|---|---|
-| 1 | 4,000 | 54.1 tok/s | 54 tok/s |
-| 1 | 5,000 | 53.4 tok/s | 53 tok/s |
 | 3 | 5,000 | 31.3 to 32.0 tok/s | 94 tok/s |
 | 3, while a fresh 100k prompt is prefilled on the prefill instance | 5,000 | 30.1 to 31.6 tok/s | 88 tok/s |
 | 4 (seven runs: five at 4,000, two at 5,000) | | 26.5 to 32.8 tok/s | 99 to 107 tok/s |
