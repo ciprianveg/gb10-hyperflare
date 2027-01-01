@@ -34,6 +34,18 @@ The start scripts here start two instances of four nodes each and a pool manager
 
 Both modes serve the same API address and enforce the same API key.
 
+## How it attaches to Flare
+
+Both instances reach the pool through Flare's existing `--prefix-cache-pool <POOL_HOST>:9400`
+option; no other runtime setting differs from the normal-mode configuration. Checkpoints
+stay in GPU memory and are handed over from there.
+
+The pool manager is Flare's `selene` program with one change in `selene-manager/` (on this
+branch): a long checkpoint is sent to the requesting instance in windows instead of
+reserving room for the whole chain, so prompts of any length are handed over. The prebuilt
+`selene-linux-aarch64` in the Hugging Face folder is built from this branch; the scripts in
+`disaggregated/` start it with 1 GiB of memory and 1 GiB of staging.
+
 ## Result
 
 Streams that are generating keep their speed while new long prompts are prefilled on the
