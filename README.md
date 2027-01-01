@@ -10,8 +10,7 @@ standalone cluster of four nodes uses the standard 4-node deployment described o
 [model card](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4#run--4-node-launch),
 with example files in
 [`deployments/gb10-tp4-standalone`](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4/tree/main/deployments/gb10-tp4-standalone).
-The start scripts here need a second instance and a pool manager and cannot start with
-four nodes.
+The start scripts here start two instances of four nodes each and a pool manager.
 
 - **Guide (how it works, setup, operating, limits):**
   [disaggregated/prefill-decode-disaggregation.md](disaggregated/prefill-decode-disaggregation.md)
@@ -31,20 +30,19 @@ four nodes.
 | `disaggregated/launcher/manage-flare-model.sh` | Launcher, with the cache-directory mount for split mode |
 | `disaggregated/models/` | Example configurations: normal, decode, prefill |
 | `disaggregated/prefill-decode-disaggregation.md` | The guide |
+| `selene-manager/` | Source of the pool manager; the prebuilt program for Linux aarch64 is in the Hugging Face folder |
 
 Both modes serve the same API address and enforce the same API key.
 
 ## Result
 
 Streams that are generating keep their speed while new long prompts are prefilled on the
-other instance. Each row is one run (2026-12-31, NemoChonk-Flash-422B-A24B core, 4,000
-tokens of code per stream, reasoning off). The first six rows were measured with new
-32k-token prompts offered one at a time; the last two with fresh 100k-token prompts sent to the decode instance directly for the whole
-window, so that prefill occupies it continuously (with seven streams, one at a time in the
-eighth request slot; seven streams with no other traffic ran at 40.0 tok/s per stream) (tokens of code per stream, reasoning off). The first six rows were measured with new
-32k-token prompts offered one at a time; the last two with fresh 100k-token prompts sent
-to the decode instance directly, two in flight for the whole window, so that prefill
-occupies it continuously:
+other instance. Each row is one run (2026-12-31, NemoChonk-Flash-422B-A24B core; each
+stream generates 4,000 tokens of code with reasoning off). The rows without continuous
+prefill were measured with new 32k-token prompts offered one at a time. The two rows with
+continuous prefill sent fresh 100k-token prompts to the decode instance directly for the
+whole window, two in flight, so that prefill occupies it continuously (with seven
+streams, one at a time in the eighth request slot).
 
 | Streams | Generating | New prompts prefilled on | Per stream | Together |
 |---|---|---|---|---|
@@ -60,9 +58,9 @@ With one instance, new prompts are prefilled on the same instance as the generat
 streams and slow them down while the instance prefills continuously: to 4.7 tok/s per
 stream for four streams and to 8.4 for seven, which ran at 40.0 with no other traffic.
 With two instances they are computed elsewhere and handed over, so the generating streams
-run close to the speed they have with no other traffic. The guide states the loads of the
-two measurements and a single run that gave a lower figure. A single request on an idle
-service is not faster.
+run close to the speed they have with no other traffic. A single request on an idle
+service is served as in normal mode. The guide states the loads of the two measurements
+and a single run that gave a lower figure.
 
 ## What this branch holds
 
@@ -70,8 +68,11 @@ service is not faster.
   mount, the example configurations and the guide.
 - Everything else is the Flare source tree of the release branch
   [`nemochonk-gb10-tp4`](https://github.com/ciprianveg/gb10-hyperflare/tree/nemochonk-gb10-tp4),
-  unchanged. It is the source of the runtime binary for Linux aarch64 published with the
-  model, and of the pool manager. The Flare source is under the Apache License 2.0
+  with one change in the pool manager's source (`selene-manager/`): it sends a long
+  checkpoint in windows, so prompts of any length are handed over. The prebuilt pool
+  manager published with the split setup is built from this branch. The runtime binary for
+  Linux aarch64 published with the model is built from the release branch and is the same
+  in both setups. The Flare source is under the Apache License 2.0
   ([LICENSE](LICENSE), [NOTICE](NOTICE)); the model's license is stated on its card.
 - The model card, the signed core and the benchmarks are on the
   [model repository on Hugging Face](https://huggingface.co/ciprianv/nemochonk-flash-422b-a24b-flare-gb10-tp4)
@@ -79,8 +80,10 @@ service is not faster.
 
 ## Status
 
-The published start scripts were run on the publisher's own eight nodes on 2026-12-31:
-split-mode start and stop, normal-mode start from a running split setup, and the return
-to split mode. The guide was not followed from a fresh installation, and the example
-configurations were not run with other values. Costs, open limits and what was not
-tested are in the guide.
+The published start scripts were run on the publisher's own eight nodes on 2026-12-31 and
+2027-01-01: split-mode start and stop, normal-mode start from a running split setup, and
+the return to split mode. With the example settings, fresh prompts of 1k to 450k tokens
+were handed over on first send and answered correctly (2 to 154 s), and the instances
+wrote almost nothing to disk. The guide was not followed from a fresh installation, and
+the example configurations were not run with other values. The guide lists what was
+measured and what was not.
