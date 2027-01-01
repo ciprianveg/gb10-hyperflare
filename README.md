@@ -302,6 +302,11 @@ over when they first arrive and answered correctly at every length tested, up to
 tokens; a 400k-token prompt is served about 135 s after it is sent, against 250 s when it
 is computed on the decode instance.
 
+It uses Flare's existing `--prefix-cache-pool <POOL_HOST>:9400` option on both instances;
+no other setting differs from the 4-node launch. Checkpoints stay in GPU memory and are
+handed over from there. The pool manager is the Flare `selene` program with the
+windowed-transfer change from the split branch (prebuilt in the folder).
+
 - **Guide (how it works, setup, operating, limits):**
   [github.com/ciprianveg/gb10-hyperflare, `disaggregated/prefill-decode-disaggregation.md`](https://github.com/ciprianveg/gb10-hyperflare/blob/disaggregated-gb10/disaggregated/prefill-decode-disaggregation.md)
   on branch `disaggregated-gb10`.
