@@ -258,12 +258,12 @@ commit it was run with, and example launch files.
 
 ## Optional: split prefill/decode on 8 nodes
 
-> **Not for a standalone cluster.** This setup needs eight DGX Spark nodes and is optional.
-> For a 4-node cluster, use [Run — 4-node launch](#run--4-node-launch) and the files in
+> **For eight nodes.** This optional setup needs eight DGX Spark nodes. For a 4-node
+> cluster, use [Run — 4-node launch](#run--4-node-launch) and the files in
 > [`deployments/gb10-tp4-standalone`](deployments/gb10-tp4-standalone). The folder
-> [`deployments/gb10-tp4-prefill-decode`](deployments/gb10-tp4-prefill-decode) is only for
-> this 8-node setup: its start scripts expect a second instance and a pool manager and
-> cannot start with four nodes.
+> [`deployments/gb10-tp4-prefill-decode`](deployments/gb10-tp4-prefill-decode) is for this
+> 8-node setup: its start scripts start two instances of four nodes each and a pool
+> manager.
 
 On eight DGX Spark nodes the same core can run as two instances: four nodes generate
 (the decode instance) and four prefill long prompts (the prefill instance). A prompt
@@ -295,12 +295,12 @@ is happening (50.9 against 51.1 tok/s for four streams, 38.7 against 39.7 for ei
 one instance, prefill work takes compute away from the streams: to 4.7 tok/s per stream
 for four streams and 8.4 for seven when it runs continuously.
 
-A single request on an idle service is not faster. Both instances keep their
-checkpoints in GPU memory and write almost nothing to disk (4.98 million tokens per rank
-on the decode instance, 4.66 million on the prefill instance). Prompts are handed over
-when they first arrive and answered
-correctly at every length tested, up to 800k tokens; a 400k-token prompt is served about
-135 s after it is sent, against 250 s when it is computed on the decode instance.
+A single request on an idle service is served as in 4-node mode. Both instances keep
+their checkpoints in GPU memory and write almost nothing to disk (4.98 million tokens per
+rank on the decode instance, 4.66 million on the prefill instance). Prompts are handed
+over when they first arrive and answered correctly at every length tested, up to 800k
+tokens; a 400k-token prompt is served about 135 s after it is sent, against 250 s when it
+is computed on the decode instance.
 
 - **Guide (how it works, setup, operating, limits):**
   [github.com/ciprianveg/gb10-hyperflare, `disaggregated/prefill-decode-disaggregation.md`](https://github.com/ciprianveg/gb10-hyperflare/blob/disaggregated-gb10/disaggregated/prefill-decode-disaggregation.md)
